@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 const EVERY: u64 = 10;
 const CHILD_DIR: &str = "N42_TEST_EXPORT_CHILD";
+const BARE_DIR: &str = "N42_TEST_EXPORT_BARE";
 
 fn hash(number: u64) -> B256 {
     B256::from(U256::from(1_000 + number))
@@ -149,9 +150,11 @@ fn restarts_move_the_base_and_the_chain_goes_past_the_limit() {
         );
         last = base;
         line.grow(&store, 7);
+        // The newest, the one below it and the base of this run at most.
+        assert!(line.heights().len() <= 3);
     }
     assert!(last >= 70);
-    // Not one file more than the two exports, and no unfinished one.
+    // The base of the last run is the one below the newest; no unfinished file.
     assert_eq!(line.heights().len(), 2);
     assert!(
         files(dir.path())
@@ -416,6 +419,100 @@ fn the_kept_export_is_the_newest_on_the_line_of_the_new_one() {
     assert_eq!(line.heights(), [40, 20]);
 }
 
+/// A new export is too near the head for the next start: what an older one that does not
+/// read just now, or is damaged behind its header, would have carried must still be there.
+#[test]
+fn an_export_removes_none_that_the_next_start_may_need() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let made = || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = Line::at(dir.path(), 0);
+        let (store, _) = line.open(100).unwrap();
+        line.grow(&store, 39);
+        assert_eq!(line.heights(), [30, 20]);
+        (dir, line, store)
+    };
+
+    // Neither export opens while the next one is written.
+    let (_dir, mut line, store) = made();
+    let old = [line.export(30), line.export(20)];
+    old.iter().for_each(|file| mode(file, 0o000));
+    assert!(std::fs::File::open(&old[0]).is_err(), "not as root");
+    line.grow(&store, 1);
+    old.iter().for_each(|file| mode(file, 0o600));
+    assert_eq!(line.heights(), [40, 30, 20]);
+
+    // The directory takes a file but does not list.
+    let (dir, mut line, store) = made();
+    mode(dir.path(), 0o300);
+    line.grow(&store, 1);
+    mode(dir.path(), 0o700);
+    assert_eq!(line.heights(), [40, 30, 20]);
+
+    // The base of a run stays when the export above it turns out to be damaged.
+    let (dir, line, store) = made();
+    drop((line, store));
+    let mut line = Line::at(dir.path(), 39);
+    let (store, start) = line.open(100).unwrap();
+    assert_eq!(start.base.hash, hash(30));
+    line.grow(&store, 11);
+    assert_eq!(line.heights(), [50, 40, 30]);
+    drop(store);
+    let mut bytes = std::fs::read(line.export(40)).unwrap();
+    let middle = bytes.len() - 60;
+    bytes[middle] ^= 1;
+    std::fs::write(line.export(40), bytes).unwrap();
+    let (_, start) = line.open(35).unwrap();
+    assert_eq!((start.base.hash, start.above), (hash(30), 20));
+}
+
+/// A checkpoint path without a directory: the files are in the working directory, and
+/// they are listed with one.
+#[test]
+fn bare_path_child() {
+    let Some(dir) = std::env::var_os(BARE_DIR) else {
+        return;
+    };
+    std::env::set_current_dir(dir).unwrap();
+    let mut line = Line::at(Path::new(""), 0);
+    let (store, _) = line.open(100).unwrap();
+    line.grow(&store, 30);
+    assert_eq!(line.heights(), [30, 20]);
+    // A block beside 30 is exported under the same name.
+    let mut tree = Line::at(Path::new(""), 29).tree;
+    tree.apply_sorted_ops(operations(3)).unwrap();
+    let beside = B256::repeat_byte(0x99);
+    let root = B256::from(tree.root());
+    store
+        .compute_and_commit(hash(29), beside, root, operations(3))
+        .unwrap();
+    store.export_in_background();
+    wait_for_export(&store);
+    assert_eq!(line.heights(), [30, 20]);
+    assert_eq!(exported_blocks(&line.path).unwrap()[0].hash, beside);
+}
+
+#[test]
+fn an_export_beside_a_bare_checkpoint_path_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "qmdb_state_root::exports::tests::bare_path_child",
+        ])
+        .env(BARE_DIR, dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
 /// The program before this one wrote one export, without its height in the name.
 #[test]
 fn the_export_of_the_program_before_is_taken() {
@@ -432,7 +529,13 @@ fn the_export_of_the_program_before_is_taken() {
     line.grow(&store, 2);
     assert!(old.exists() && line.heights() == [40, 30]);
     line.grow(&store, 10);
-    assert!(!old.exists() && line.heights() == [50, 40]);
+    // It is the base of this run and goes in the next one.
+    assert!(old.exists() && line.heights() == [50, 40, 30]);
+    drop(store);
+    let (store, start) = line.open(20).unwrap();
+    assert_eq!((start.from_export, start.above), (true, 10));
+    line.grow(&store, 10);
+    assert!(!old.exists() && line.heights() == [60, 50, 40]);
 }
 
 /// Run by the test below in a process of its own, which ends inside an export.
@@ -443,7 +546,7 @@ fn export_child() {
     };
     let mut line = Line::at(Path::new(&dir), 45);
     let (store, _) = line.open(35).unwrap();
-    line.grow(&store, 5);
+    line.grow(&store, 15);
     panic!("the export went through");
 }
 
@@ -469,18 +572,20 @@ fn a_kill_at_any_step_of_an_export_leaves_a_base_in_reach() {
         );
         let left: &[u64] = match step {
             "unsynced" | "synced" => &[40, 30],
-            "removed" => &[50, 40],
+            // The base of that run stays beside the two newest.
+            "removed" => &[60, 50, 30],
             _ => &[50, 40, 30],
         };
         assert_eq!(line.heights(), left, "{step}");
-        // The origin is 50 blocks below: only an export carries this start.
-        let mut line = Line::at(dir.path(), 50);
+        // The origin is out of reach: only an export carries this start.
+        let head = if step == "removed" { 60 } else { 50 };
+        let mut line = Line::at(dir.path(), head);
         let (store, start) = line.open(35).unwrap();
-        let head = line.root();
-        assert_eq!(store.root_for(hash(50)).unwrap(), Some(head), "{step}");
-        assert_eq!(start.base.hash, hash(40), "{step}");
+        let root = line.root();
+        assert_eq!(store.root_for(hash(head)).unwrap(), Some(root), "{step}");
+        assert_eq!(start.base.hash, hash(head - 10), "{step}");
         line.grow(&store, 25);
-        assert_eq!(line.heights().len(), 2, "{step}");
+        assert_eq!(line.heights().len(), 3, "{step}");
         assert!(
             files(dir.path())
                 .keys()
@@ -544,7 +649,7 @@ fn bench_start_on_an_export() {
                     hash: hash(number),
                     root: block.root,
                 };
-                write_export(&line.path, &tree, &base, None).unwrap();
+                write_export(&line.path, &tree, &base, &[]).unwrap();
             }
         }
         wal.into_inner().unwrap().sync_all().unwrap();

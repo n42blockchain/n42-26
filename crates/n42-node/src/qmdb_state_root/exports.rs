@@ -144,14 +144,32 @@ pub fn exported_blocks(checkpoint_path: &Path) -> std::io::Result<Vec<QmdbBase>>
     Ok(found.into_iter().map(|(base, _)| base).collect())
 }
 
-/// Writes the export of `base` and then removes all others but that of block `below`,
-/// the newest one on its line: the new one may be too close to the head for the next
-/// start. Until the new file is whole, synced and in the directory, nothing is removed.
+/// The exports to remove once one of `block` is written: all but the newest that `block`
+/// descends from, as the new one may be too close to the head for the next start, and
+/// but the base this run stands on, the one export that was read to its end. A file that
+/// does not read, or a directory that does not list, may be sound: nothing of it goes.
+pub(super) fn superseded(
+    checkpoint_path: &Path,
+    blocks: &HashMap<B256, IndexedQmdbBlock>,
+    base: B256,
+    block: B256,
+) -> Vec<PathBuf> {
+    let (found, _) = exports(checkpoint_path).unwrap_or_default();
+    let exported = found.iter().map(|(export, _)| export.hash).collect();
+    let below = newest_below(blocks, &exported, base, block);
+    (found.into_iter())
+        .filter(|(export, _)| export.hash != base && Some(export.hash) != below)
+        .map(|(_, file)| file)
+        .collect()
+}
+
+/// Writes the export of `base` and then removes the files `old`. Until the new file is
+/// whole, synced and in the directory, nothing is removed.
 pub(super) fn write_export(
     checkpoint_path: &Path,
     tree: &QmdbLeafTree,
     base: &QmdbBase,
-    below: Option<B256>,
+    old: &[PathBuf],
 ) -> Result<(), Gov5QmdbStateRootError> {
     let number = base.identity.block_number;
     let path = base_file_path(&export_stem(checkpoint_path, number));
@@ -169,20 +187,16 @@ pub(super) fn write_export(
     )?;
     qualification_abort_at("qmdb_export_in_place");
     let failed = |error: std::io::Error| Gov5QmdbStateRootError::Persistence(error.to_string());
-    let (found, unreadable) = exports(checkpoint_path).map_err(failed)?;
-    let old = (found.into_iter())
-        .filter(|(other, _)| Some(other.hash) != below)
-        .map(|(_, file)| file)
-        .chain(unreadable.into_iter().map(|(file, _)| file));
-    for file in old.filter(|file| *file != path) {
-        std::fs::remove_file(&file).map_err(failed)?;
+    // By name: the new one may have replaced one of the same height.
+    for file in (old.iter()).filter(|file| file.file_name() != path.file_name()) {
+        std::fs::remove_file(file).map_err(failed)?;
         qualification_abort_at("qmdb_export_removed");
     }
     n42_jmt::snapshot::sync_parent_directory(&path).map_err(failed)
 }
 
 /// The newest of these exports that `block` descends from, looked for down to `base`.
-pub(super) fn newest_below(
+fn newest_below(
     blocks: &HashMap<B256, IndexedQmdbBlock>,
     exported: &HashSet<B256>,
     base: B256,
@@ -240,7 +254,7 @@ impl Gov5QmdbStateRootStore {
     /// `committed` head on its line; a node that has not run that block yet takes the
     /// end of the log's longest line for it. Without such an export the store opens on
     /// the origin's tree. Where the log is longer than the store may hold above that,
-    /// the start is refused, before anything is written.
+    /// the start is refused before anything is written.
     pub fn persistent_on_newest_base(
         origin: QmdbBase,
         origin_tree: impl FnOnce() -> Result<QmdbLeafTree, Gov5QmdbStateRootError>,

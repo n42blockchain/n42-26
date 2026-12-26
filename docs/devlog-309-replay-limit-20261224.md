@@ -44,8 +44,9 @@ between two starts.
 
 **Exports.** Every 20,000 blocks the running node writes its whole tree to
 `gov5_qmdb_branches.bin.rolling.<block>.base.qmdb`: one temporary name, synced, renamed, the directory synced; only then
-older exports go. Two stay: the new one, and the newest that it descends from, because the new one may be too close to
-the head at the next start, or be a block the chain leaves. The interval counts from the newest export, not from the
+older exports go. Up to three stay: the new one; the newest that it descends from, because the new one may be too close to
+the head at the next start, or be a block the chain leaves; and the base of the running process, the one that was read to
+its end. A file that does not read at that moment is not removed, and none is when the directory does not list. The interval counts from the newest export, not from the
 start of the process. The one file an earlier program wrote (without a number) is read as well.
 
 **Choice at a start.** The newest export that passes all of this:
@@ -59,7 +60,8 @@ start of the process. The one file an earlier program wrote (without a number) i
 4. the file's digest, and the root computed from its entries.
 
 If none passes, the base is P, whose file is checked against `cp1-anchor.json` at every start and is never replaced. If
-the log is longer than the limit above that, the start ends with the reason for each export and writes nothing. The log
+the log is longer than the limit above that, the start ends with the reason for each export and writes nothing. (A start
+that is refused later, for blocks that do not replay, has already cut off a torn last record, as before.) The log
 line `QMDB base of this start` names the block, whether it is an export or P, the blocks above it and the blocks left to
 the limit; each export that was not taken has a line with its reason.
 

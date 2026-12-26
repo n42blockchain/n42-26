@@ -2052,10 +2052,7 @@ impl Gov5QmdbStateRootStore {
         {
             return;
         }
-        let exported: HashSet<B256> = (exported_blocks(&path).unwrap_or_default().iter())
-            .map(|export| export.hash)
-            .collect();
-        let (tree, at, depth, below) = match self.state.lock() {
+        let (tree, at, depth, old) = match self.state.lock() {
             Ok(mut state) => {
                 let tip_not_durable =
                     state.pending_durable.is_some() && state.pending_durable == Some(state.tree_at);
@@ -2064,9 +2061,8 @@ impl Gov5QmdbStateRootStore {
                     return;
                 }
                 let at = state.tree_at;
-                let below =
-                    exports::newest_below(&state.blocks, &exported, self.base_block_hash, at);
-                (state.tree.clone(), at, state.tree_depth, below)
+                let old = exports::superseded(&path, &state.blocks, self.base_block_hash, at);
+                (state.tree.clone(), at, state.tree_depth, old)
             }
             Err(_) => {
                 self.rebase_in_flight.store(false, Ordering::Release);
@@ -2096,7 +2092,7 @@ impl Gov5QmdbStateRootStore {
             .name("qmdb-rebase".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                match exports::write_export(&path, &tree, &base, below) {
+                match exports::write_export(&path, &tree, &base, &old) {
                     Ok(()) => tracing::info!(
                         target: "n42::qmdb",
                         block_number,
