@@ -35,6 +35,13 @@
 //! 0.85 accounts per transaction on). The rows must name exactly the accounts
 //! the serial execution changed; the fee recipient is not counted. With
 //! `N42_REEXEC_MIN_CHANGED=0.85` a lower mean, or no rows, exits 3.
+//!
+//! `N42_REEXEC_QUERIES=1000` also asks the node's history for that many
+//! accounts: a uniform sample over every (loaded block, account it changed),
+//! each asked for its balance and nonce before the block and compared with
+//! the serial execution's. A wrong answer or an error exits 1, a sample
+//! that is not full exits 4. `N42_REEXEC_QUERY_FAULT=1` asks one block too
+//! late: a control, every answer must then be wrong.
 
 use alloy_consensus::BlockHeader as _;
 use alloy_genesis::Genesis;
@@ -48,9 +55,9 @@ use reth_evm::{
     execute::{BasicBlockExecutor, Executor},
 };
 use reth_provider::{
-    BlockHashReader, BlockNumReader, BlockReader, ChangeSetReader, HeaderProvider,
-    TransactionVariant,
-    providers::{ProviderFactoryBuilder, ReadOnlyConfig},
+    AccountReader, BlockHashReader, BlockNumReader, BlockReader, ChangeSetReader, HeaderProvider,
+    StateProviderFactory, TransactionVariant,
+    providers::{BlockchainProvider, ProviderFactoryBuilder, ReadOnlyConfig},
 };
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
@@ -139,6 +146,9 @@ fn main() -> eyre::Result<()> {
     let min_changed: f64 =
         std::env::var("N42_REEXEC_MIN_CHANGED").map_or(Ok(0.0), |v| v.parse())?;
     let mut changed = Changed::default();
+    let queries = env_u64("N42_REEXEC_QUERIES", 0)? as usize;
+    let query_fault = env_u64("N42_REEXEC_QUERY_FAULT", 0)?;
+    let mut sample = Sample::new(queries);
     let mut last_root = genesis_root;
     let mut pending: std::collections::VecDeque<(u64, Fields)> = Default::default();
     let mut parent_hash = {
@@ -286,6 +296,19 @@ fn main() -> eyre::Result<()> {
                     stored.symmetric_difference(&serial).count()
                 ));
             }
+            if count >= loaded_min_txs {
+                for address in &serial {
+                    sample.offer(|| Query {
+                        block: number,
+                        address: *address,
+                        // What the account was before the block.
+                        before: output.state.state[address]
+                            .original_info
+                            .as_ref()
+                            .map(|info| (info.balance, info.nonce)),
+                    });
+                }
+            }
             if count >= loaded_min_txs && !stored.is_empty() {
                 let fee = usize::from(stored.contains(&header.beneficiary()));
                 changed.add((stored.len() - fee) as f64 / count as f64);
@@ -368,8 +391,48 @@ fn main() -> eyre::Result<()> {
         changed.lowest,
         changed.without_rows
     );
-    if mismatches > 0 {
+    // The node's own way to an old state, account history index included.
+    let history = BlockchainProvider::new(factory.clone())?;
+    let mut wrong = 0usize;
+    for query in &sample.kept {
+        // The state after block n-1 is the state before block n.
+        let answer = history
+            .history_by_block_number(query.block - 1 + query_fault)
+            .and_then(|state| state.basic_account(&query.address));
+        let answer = match answer {
+            Ok(account) => Ok(account.map(|account| (account.balance, account.nonce))),
+            Err(error) => Err(error.to_string()),
+        };
+        if answer != Ok(query.before) {
+            wrong += 1;
+            if wrong <= 10 {
+                println!(
+                    "WRONG HISTORY of {} before block {}: node {answer:?}, serial {:?}",
+                    query.address, query.block, query.before
+                );
+            }
+        }
+    }
+    if queries > 0 {
+        println!(
+            "history queries: {} asked of {} changed accounts, {wrong} wrong; blocks {:?}..{:?}{}",
+            sample.kept.len(),
+            sample.offered,
+            sample.kept.iter().map(|query| query.block).min(),
+            sample.kept.iter().map(|query| query.block).max(),
+            if query_fault > 0 {
+                " (CONTROL: asked too late)"
+            } else {
+                ""
+            }
+        );
+    }
+    if mismatches > 0 || wrong > 0 {
         std::process::exit(1);
+    }
+    if sample.kept.len() < queries {
+        println!("VOID: fewer than {queries} history queries");
+        std::process::exit(4);
     }
     if loaded < min_loaded {
         println!("VOID: {loaded} loaded blocks compared, fewer than {min_loaded}");
@@ -380,6 +443,49 @@ fn main() -> eyre::Result<()> {
         std::process::exit(3);
     }
     Ok(())
+}
+
+/// One question to the node's history and the serial execution's answer.
+struct Query {
+    block: u64,
+    address: Address,
+    before: Option<(U256, u64)>,
+}
+
+/// A uniform sample of fixed size over all offered queries (reservoir), the
+/// same for the same chain.
+struct Sample {
+    size: usize,
+    offered: u64,
+    random: u64,
+    kept: Vec<Query>,
+}
+
+impl Sample {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            offered: 0,
+            random: 0x9e37_79b9_7f4a_7c15,
+            kept: Vec::with_capacity(size),
+        }
+    }
+
+    fn offer(&mut self, query: impl FnOnce() -> Query) {
+        self.offered += 1;
+        if self.kept.len() < self.size {
+            self.kept.push(query());
+        } else if self.size > 0 {
+            // xorshift64
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            let at = (self.random % self.offered) as usize;
+            if at < self.size {
+                self.kept[at] = query();
+            }
+        }
+    }
 }
 
 /// Accounts changed per transaction, over the loaded blocks.
