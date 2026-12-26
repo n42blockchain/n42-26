@@ -2533,6 +2533,11 @@ fn main() {
         _ => Ok(StoredChain::default()),
     };
     let ended = cli.run(async move |mut builder, _| {
+        // Beside the rest of the start; it is waited for before the node may vote.
+        let kzg_tables = std::thread::spawn(|| {
+            let started = std::time::Instant::now();
+            (n42_execution::build_kzg_tables(), started.elapsed())
+        });
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
             engine_config.persistence_threshold(),
@@ -5643,6 +5648,12 @@ fn main() {
                 // carries the durable lock, which stays genesis until this
                 // node's first CommitVote or commit (AM35).
                 // The committed head is offered the anchor at every start.
+                match kzg_tables.join() {
+                    Ok((Ok(()), took)) => {
+                        info!(target: "n42::cli", ?took, "tables of precompile 0x0a are ready");
+                    }
+                    other => warn!(target: "n42::cli", ?other, "tables of precompile 0x0a not built at the start"),
+                }
                 let cp1_anchor_qc = if profile1_node {
                     let chain_id = full_node.provider.chain_spec().chain().id();
                     let canonical = |number| full_node.provider.block_hash(number).ok().flatten();

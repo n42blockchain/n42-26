@@ -17,10 +17,12 @@ pub mod precompile_random;
 pub mod read_log;
 pub mod restored_slots;
 pub mod sender_warmup;
+mod start_tables;
 pub mod state_diff;
 pub mod upfront_cost;
 pub mod witness;
 
+pub use start_tables::build_kzg_tables;
 pub use evm_config::{
     N42EvmConfig, PayloadSenderCounts, eip8282_builder_requests_active,
     profile1_amsterdam_execution_at, randomness_precompile_active,
