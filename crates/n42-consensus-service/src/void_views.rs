@@ -311,6 +311,15 @@ pub fn hold_against_chain(
             range.hash
         ));
     }
+    if let Some((hash, header)) = &here {
+        let view = views(header)?.0;
+        if range.refuted_by_header(*hash, view) {
+            return Err(format!(
+                "the start head {head} is of view {view}, above the CommitQC view {}",
+                range.after
+            ));
+        }
+    }
     if commit.is_some() {
         return Ok(Head::Checked);
     }
@@ -509,6 +518,12 @@ mod tests {
         assert_eq!(hold(&child(129, 9), None, &[], true), Ok(Head::Checked));
         let tip = chain(&[(4, 8, None), (5, 9, None)]);
         assert_eq!(hold(&tip, None, &[(HASH, 9)], true), Ok(Head::Checked));
+        // A persisted setting cannot override the head's own header on restart.
+        for view in [RANGE.after + 1, RANGE.through + 1] {
+            let late = chain(&[(5, view, None)]);
+            assert!(hold(&late, None, &[], false).is_err());
+            assert!(hold(&late, None, &[(HASH, 9)], true).is_err());
+        }
         let pivot = chain(&[(4, 8, None)]);
         assert_eq!(
             hold(&pivot, Some((5, HASH, 9)), &[], true),
