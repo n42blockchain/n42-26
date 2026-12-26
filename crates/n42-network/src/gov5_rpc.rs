@@ -1247,6 +1247,31 @@ fn encode_chunked_block(rlp: &[u8], fork_digest: [u8; 4]) -> io::Result<Vec<u8>>
     Ok(encoded)
 }
 
+/// The most bytes of an answer to a block-by-hash request.
+pub const MAX_BLOCK_REPLY_BYTES: usize = MAX_SNAPPY_FRAME_SIZE;
+
+/// The answer to a block-by-hash request for the block `rlp`, as it stands on the wire.
+pub fn encode_block_reply(rlp: &[u8], genesis_hash: B256) -> io::Result<Vec<u8>> {
+    encode_chunked_block(rlp, fork_digest_of(genesis_hash))
+}
+
+/// The block in an answer to a block-by-hash request on the chain of `genesis_hash`.
+pub fn decode_block_reply(encoded: &[u8], genesis_hash: B256) -> io::Result<Vec<u8>> {
+    let rlp = decode_chunked_block(encoded)?;
+    if encoded[1..5] != fork_digest_of(genesis_hash) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the fork digest is another chain's",
+        ));
+    }
+    Ok(rlp)
+}
+
+fn fork_digest_of(genesis_hash: B256) -> [u8; 4] {
+    let [a, b, c, d, ..] = genesis_hash.0;
+    [a, b, c, d]
+}
+
 pub(crate) fn encode_framed_payload(payload: &[u8], max_decoded: usize) -> io::Result<Vec<u8>> {
     if payload.len() > max_decoded {
         return Err(io::Error::new(

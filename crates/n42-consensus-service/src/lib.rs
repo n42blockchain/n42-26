@@ -23,6 +23,7 @@ pub mod epoch_schedule;
 pub mod exec_cache;
 pub mod fcu_tags;
 pub mod halt;
+pub mod handover;
 pub mod fetch_backoff;
 pub mod journal_bodies;
 pub mod mem_stats;

@@ -1,0 +1,62 @@
+{
+  "format": "n42-handover",
+  "version": 1,
+  "chain_id": 4458,
+  "genesis_hash": "0x4848484848484848484848484848484848484848484848484848484848484848",
+  "epoch": 2,
+  "validator_set_hash": "0x7fcdb622187038eb5ba3fe32015ba998ed3858ea061d6c0e99f41190e826cfb9",
+  "member_index": 2,
+  "public_key": "0x8d2c340f7ef91d5496c60a159c1d3100338d3f3f60ddc3212061424b2384b1bc66658763b602b5baee3e00728cbc1ca5",
+  "signed_up_to": 565,
+  "signed_parts": {
+    "vote": 563,
+    "commit_vote": null,
+    "timeout": 565,
+    "proposal": null,
+    "floor": null,
+    "entered": null
+  },
+  "records": [
+    {
+      "name": "vote_log.bin",
+      "len": 3,
+      "sha256": "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "not-there",
+      "len": null,
+      "sha256": null
+    }
+  ],
+  "lock": {
+    "domain": "prepare",
+    "view": 563,
+    "qc": "0x330200000000000020000000bec200f94736740189ed868567a2d7732764a2d980ab54961eb3e9ae57ec54d560000000a2583a32ebc629f996956b17b8f0cf104d4bea39ab4f846d777c82ca44d8f89818c0f470fd57fd62f869c4279ef2b69014f76513bbc922a04f517439d8970b65a6753ed3b3cfc8cb78cc69f354e975ffe61dd0be105477ba62d1336a4f8ea0ba03000000040007"
+  },
+  "commit": {
+    "hash": "0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    "height": 10,
+    "view": 547,
+    "qc": "0x230200000000000020000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c060000000b27adc3d11d6dd5a94416d4891ee6ecf3d5d190a227b7cfd3a0b87aca6f604aac452ab3951fea201d37f724b6003da0f00ced3c5edd5860793e29c5697998f3753b47ac8c79aab8fac8fa6eba0dfe84d703d3d8d925f81b398505d67bb0660b003000000040007"
+  },
+  "lock_block": "in_file",
+  "chain": "whole",
+  "blocks": [
+    {
+      "number": 11,
+      "hash": "0xaee86e5337091ad37af8fdefa0fa5bade1dbeaa652dd44728021b2572ced702f",
+      "len": 283,
+      "sha256": "0x8555246c1db8f4fccb2c8c3986969308ea841e41e17d893252622863a7293324"
+    },
+    {
+      "number": 12,
+      "hash": "0xbec200f94736740189ed868567a2d7732764a2d980ab54961eb3e9ae57ec54d5",
+      "len": 312,
+      "sha256": "0x00d2723df7dff62ec64daafc6d99d44618f839bd70e969fa477a9bc59ee1e867"
+    }
+  ],
+  "created_at": 1766500000,
+  "client": "n42-26",
+  "tool_version": "1",
+  "checksum": "0xa1de7ca1f62744852f66e53a011c60affcc9e6123fc845b7357e8e1d12e1fabe"
+}
