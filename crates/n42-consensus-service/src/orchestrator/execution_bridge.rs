@@ -2779,6 +2779,7 @@ pub(super) async fn handle_built_payload(
             permit_wait_ms = permit_asked.elapsed().as_secs_f64() * 1000.0,
             "N42_EMIT_TIMING: proposal permit answered");
         if !permitted {
+            el.own_block_not_proposed(hash);
             return;
         }
         metrics::counter!("n42_e1_early_permit_total").increment(1);

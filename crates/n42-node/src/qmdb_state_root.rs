@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -238,8 +238,99 @@ struct PreparedCandidate {
     /// operations were derived from, when the builder supplied it.
     binding: Option<B256>,
     root: B256,
-    operations: Vec<QmdbOperation>,
+    /// Shared with the thread of `ahead` only.
+    operations: Arc<Vec<QmdbOperation>>,
     undo: BlockUndo,
+    /// Parts of this candidate's commit made before it. They live and go
+    /// with the candidate.
+    ahead: Option<std::thread::JoinHandle<CommitParts>>,
+}
+
+/// Most [`CommitParts`] that exist at once in a store, those still being made
+/// included: one for the held candidate, one in a commit that is ending.
+const MAX_COMMIT_PARTS: usize = 2;
+
+/// How long the read view of a commit made ahead waits for its parent's.
+const PARENT_VIEW_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The read view and the log record of a candidate, made before its block may
+/// be committed ([`Gov5QmdbStateRootStore::prepare_commit_parts`]). Memory
+/// only: nothing of them is in the store, its views or the log. The block's
+/// hash isn't known yet; the commit writes it into both.
+struct CommitParts {
+    parent_hash: B256,
+    /// The root the parent had when the parts were made.
+    parent_root: B256,
+    root: B256,
+    /// `None` when the parent's view did not come in time.
+    view: Option<QmdbReadView>,
+    /// `None` when the record could not be made; the commit makes it then
+    /// and reports why.
+    frame: Option<OpenFrame>,
+    _slot: PartsSlot,
+}
+
+/// One of a store's [`MAX_COMMIT_PARTS`], free again when dropped.
+struct PartsSlot(Arc<AtomicUsize>);
+
+impl PartsSlot {
+    fn take(live: &Arc<AtomicUsize>) -> Option<Self> {
+        live.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            (held < MAX_COMMIT_PARTS).then_some(held + 1)
+        })
+        .ok()
+        .map(|_| Self(Arc::clone(live)))
+    }
+}
+
+impl Drop for PartsSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A log record without its block's hash and its checksum.
+struct OpenFrame(Vec<u8>);
+
+impl OpenFrame {
+    fn new(parent_hash: B256, root: B256, operations: &[QmdbOperation]) -> Option<Self> {
+        let record = PersistedQmdbWalRecordRef {
+            block_hash: B256::ZERO,
+            block: StoredQmdbBlockRef {
+                parent_hash,
+                root,
+                operations,
+            },
+        };
+        let payload_len = usize::try_from(bincode::serialized_size(&record).ok()?).ok()?;
+        if payload_len > QMDB_WAL_MAX_RECORD_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(4 + payload_len + QMDB_WAL_CHECKSUM_BYTES);
+        bytes.extend_from_slice(&u32::try_from(payload_len).ok()?.to_le_bytes());
+        bincode::serialize_into(&mut bytes, &record).ok()?;
+        (bytes.len() == 4 + payload_len).then_some(Self(bytes))
+    }
+
+    /// The whole record of the block `block_hash`: the bytes
+    /// [`Gov5QmdbStateRootStore::encode_wal_parts`] gives for it.
+    fn close(self, block_hash: B256) -> Result<Vec<u8>, Gov5QmdbStateRootError> {
+        let mut bytes = self.0;
+        // The hash is the record's first field.
+        let head = bincode::serialize(&block_hash)
+            .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
+        bytes[4..4 + head.len()].copy_from_slice(&head);
+        let checksum = blake3::hash(&bytes[4..]);
+        bytes.extend_from_slice(checksum.as_bytes());
+        Ok(bytes)
+    }
+}
+
+/// The log record a commit goes on with.
+enum CommitFrame {
+    Closed(Option<Vec<u8>>),
+    /// Made ahead: the hash and the checksum come after the admission.
+    Open(OpenFrame),
 }
 
 fn undo_heap_bytes(undo: &BlockUndo) -> usize {
@@ -436,6 +527,8 @@ pub struct Gov5QmdbStateRootStore {
     read_spawn_failure: AtomicBool,
     #[cfg(test)]
     frame_overlap: AtomicBool,
+    /// [`CommitParts`] that exist now.
+    commit_parts: Arc<AtomicUsize>,
 }
 
 /// Read views [`Gov5QmdbStateRootStore::enable_read_views`] keeps whatever
@@ -712,6 +805,7 @@ impl Gov5QmdbStateRootStore {
             read_spawn_failure: AtomicBool::new(false),
             #[cfg(test)]
             frame_overlap: AtomicBool::new(false),
+            commit_parts: Arc::default(),
         })
     }
 
@@ -1220,7 +1314,7 @@ impl Gov5QmdbStateRootStore {
                         + operations.iter().filter_map(|op| op.value.as_ref()).map(Vec::capacity).sum::<usize>()
                         + undo_heap_bytes(&undo) + heap_bytes;
                     if bytes <= byte_limit {
-                        state.prepared = Some(PreparedCandidate { parent_hash, binding, root, operations, undo });
+                        state.prepared = Some(PreparedCandidate { parent_hash, binding, root, operations: Arc::new(operations), undo, ahead: None });
                         metrics::gauge!("n42_qmdb_prepared_candidate_bytes").set(bytes as f64);
                         metrics::counter!("n42_qmdb_prepared_candidates_total", "outcome" => "retained").increment(1);
                     } else {
@@ -1235,6 +1329,115 @@ impl Gov5QmdbStateRootStore {
         metrics::histogram!("n42_qmdb_lock_hold_ms", "operation" => "prepare")
             .record(acquired.elapsed().as_secs_f64() * 1000.0);
         result
+    }
+
+    /// Starts to make the read view and the log record of the prepared
+    /// candidate of `binding` on `parent_hash`, on a thread of its own, for
+    /// the commit that may follow. Returns whether it was started. Nothing is
+    /// published or written: a candidate that is dropped drops them too.
+    pub fn prepare_commit_parts(
+        self: &Arc<Self>,
+        parent_hash: B256,
+        binding: B256,
+    ) -> Result<bool, Gov5QmdbStateRootError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Gov5QmdbStateRootError::LockPoisoned)?;
+        let Some(parent_root) = self.root_in(&state, parent_hash) else {
+            return Ok(false);
+        };
+        let Some(prepared) = state.prepared.as_mut().filter(|prepared| {
+            prepared.parent_hash == parent_hash
+                && prepared.binding == Some(binding)
+                && prepared.ahead.is_none()
+        }) else {
+            return Ok(false);
+        };
+        let Some(slot) = PartsSlot::take(&self.commit_parts) else {
+            metrics::counter!("n42_qmdb_commit_parts_total", "outcome" => "no_slot").increment(1);
+            return Ok(false);
+        };
+        let root = prepared.root;
+        let operations = Arc::clone(&prepared.operations);
+        let store = Arc::clone(self);
+        prepared.ahead = std::thread::Builder::new()
+            .name("qmdb-commit-ahead".into())
+            .spawn(move || store.commit_parts(parent_hash, parent_root, root, operations, slot))
+            .ok();
+        Ok(prepared.ahead.is_some())
+    }
+
+    fn commit_parts(
+        &self,
+        parent_hash: B256,
+        parent_root: B256,
+        root: B256,
+        operations: Arc<Vec<QmdbOperation>>,
+        slot: PartsSlot,
+    ) -> CommitParts {
+        let started = std::time::Instant::now();
+        let operations_ref: &[QmdbOperation] = &operations;
+        let (view, frame) = std::thread::scope(|scope| {
+            let frame = scope.spawn(move || {
+                self.persistence_path
+                    .as_ref()
+                    .and_then(|_| OpenFrame::new(parent_hash, root, operations_ref))
+            });
+            // The parent's view is published at the very end of its commit.
+            let parent = loop {
+                match self.read_view_for(parent_hash) {
+                    Ok(Some(view)) => break Some(view),
+                    // The candidate is gone: nobody will take the parts.
+                    Ok(None) if Arc::strong_count(&operations) == 1 => break None,
+                    Ok(None) if started.elapsed() < PARENT_VIEW_WAIT => {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    _ => break None,
+                }
+            };
+            let view = parent.map(|parent| parent.with_operations(B256::ZERO, root, operations_ref));
+            (view, frame.join().ok().flatten())
+        });
+        metrics::histogram!("n42_qmdb_commit_parts_ms")
+            .record(started.elapsed().as_secs_f64() * 1_000.0);
+        CommitParts {
+            parent_hash,
+            parent_root,
+            root,
+            view,
+            frame,
+            _slot: slot,
+        }
+    }
+
+    /// Drops the parts made ahead for the candidate that gave `root` on
+    /// `parent_hash`: its block does not go out. The candidate itself stays,
+    /// as it does without them.
+    pub fn drop_commit_parts(
+        &self,
+        parent_hash: B256,
+        root: B256,
+    ) -> Result<(), Gov5QmdbStateRootError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Gov5QmdbStateRootError::LockPoisoned)?;
+        if let Some(prepared) = state.prepared.as_mut()
+            && prepared.parent_hash == parent_hash
+            && prepared.root == root
+            && prepared.ahead.take().is_some()
+        {
+            metrics::counter!("n42_qmdb_commit_parts_total", "outcome" => "no_permit").increment(1);
+        }
+        Ok(())
+    }
+
+    fn root_in(&self, state: &QmdbBranchState, hash: B256) -> Option<B256> {
+        if hash == self.base_block_hash {
+            return Some(self.base_root);
+        }
+        state.blocks.get(&hash).map(|block| block.root)
     }
 
     fn discard_prepared(state: &mut QmdbBranchState) -> Result<(), Gov5QmdbStateRootError> {
@@ -1303,13 +1506,14 @@ impl Gov5QmdbStateRootStore {
         let lock_acquired = std::time::Instant::now();
         metrics::histogram!("n42_qmdb_lock_wait_ms", "operation" => "commit")
             .record(lock_acquired.duration_since(lock_started).as_secs_f64() * 1_000.0);
-        let (operations, bound) = match source {
-            Ok(operations) => (operations, false),
+        let (operations, bound, parts) = match source {
+            Ok(operations) => (operations, false, None),
             Err(binding) => {
                 // A block already known is left to the ordinary path, which
                 // compares its operations with the stored ones.
                 let known =
                     block_hash == self.base_block_hash || state.blocks.contains_key(&block_hash);
+                let parent_root = self.root_in(&state, parent_hash);
                 match state.prepared.as_mut() {
                     Some(prepared)
                         if !known
@@ -1318,7 +1522,19 @@ impl Gov5QmdbStateRootStore {
                     {
                         // The candidate is consumed below without another
                         // comparison, so its operations can move out here.
-                        (std::mem::take(&mut prepared.operations), true)
+                        // The parts' thread shares them: it ends first.
+                        let parts = prepared.ahead.take().and_then(|job| job.join().ok());
+                        let parts = parts.filter(|parts| {
+                            let same = parts.parent_hash == parent_hash
+                                && Some(parts.parent_root) == parent_root
+                                && Some(parts.root) == expected_root;
+                            let outcome = if same { "taken" } else { "refused" };
+                            metrics::counter!("n42_qmdb_commit_parts_total", "outcome" => outcome)
+                                .increment(1);
+                            same
+                        });
+                        let operations = std::mem::take(&mut prepared.operations);
+                        (Arc::unwrap_or_clone(operations), true, parts)
                     }
                     _ => return Err(Gov5QmdbStateRootError::NoBoundCandidate),
                 }
@@ -1414,6 +1630,7 @@ impl Gov5QmdbStateRootStore {
             #[cfg(not(test))]
             let on = frame_overlap_enabled() && operation_count >= FRAME_OVERLAP_MIN_OPERATIONS;
             on && self.persistence_path.is_some()
+                && !parts.as_ref().is_some_and(|parts| parts.frame.is_some())
         });
         let (candidate, prebuilt_read_view, prebuilt_frame) = if read_parent.is_some()
             || encode_ahead.is_some()
@@ -1512,6 +1729,15 @@ impl Gov5QmdbStateRootStore {
             });
         }
         let candidate_done = std::time::Instant::now();
+        // From here on the parts are this block's: its candidate was taken and
+        // gave the header's root.
+        let (view_ahead, frame_ahead, _slot) = match parts {
+            Some(parts) => (parts.view, parts.frame, Some(parts._slot)),
+            None => (None, None, None),
+        };
+        let parts_view = view_ahead.is_some();
+        let prebuilt_read_view = prebuilt_read_view
+            .or_else(|| view_ahead.map(|view| Arc::new(view.of_block(block_hash))));
         let stored = StoredQmdbBlock {
             parent_hash,
             root,
@@ -1535,8 +1761,13 @@ impl Gov5QmdbStateRootStore {
         // Frame the record while the operations are still ours to borrow, so
         // a record that cannot be encoded never enters `blocks`. The write and
         // fsync happen after the lock is released.
-        let framed_ahead = prebuilt_frame.is_some();
-        let frame = prebuilt_frame.unwrap_or_else(|| self.encode_wal_frame(block_hash, &stored));
+        let framed_ahead = prebuilt_frame.is_some() || frame_ahead.is_some();
+        let frame = match frame_ahead {
+            Some(frame) => Ok(CommitFrame::Open(frame)),
+            None => prebuilt_frame
+                .unwrap_or_else(|| self.encode_wal_frame(block_hash, &stored))
+                .map(CommitFrame::Closed),
+        };
         let frame = match frame {
             Ok(frame) => frame,
             Err(error) => {
@@ -1572,17 +1803,24 @@ impl Gov5QmdbStateRootStore {
             state.operations_order.push_back(block_hash);
         }
         state.blocks.insert(block_hash, stored);
-        state.pending_durable = frame.is_some().then_some(block_hash);
+        state.pending_durable =
+            (!matches!(frame, CommitFrame::Closed(None))).then_some(block_hash);
         let mut lock_hold = lock_acquired.elapsed();
         drop(state);
 
         let wal_started = std::time::Instant::now();
-        let wal_result = match &frame {
+        // A record that can't be closed rolls the block back below, like one
+        // that can't be written.
+        let frame = match frame {
+            CommitFrame::Closed(frame) => Ok(frame),
+            CommitFrame::Open(frame) => frame.close(block_hash).map(Some),
+        };
+        let wal_result = frame.and_then(|frame| match &frame {
             Some(frame) => self
                 .append_wal_frame(frame)
                 .map(|offset| Some(self.wal_location(offset, frame))),
             None => Ok(None),
-        };
+        });
         metrics::histogram!("n42_qmdb_wal_append_ms")
             .record(wal_started.elapsed().as_secs_f64() * 1_000.0);
 
@@ -1651,6 +1889,7 @@ impl Gov5QmdbStateRootStore {
                 compute_ms = ms(compute_started, candidate_done),
                 read_view_ms = ms(candidate_done, read_view_done),
                 framed_ahead,
+                view_ahead = parts_view,
                 frame_ms = ms(read_view_done, frame_done),
                 admit_ms = ms(frame_done, wal_started),
                 wal_ms = ms(wal_started, publish_started),
@@ -3887,6 +4126,272 @@ mod tests {
                 Some(&[9][..])
             );
         }
+    }
+
+    /// A persistent store with read views, on the base of [`store`].
+    fn parts_store(path: &Path) -> (Arc<Gov5QmdbStateRootStore>, QmdbSnapshot) {
+        let (base, snapshot) = store();
+        let store = Arc::new(persistent_store(&base, &snapshot, path));
+        store
+            .enable_read_views(std::num::NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        store.prepare_read_view(store.base_block_hash()).unwrap().unwrap();
+        (store, snapshot)
+    }
+
+    /// Waits until no more than `most` commit parts exist in `store`.
+    fn wait_parts(store: &Gov5QmdbStateRootStore, most: usize) {
+        let started = std::time::Instant::now();
+        while store.commit_parts.load(Ordering::Acquire) > most {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "parts not dropped");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until the parts of the held candidate are made.
+    fn wait_made(store: &Gov5QmdbStateRootStore) {
+        let started = std::time::Instant::now();
+        while !store.state.lock().unwrap().prepared.as_ref().unwrap().ahead.as_ref().unwrap().is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "parts not made");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A chain of three blocks, one with a deletion: with and without the
+    /// parts the roots, the views and every byte of the log are the same.
+    #[test]
+    fn commit_parts_change_no_root_no_view_and_no_byte_of_the_log() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let run = |ahead: bool| {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("parts.bin");
+            let (store, _) = parts_store(&path);
+            let mut parent = store.base_block_hash();
+            let mut seen = Vec::new();
+            for round in 1..=3u8 {
+                let binding = B256::repeat_byte(0x80 + round);
+                let hash = B256::repeat_byte(0x40 + round);
+                let ops = read_overlap_operations(round);
+                let root = store.prepare_bound_candidate(parent, ops.clone(), binding).unwrap();
+                assert_eq!(ahead && store.prepare_commit_parts(parent, binding).unwrap(), ahead);
+                assert_eq!(
+                    store.commit_bound_candidate(parent, hash, root, binding).unwrap(),
+                    Some(root)
+                );
+                let view = store.read_view_for(hash).unwrap().unwrap();
+                assert_eq!((view.block_hash(), view.root()), (hash, root));
+                let values: Vec<_> =
+                    ops.iter().map(|op| view.value(&op.key).map(<[u8]>::to_vec)).collect();
+                assert!(values.iter().zip(&ops).all(|(value, op)| *value == op.value));
+                seen.push((root, values));
+                parent = hash;
+            }
+            wait_parts(&store, 0);
+            let taken: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "n42_qmdb_commit_parts_total")
+                .filter(|(key, ..)| key.key().labels().any(|label| label.value() == "taken"))
+                .map(|(.., value)| match value {
+                    DebugValue::Counter(count) => count,
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(taken, if ahead { 3 } else { 0 });
+            let log = std::fs::read(wal_path(&path)).unwrap();
+            drop(store);
+            let (reopened, _) = parts_store(&path);
+            assert_eq!(reopened.root_for(parent).unwrap(), Some(seen[2].0));
+            (seen, log)
+        };
+        assert!(run(true) == run(false));
+    }
+
+    #[test]
+    fn commit_parts_without_a_permit_are_dropped_and_leave_the_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-permit.bin");
+        let (store, _) = parts_store(&path);
+        let (base, binding) = (store.base_block_hash(), B256::repeat_byte(0x81));
+        let empty = std::fs::read(wal_path(&path)).unwrap();
+        let root = store.prepare_bound_candidate(base, vec![operation(2, 7)], binding).unwrap();
+        assert!(store.prepare_commit_parts(base, binding).unwrap());
+        assert_eq!(store.commit_parts.load(Ordering::Acquire), 1);
+        // Another block's refusal does not touch them.
+        store.drop_commit_parts(base, B256::ZERO).unwrap();
+        assert_eq!(store.commit_parts.load(Ordering::Acquire), 1);
+        store.drop_commit_parts(base, root).unwrap();
+        wait_parts(&store, 0);
+        assert!(store.state.lock().unwrap().prepared.as_ref().unwrap().ahead.is_none());
+        assert_eq!(std::fs::read(wal_path(&path)).unwrap(), empty);
+        // The candidate can still be committed, the ordinary way.
+        let hash = B256::repeat_byte(0x41);
+        assert_eq!(store.commit_bound_candidate(base, hash, root, binding).unwrap(), Some(root));
+        assert!(store.read_view_for(hash).unwrap().is_some());
+    }
+
+    /// A sibling, and then a block on another parent, take the place of a
+    /// candidate whose parts are made: nothing of these reaches the winners.
+    #[test]
+    fn commit_parts_go_with_their_candidate_when_another_parent_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other-parent.bin");
+        let (store, snapshot) = parts_store(&path);
+        let base = store.base_block_hash();
+        let first = vec![operation(1, 5)];
+        let first_hash = B256::repeat_byte(0x41);
+        let first_root = expected_root(&snapshot, std::slice::from_ref(&first));
+        store.compute_and_commit(base, first_hash, first_root, first.clone()).unwrap();
+        let empty = std::fs::read(wal_path(&path)).unwrap();
+
+        // The loser stands on the first block ...
+        let loser = B256::repeat_byte(0x82);
+        let lost = store
+            .prepare_bound_candidate(first_hash, vec![operation(2, 7), operation(3, 7)], loser)
+            .unwrap();
+        assert!(store.prepare_commit_parts(first_hash, loser).unwrap());
+        wait_made(&store);
+        // ... and the winner on the base.
+        let winner = B256::repeat_byte(0x83);
+        let ops = vec![operation(2, 9)];
+        let root = store.prepare_bound_candidate(base, ops.clone(), winner).unwrap();
+        wait_parts(&store, 0);
+        assert_eq!(root, expected_root(&snapshot, std::slice::from_ref(&ops)));
+        assert_eq!(std::fs::read(wal_path(&path)).unwrap(), empty);
+        assert_eq!(
+            store
+                .commit_bound_candidate(first_hash, B256::repeat_byte(0x42), lost, loser)
+                .unwrap(),
+            None
+        );
+        assert!(store.prepare_commit_parts(base, winner).unwrap());
+        let hash = B256::repeat_byte(0x43);
+        assert_eq!(store.commit_bound_candidate(base, hash, root, winner).unwrap(), Some(root));
+        let view = store.read_view_for(hash).unwrap().unwrap();
+        assert_eq!(view.value(&[1; 32]), Some(&[1][..]));
+        assert_eq!(view.value(&[2; 32]), Some(&[9][..]));
+        assert_eq!(view.value(&[3; 32]), None);
+        assert!(!store.contains(B256::repeat_byte(0x42)).unwrap());
+    }
+
+    /// Parts that name another root of the parent, another parent or another
+    /// root of the block are refused, and the commit makes its own.
+    #[test]
+    fn commit_parts_of_other_roots_are_refused_at_the_commit() {
+        for wrong in ["parent_root", "parent_hash", "root"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wrong.bin");
+            let (store, _) = parts_store(&path);
+            let (base, binding) = (store.base_block_hash(), B256::repeat_byte(0x84));
+            let ops = vec![operation(2, 7)];
+            let root = store.prepare_bound_candidate(base, ops.clone(), binding).unwrap();
+            let bad = B256::repeat_byte(0xee);
+            // Parts whose record and view would be recognized if used.
+            let parts = CommitParts {
+                parent_hash: if wrong == "parent_hash" { bad } else { base },
+                parent_root: if wrong == "parent_root" { bad } else { store.base_root() },
+                root: if wrong == "root" { bad } else { root },
+                view: store
+                    .read_view_for(base)
+                    .unwrap()
+                    .map(|view| view.with_operations(B256::ZERO, bad, &[operation(9, 9)])),
+                frame: OpenFrame::new(bad, bad, &[operation(9, 9)]),
+                _slot: PartsSlot::take(&store.commit_parts).unwrap(),
+            };
+            store.state.lock().unwrap().prepared.as_mut().unwrap().ahead =
+                Some(std::thread::spawn(move || parts));
+            let hash = B256::repeat_byte(0x41);
+            assert_eq!(store.commit_bound_candidate(base, hash, root, binding).unwrap(), Some(root));
+            let view = store.read_view_for(hash).unwrap().unwrap();
+            assert_eq!((view.root(), view.value(&[9; 32])), (root, None), "{wrong}");
+            wait_parts(&store, 0);
+            drop(store);
+            let (reopened, _) = parts_store(&path);
+            assert_eq!(reopened.root_for(hash).unwrap(), Some(root), "{wrong}");
+        }
+    }
+
+    /// The parts are made and the process ends before the append, once before
+    /// the commit and once inside it, after the admission: the log a restart
+    /// reads holds no trace of the block.
+    #[test]
+    fn a_crash_between_commit_parts_and_append_leaves_no_trace_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let path = live.join("crash.bin");
+        let (store, _) = parts_store(&path);
+        let base = store.base_block_hash();
+        let copy = |name: &str| {
+            // What a machine that stops now would find at its next start.
+            let to = dir.path().join(name);
+            std::fs::create_dir(&to).unwrap();
+            for entry in std::fs::read_dir(&live).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+            to.join("crash.bin")
+        };
+        let empty = std::fs::read(wal_path(&path)).unwrap();
+        let (binding, hash) = (B256::repeat_byte(0x85), B256::repeat_byte(0x41));
+        let root = store.prepare_bound_candidate(base, vec![operation(2, 7)], binding).unwrap();
+        assert!(store.prepare_commit_parts(base, binding).unwrap());
+        wait_made(&store);
+        let before = copy("before");
+
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.inject_wal_fault(WalFault::WaitThenFail(release.clone()));
+        let writer = Arc::clone(&store);
+        let task = std::thread::spawn(move || writer.commit_bound_candidate(base, hash, root, binding));
+        let started = std::time::Instant::now();
+        while !store.wal_in_flight() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let inside = copy("inside");
+        release.wait();
+        assert!(task.join().unwrap().is_err());
+        assert!(!store.contains(hash).unwrap());
+        assert!(store.read_view_for(hash).unwrap().is_none());
+        wait_parts(&store, 0);
+        for path in [&path, &before, &inside] {
+            assert_eq!(std::fs::read(wal_path(path)).unwrap(), empty);
+            let (reopened, _) = parts_store(path);
+            assert!(!reopened.contains(hash).unwrap());
+            // The block can be made again from there.
+            assert_eq!(
+                reopened.prepare_bound_candidate(base, vec![operation(2, 7)], binding).unwrap(),
+                root
+            );
+            assert!(reopened.prepare_commit_parts(base, binding).unwrap());
+            reopened.commit_bound_candidate(base, hash, root, binding).unwrap();
+            assert_ne!(std::fs::read(wal_path(path)).unwrap(), empty);
+        }
+    }
+
+    #[test]
+    fn no_more_than_two_commit_parts_exist_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = parts_store(&dir.path().join("two.bin"));
+        let (base, binding) = (store.base_block_hash(), B256::repeat_byte(0x86));
+        let held: Vec<_> =
+            (0..MAX_COMMIT_PARTS).map(|_| PartsSlot::take(&store.commit_parts).unwrap()).collect();
+        let root = store.prepare_bound_candidate(base, vec![operation(2, 7)], binding).unwrap();
+        assert!(!store.prepare_commit_parts(base, binding).unwrap());
+        drop(held);
+        assert!(store.prepare_commit_parts(base, binding).unwrap());
+        // Asked twice, they are made once.
+        assert!(!store.prepare_commit_parts(base, binding).unwrap());
+        assert_eq!(store.commit_parts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            store.commit_bound_candidate(base, B256::repeat_byte(0x41), root, binding).unwrap(),
+            Some(root)
+        );
+        wait_parts(&store, 0);
     }
 
     #[test]

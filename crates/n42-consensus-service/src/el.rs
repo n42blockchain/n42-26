@@ -86,6 +86,10 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// answers as without it. Nothing by default.
     fn commit_own_block(&self, _hash: alloy_primitives::B256) {}
 
+    /// The proposal of the own block `hash` was refused: what this layer made
+    /// ahead for its commit can go. Nothing by default.
+    fn own_block_not_proposed(&self, _hash: alloy_primitives::B256) {}
+
     /// Prepares the transactions the coming block is said to hold, in place
     /// of any list held before. A hint: it changes no answer of this layer.
     /// Nothing by default.

@@ -244,6 +244,38 @@ fn commit_at_permit_refusal_from(
     None
 }
 
+/// Whether the read view and the log record of an own block's commit are made
+/// as soon as its root is known (`N42_COMMIT_PARTS_AHEAD=1`, perf branch only,
+/// off by default), so that the commit at its permit starts with them.
+pub fn commit_parts_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_COMMIT_PARTS_AHEAD").is_ok_and(|v| v == "1"))
+}
+
+/// Why this node must not start with `N42_COMMIT_PARTS_AHEAD=1`, or `None`
+/// when it may (or the switch is off): it belongs to `N42_COMMIT_AT_PERMIT`
+/// and stands under the same conditions.
+pub fn commit_parts_ahead_refusal(profile1_node: bool) -> Option<String> {
+    commit_parts_ahead_refusal_from(profile1_node, |name| std::env::var(name).ok())
+}
+
+fn commit_parts_ahead_refusal_from(
+    profile1_node: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if var("N42_COMMIT_PARTS_AHEAD").as_deref() != Some("1") {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_COMMIT_PARTS_AHEAD refused: {why}"));
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if var("N42_COMMIT_AT_PERMIT").as_deref() != Some("1") {
+        return refuse("needs N42_COMMIT_AT_PERMIT=1");
+    }
+    commit_at_permit_refusal_from(profile1_node, var)
+}
+
 /// Takes back an own block published at its finish whose insert refused it:
 /// nothing more is built on it.
 pub fn withdraw(hash: B256) {
@@ -699,6 +731,31 @@ mod tests {
         let parsed: alloy_consensus::Header = serde_json::from_value(ours).expect("a header");
         assert_eq!(parsed.hash_slow(), header.hash());
         assert_eq!(&parsed, header.header());
+    }
+
+    #[test]
+    fn commit_parts_ahead_is_refused_on_profile1_and_without_the_commit_at_the_permit() {
+        let shape = [
+            "N42_COMMIT_PARTS_AHEAD",
+            "N42_COMMIT_AT_PERMIT",
+            "N42_BENCH_UNSAFE",
+            "N42_BUILD_ON_OUTPUT",
+            "N42_LEADER_INSERT_EXECUTED",
+            "N42_E1_SHARDED_OUTPUT",
+            "N42_E1_HEADER_VOTE",
+            "N42_PUBLISH_AT_FINISH",
+        ];
+        let refusal = |profile1: bool, off: &str| {
+            commit_parts_ahead_refusal_from(profile1, |name| {
+                (name != off && shape.contains(&name)).then(|| "1".to_owned())
+            })
+        };
+        assert_eq!(refusal(false, ""), None);
+        assert_eq!(refusal(true, "N42_COMMIT_PARTS_AHEAD"), None);
+        assert!(refusal(true, "").is_some());
+        for needed in &shape[1..] {
+            assert!(refusal(false, needed).is_some(), "{needed}");
+        }
     }
 
     #[test]

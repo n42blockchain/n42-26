@@ -3264,6 +3264,10 @@ fn main() {
         if let Some(refusal) = n42_node::build_on_output::commit_at_permit_refusal(profile1_node) {
             return Err(eyre::eyre!(refusal));
         }
+        if let Some(refusal) = n42_node::build_on_output::commit_parts_ahead_refusal(profile1_node)
+        {
+            return Err(eyre::eyre!(refusal));
+        }
         if let Some(refusal) = n42_node::execute_ahead::refusal(profile1_node) {
             return Err(eyre::eyre!(refusal));
         }

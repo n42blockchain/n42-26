@@ -1402,6 +1402,12 @@ where
                         let _ = n42_twig_core::qmdb_leaf_tree::apply_profile::take();
                     }
                     let root = store.prepare_bound_candidate(parent_hash, operations, key);
+                    if crate::build_on_output::commit_parts_ahead()
+                        && root.is_ok()
+                        && let Err(error) = store.prepare_commit_parts(parent_hash, key)
+                    {
+                        warn!(target: "payload_builder", %error, "commit parts not made ahead");
+                    }
                     if profiled {
                         let [leaves_us, index_us, slots_us, root_us] =
                             n42_twig_core::qmdb_leaf_tree::apply_profile::take();

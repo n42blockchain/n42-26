@@ -394,6 +394,21 @@ pub(super) fn commit_early(hash: B256) {
     });
 }
 
+/// Drops what was made ahead for the commit of the own block `hash`, whose
+/// proposal was refused (`N42_COMMIT_PARTS_AHEAD`; a no-op otherwise).
+pub(super) fn drop_parts(hash: B256) {
+    if !crate::build_on_output::commit_parts_ahead() {
+        return;
+    }
+    if let (Some(sealed), Some(store)) =
+        (crate::build_on_output::sealed(hash), crate::payload::builder_qmdb_store())
+        && let Err(error) =
+            store.drop_commit_parts(sealed.header.parent_hash, sealed.header.state_root)
+    {
+        tracing::warn!(target: "n42::el", %hash, %error, "commit parts not dropped");
+    }
+}
+
 /// How long the insert of a block built with a sharded output waits for
 /// its whole output.
 const MATERIALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);

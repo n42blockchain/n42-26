@@ -174,6 +174,13 @@ impl QmdbReadView {
         self.with_operations_in_pool(block_hash, root, operations, pool)
     }
 
+    /// This view as that of the block `block_hash`: for a view made before the
+    /// block had its hash.
+    pub(crate) fn of_block(mut self, block_hash: B256) -> Self {
+        self.block_hash = block_hash;
+        self
+    }
+
     fn with_operations_in_pool(
         &self,
         block_hash: B256,
