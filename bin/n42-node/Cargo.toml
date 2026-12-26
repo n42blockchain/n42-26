@@ -118,6 +118,8 @@ jemalloc-prof = ["jemalloc", "tikv-jemallocator/profiling", "tikv-jemalloc-sys/p
 # Fault-injection hooks for test rounds (AM41). Never in a production build;
 # the injections refuse chain 1144 even here.
 test-hooks = ["n42-network/test-hooks"]
+# A small QMDB replay limit for test chains; a release build with it does not compile.
+test-qmdb-limit = ["n42-node/test-qmdb-limit"]
 
 [dev-dependencies]
 tempfile.workspace = true

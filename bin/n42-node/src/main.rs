@@ -51,7 +51,10 @@ use n42_node::mobile_packet::mobile_packet_loop;
 use n42_node::mobile_reward::MobileRewardManager;
 use n42_node::persistence;
 use n42_node::qmdb_state::{gov5_qmdb_genesis_tree, gov5_replay_execution_genesis};
-use n42_node::qmdb_state_root::{DEFAULT_QMDB_REPLAY_DEPTH, Gov5QmdbStateRootStore};
+use n42_node::qmdb_state_root::{
+    DEFAULT_QMDB_REBASE_BLOCKS, DEFAULT_QMDB_REPLAY_DEPTH, Gov5QmdbStateRootStore,
+};
+use n42_node::stored_chain::StoredChain;
 use n42_node::rpc::{N42ApiServer, N42RpcServer};
 use n42_node::staking::StakingManager;
 use n42_node::tx_bridge::TxPoolBridge;
@@ -713,6 +716,8 @@ struct QmdbExecutionBootstrap {
     base_block_number: u64,
     base_block_hash: B256,
     base_root: B256,
+    /// The block a CP1 node was imported at; its base may be above that.
+    cp1_pivot: Option<(u64, B256, B256)>,
     genesis_header: Header,
     execution_genesis: Genesis,
     execution_profile: &'static str,
@@ -804,6 +809,7 @@ fn load_profile1_execution_base(
     genesis_header: Header,
     genesis_hash: B256,
     branch_state_path: &Path,
+    stored_chain: &Result<StoredChain, String>,
 ) -> eyre::Result<QmdbExecutionBootstrap> {
     // CP1: `n42-init-snapshot` started this node at a committed pivot.
     let data_dir = branch_state_path.parent().unwrap_or(Path::new("."));
@@ -815,6 +821,7 @@ fn load_profile1_execution_base(
             genesis_hash,
             branch_state_path,
             &anchor,
+            stored_chain,
         );
     }
     let tree = gov5_qmdb_genesis_tree(genesis)
@@ -859,6 +866,7 @@ fn load_profile1_execution_base(
         base_block_number: 0,
         base_block_hash: genesis_hash,
         base_root: root,
+        cp1_pivot: None,
         genesis_header,
         execution_genesis: genesis.clone(),
         execution_profile: "profile1",
@@ -879,9 +887,50 @@ fn load_profile1_cp1_base(
     genesis_hash: B256,
     branch_state_path: &Path,
     anchor: &cp1_anchor::Cp1Anchor,
+    stored_chain: &Result<StoredChain, String>,
 ) -> eyre::Result<QmdbExecutionBootstrap> {
-    let store = cp1_anchor::open_cp1_qmdb_store(anchor, chain_id, genesis_hash, branch_state_path)
-        .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    // An unreadable marker is refused or healed further on; here it counts as none.
+    let committed =
+        persistence::load_committed_head(&branch_state_path.with_file_name("vote_log.bin"))
+            .ok()
+            .flatten()
+            .map(|qc| qc.block_hash);
+    let (store, start) = cp1_anchor::open_cp1_qmdb_store(
+        anchor,
+        chain_id,
+        genesis_hash,
+        branch_state_path,
+        committed,
+        &|base, committed| match stored_chain {
+            Ok(chain) => chain.carries(base, committed),
+            // Reth repairs its files after a crash only when it opens them. A block the
+            // committed head descends from is on its chain all the same.
+            Err(_) if committed => Ok(()),
+            Err(error) => Err(format!("reth's files cannot be read yet: {error}")),
+        },
+    )
+    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    let base = start.base;
+    info!(
+        target: "n42::profile1",
+        block = base.identity.block_number,
+        hash = %base.hash,
+        root = %base.root,
+        from = if start.from_export { "an export" } else { "the imported snapshot" },
+        blocks_above = start.above,
+        blocks_to_the_limit = start.room,
+        "QMDB base of this start"
+    );
+    for refused in &start.refused {
+        info!(target: "n42::profile1", "QMDB export not taken as the base: {refused}");
+    }
+    if start.room as u64 <= 4 * DEFAULT_QMDB_REBASE_BLOCKS {
+        warn!(
+            target: "n42::profile1",
+            blocks_to_the_limit = start.room,
+            "the QMDB log is close to its limit above the base: this node stops taking blocks there unless a start finds an export it can take"
+        );
+    }
     // P's fields are pinned in the log (never evicted nor compacted away);
     // a log that lost them is repaired from header P+1, else the start is
     // refused (devlog-239).
@@ -906,22 +955,23 @@ fn load_profile1_cp1_base(
         q = anchor.q,
         live,
         executed_fields_loaded = loaded,
-        "QMDB execution base: the CP1 pivot"
+        "QMDB execution: the CP1 pivot"
     );
     Ok(QmdbExecutionBootstrap {
         store: Arc::new(store),
         checkpoint: QmdbPortableVerification {
             chain_id,
             genesis_hash: genesis_hash.0,
-            block_number: anchor.pivot_number,
-            block_hash: anchor.pivot_hash.0,
-            root: anchor.post_state_root.0,
+            block_number: base.identity.block_number,
+            block_hash: base.hash.0,
+            root: base.root.0,
             next_slot,
             live_count: live as u64,
         },
-        base_block_number: anchor.pivot_number,
-        base_block_hash: anchor.pivot_hash,
-        base_root: anchor.post_state_root,
+        base_block_number: base.identity.block_number,
+        base_block_hash: base.hash,
+        base_root: base.root,
+        cp1_pivot: Some((anchor.pivot_number, anchor.pivot_hash, anchor.post_state_root)),
         genesis_header,
         execution_genesis: genesis.clone(),
         execution_profile: "profile1-cp1",
@@ -1043,6 +1093,7 @@ fn load_gov5_genesis_execution_bootstrap(
         base_block_number: store_base_number,
         base_block_hash: store_base_hash,
         base_root: store_base_root,
+        cp1_pivot: None,
         genesis_header: genesis_entry.header().clone(),
         execution_genesis,
         execution_profile,
@@ -1246,6 +1297,7 @@ fn load_gov5_leaf_form_execution_bootstrap(
         base_block_number: header.block_number,
         base_block_hash,
         base_root,
+        cp1_pivot: None,
         genesis_header: genesis_entry.header().clone(),
         execution_genesis,
         execution_profile,
@@ -2461,6 +2513,25 @@ fn main() {
         }
         _ => None,
     };
+    let stored_chain = match &cli.command {
+        reth_ethereum_cli::Commands::Node(node) => {
+            let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
+            let node_dir = std::env::var("N42_DATA_DIR").unwrap_or_else(|_| "./n42-data".to_owned());
+            let branches = Path::new(&node_dir).join("gov5_qmdb_branches.bin");
+            // Nothing to ask for: reth's database may not even be there.
+            match n42_node::qmdb_state_root::exported_blocks(&branches) {
+                Ok(bases) if !bases.is_empty() => StoredChain::read(
+                    &datadir.db(),
+                    node.db.database_args(),
+                    &datadir.static_files(),
+                    bases.iter().map(|base| base.identity.block_number),
+                )
+                .map_err(|error| format!("{error:#}")),
+                _ => Ok(StoredChain::default()),
+            }
+        }
+        _ => Ok(StoredChain::default()),
+    };
     let ended = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
@@ -2794,6 +2865,7 @@ fn main() {
                 chain.genesis_header().clone(),
                 chain.genesis_hash(),
                 &data_dir.join("gov5_qmdb_branches.bin"),
+                &stored_chain,
             )?)
         } else if env_bool("N42_GOV5_QMDB_EXECUTION")
             || bootstrap_bundle.is_some()
@@ -3558,6 +3630,7 @@ fn main() {
         if trusted_state_root_base.is_some() {
             n42_node = n42_node.with_gov5_trusted_state_root();
         }
+        let cp1_pivot = qmdb_execution.as_ref().and_then(|bootstrap| bootstrap.cp1_pivot);
         let qmdb_execution_base = qmdb_execution
             .as_ref()
             .map(|bootstrap| {
@@ -5578,7 +5651,7 @@ fn main() {
                             &data_dir,
                             chain_id,
                             genesis_hash,
-                            qmdb_execution_base,
+                            cp1_pivot.or(qmdb_execution_base),
                             canonical,
                         ),
                         cp1_anchor::Cp1Anchor::read_committed_anchor(
@@ -6705,7 +6778,7 @@ mod profile1_execution_base_tests {
         };
         let hash = header.hash_slow();
         let path = dir.path().join("gov5_qmdb_branches.bin");
-        let base = load_profile1_execution_base(&genesis, 4453, header, hash, &path).unwrap();
+        let base = load_profile1_execution_base(&genesis, 4453, header, hash, &path, &Ok(StoredChain::default())).unwrap();
         assert_eq!(base.store.max_replay_depth(), DEFAULT_QMDB_REPLAY_DEPTH);
     }
 }

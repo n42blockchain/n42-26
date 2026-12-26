@@ -92,11 +92,13 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
     assert!(mismatched.anchor_quorum_certificate().is_err());
 
     // The node's QMDB store opens on the base at P.
-    let store = cp1_anchor::open_cp1_qmdb_store(
+    let (store, _) = cp1_anchor::open_cp1_qmdb_store(
         &written.anchor,
         1144,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
+        None,
+        &|_, _| Ok(()),
     )
     .unwrap();
     assert_eq!(
@@ -115,6 +117,8 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         1144,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
+        None,
+        &|_, _| Ok(()),
     )
     .unwrap_err()
     .to_string();
@@ -124,6 +128,8 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         1145,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
+        None,
+        &|_, _| Ok(()),
     )
     .unwrap_err()
     .to_string();

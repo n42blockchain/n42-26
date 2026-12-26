@@ -37,7 +37,41 @@ this node before a claimed height is ignored. It has nothing to do with the stor
 - `a_profile1_start_uses_the_default_replay_limit` and `cp1_init_writes_a_datadir_the_node_starts_from`: the store that a
   start from genesis and one from a snapshot open has this limit.
 
+## A start on a newer base (2026-12-26)
+
+A Profile 1 node that was imported from a snapshot (P) can start on a newer base than P. The limit bounds the blocks
+between two starts.
+
+**Exports.** Every 20,000 blocks the running node writes its whole tree to
+`gov5_qmdb_branches.bin.rolling.<block>.base.qmdb`: one temporary name, synced, renamed, the directory synced; only then
+older exports go. Two stay: the new one, and the newest that it descends from, because the new one may be too close to
+the head at the next start, or be a block the chain leaves. The interval counts from the newest export, not from the
+start of the process. The one file an earlier program wrote (without a number) is read as well.
+
+**Choice at a start.** The newest export that passes all of this:
+
+1. chain, genesis and height are what the log gives for its block, and its root is the log's;
+2. the committed head descends from its block and is 8,192 blocks or more above it. A node whose log does not hold the
+   committed head yet takes the end of the longest line, and then the finalized block has to be that far above;
+3. Reth's block at that height is the same, the state root the next header carries is the export's, and Reth's head is
+   8,192 or more above. This is read before Reth opens its database. If the files cannot be read before Reth has
+   repaired them, a block the committed head descends from is taken all the same;
+4. the file's digest, and the root computed from its entries.
+
+If none passes, the base is P, whose file is checked against `cp1-anchor.json` at every start and is never replaced. If
+the log is longer than the limit above that, the start ends with the reason for each export and writes nothing. The log
+line `QMDB base of this start` names the block, whether it is an export or P, the blocks above it and the blocks left to
+the limit; each export that was not taken has a line with its reason.
+
+**Not changed.** The checkpoint, P's base file and the log stay as they are, so the program before this one opens the
+directory as before, as long as P is in reach for it. The log still grows for the life of the directory and is read
+whole at a start. Proofs of old state (`qmdb` archive reads) begin at the base in use, not at P.
+
+**A smaller limit for tests.** The feature `test-qmdb-limit` sets the limit to 64, the interval to 16 and the margin to
+8. A build without debug assertions does not compile with it.
+
+Tests: `qmdb_state_root/exports_tests.rs`, `stored_chain.rs`.
+
 ## Next
 
-Folding: write the state of an old committed block as the new base and drop the records below it. Then the log, the memory
-for it and the time of a start stop growing, and the limit is only a guard.
+Folding: drop the log's records below the base as well. Then the log and the time to read it stop growing.

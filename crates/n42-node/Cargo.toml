@@ -101,6 +101,10 @@ metrics.workspace = true
 rayon.workspace = true
 rand.workspace = true
 
+[features]
+# A replay limit and export interval small enough for a test chain. Not for release.
+test-qmdb-limit = []
+
 [dev-dependencies]
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }

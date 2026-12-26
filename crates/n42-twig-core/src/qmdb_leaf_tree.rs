@@ -1165,19 +1165,8 @@ impl QmdbLeafTree {
         prefix_count: usize,
     ) -> Result<(Self, QmdbLeafFormHeader), QmdbLeafFormIoError> {
         let mut reader = DigestReader::new(reader);
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM {
-            return Err(QmdbLeafFormIoError::WrongMagic);
-        }
-        let chain_id = reader.u64()?;
-        let genesis_hash = reader.hash()?;
-        let block_number = reader.u64()?;
-        let block_hash = reader.hash()?;
-        let root = reader.hash()?;
-        let next_slot = reader.u64()?;
-        let twig_count = reader.u64()?;
-        let live_count = reader.u64()?;
+        let mut header = Self::header_of(&mut reader)?;
+        let (next_slot, twig_count, live_count) = (header.next_slot, header.twigs, header.live);
         let mut builder = LeafTreeBuilder::new(next_slot, twig_count)?;
         let mut genesis_prefix_leaves = Vec::new();
 
@@ -1260,20 +1249,37 @@ impl QmdbLeafTree {
             ));
         }
         let tree = builder.finish(live_count)?;
-        Ok((
-            tree,
-            QmdbLeafFormHeader {
-                chain_id,
-                genesis_hash,
-                block_number,
-                block_hash,
-                root,
-                next_slot,
-                twigs: twig_count,
-                live: live_count,
-                genesis_prefix_leaves,
-            },
-        ))
+        header.genesis_prefix_leaves = genesis_prefix_leaves;
+        Ok((tree, header))
+    }
+
+    /// Only the header of a leaf-form file, without the genesis prefix leaves. Nothing
+    /// is authenticated: the file's digest is behind the whole tree.
+    pub fn read_leaf_form_header<R: Read>(
+        reader: R,
+    ) -> Result<QmdbLeafFormHeader, QmdbLeafFormIoError> {
+        Self::header_of(&mut DigestReader::new(reader))
+    }
+
+    fn header_of<R: Read>(
+        reader: &mut DigestReader<R>,
+    ) -> Result<QmdbLeafFormHeader, QmdbLeafFormIoError> {
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic)?;
+        if &magic != PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM {
+            return Err(QmdbLeafFormIoError::WrongMagic);
+        }
+        Ok(QmdbLeafFormHeader {
+            chain_id: reader.u64()?,
+            genesis_hash: reader.hash()?,
+            block_number: reader.u64()?,
+            block_hash: reader.hash()?,
+            root: reader.hash()?,
+            next_slot: reader.u64()?,
+            twigs: reader.u64()?,
+            live: reader.u64()?,
+            genesis_prefix_leaves: Vec::new(),
+        })
     }
 }
 

@@ -13,8 +13,10 @@
 use alloy_primitives::B256;
 use n42_consensus_service::committed_head_resolver::AnchorRecord;
 use n42_node::qmdb_state_root::{
-    DEFAULT_QMDB_REPLAY_DEPTH, Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path,
+    BaseAtStart, BaseCheck, DEFAULT_QMDB_REPLAY_DEPTH, Gov5QmdbStateRootStore, QmdbBase,
+    QmdbBaseIdentity, base_file_path,
 };
+use n42_twig_core::qmdb_leaf_tree::QmdbLeafTree;
 use std::path::{Path, PathBuf};
 
 /// The file name, in the node's data directory (`N42_DATA_DIR`).
@@ -532,14 +534,18 @@ impl Cp1Anchor {
 /// checkpoint (`branch_state_path`), and it must be labelled with this
 /// chain, P, hash(P) and the state root after P that `anchor` records.
 /// Blocks the node executed since then are replayed from the checkpoint's
-/// WAL as on any start. (Used by the node, and by the init binary's tests.)
+/// WAL as on any start, from the newest export that can be the base if there
+/// is one ([`Gov5QmdbStateRootStore::persistent_on_newest_base`]); P's tree is
+/// then not read. (Used by the node, and by the init binary's tests.)
 #[allow(dead_code)]
 pub fn open_cp1_qmdb_store(
     anchor: &Cp1Anchor,
     chain_id: u64,
     genesis_hash: B256,
     branch_state_path: &Path,
-) -> eyre::Result<Gov5QmdbStateRootStore> {
+    committed: Option<B256>,
+    check: BaseCheck<'_>,
+) -> eyre::Result<(Gov5QmdbStateRootStore, BaseAtStart)> {
     if (anchor.chain_id, anchor.genesis_hash) != (chain_id, genesis_hash) {
         return Err(eyre::eyre!(
             "{CP1_ANCHOR_FILE} is for chain {} genesis {}, this node runs chain {chain_id} genesis {genesis_hash}",
@@ -548,7 +554,9 @@ pub fn open_cp1_qmdb_store(
         ));
     }
     let base = base_file_path(branch_state_path);
-    let (tree, header) = Gov5QmdbStateRootStore::read_base_file(&base)
+    let header = std::fs::File::open(&base)
+        .map_err(|error| error.to_string())
+        .and_then(|file| QmdbLeafTree::read_leaf_form_header(file).map_err(|e| e.to_string()))
         .map_err(|error| eyre::eyre!("CP1 QMDB base {}: {error}", base.display()))?;
     let found = (
         header.chain_id,
@@ -580,19 +588,24 @@ pub fn open_cp1_qmdb_store(
             expected.4
         ));
     }
-    Ok(Gov5QmdbStateRootStore::persistent_from_leaf_tree(
-        anchor.pivot_hash,
-        anchor.post_state_root,
-        tree,
+    let origin = QmdbBase {
+        identity: QmdbBaseIdentity {
+            chain_id,
+            genesis_hash,
+            block_number: anchor.pivot_number,
+        },
+        hash: anchor.pivot_hash,
+        root: anchor.post_state_root,
+    };
+    Gov5QmdbStateRootStore::persistent_on_newest_base(
+        origin,
+        || Ok(Gov5QmdbStateRootStore::read_base_file(&base)?.0),
         DEFAULT_QMDB_REPLAY_DEPTH,
         branch_state_path.to_path_buf(),
+        committed,
+        check,
     )
-    .map_err(|error| eyre::eyre!("CP1 QMDB store: {error}"))?
-    .with_identity(QmdbBaseIdentity {
-        chain_id,
-        genesis_hash,
-        block_number: anchor.pivot_number,
-    }))
+    .map_err(|error| eyre::eyre!("CP1 QMDB store: {error}"))
 }
 
 /// Installs the executed-fields log of a node started by CP1, with the pivot

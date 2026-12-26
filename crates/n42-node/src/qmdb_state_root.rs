@@ -54,24 +54,33 @@ use crate::{
     },
 };
 
+mod exports;
+pub use exports::{BASE_MARGIN, BaseAtStart, BaseCheck, QmdbBase, exported_blocks};
+
 /// How many blocks a store may hold above its base, along one branch.
 ///
-/// The base is fixed when the store is made (genesis, or the block of an
-/// imported snapshot) and nothing moves it while the node runs, so this is
-/// also how far a chain can go on one data directory: a block whose parent is
-/// deeper than this is refused, live and after a restart. It is no part of the
-/// chain's rules, only a bound on the work and memory of a start, which reads
-/// the whole branch-state log and replays it twice.
+/// The base is fixed when the store is opened and nothing moves it while the
+/// node runs: a block whose parent is deeper than this is refused. A Profile 1
+/// node that was imported from a snapshot takes a newer base at its next start
+/// ([`Gov5QmdbStateRootStore::persistent_on_newest_base`]), so there this bounds
+/// one run; elsewhere it is how far a chain can go on one data directory. It is
+/// no part of the chain's rules, only a bound on the work and memory of a start,
+/// which reads the whole branch-state log and replays what is above the base
+/// twice.
 ///
-/// What a block costs: about 300 bytes in memory for as long as the store
-/// lives, its record in the log, and some 90 microseconds of a start (20 writes
-/// a block). At the full depth a start takes minutes. Folding old blocks into
-/// the base is to replace this limit; until then it must stay well above the
-/// blocks a data directory is meant to live for.
+/// What a block above the base costs: about 300 bytes in memory for as long as
+/// the store lives, its record in the log, and some 90 microseconds of a start
+/// (20 writes a block). At the full depth a start takes minutes.
 ///
 /// Every start uses this one value. Only the modes other than Profile 1 can
 /// set another with `N42_QMDB_REPLAY_DEPTH`.
+#[cfg(not(feature = "test-qmdb-limit"))]
 pub const DEFAULT_QMDB_REPLAY_DEPTH: usize = 4_194_304;
+#[cfg(feature = "test-qmdb-limit")]
+pub const DEFAULT_QMDB_REPLAY_DEPTH: usize = 64;
+
+#[cfg(all(feature = "test-qmdb-limit", not(debug_assertions)))]
+compile_error!("`test-qmdb-limit` is for test chains and is not built for release");
 
 /// Upper bound on hot undo records. The byte budget and retained leaf heaps
 /// can shorten this window; older branches rebuild from the authenticated base.
@@ -80,8 +89,11 @@ const RETAINED_UNDO_BYTES: usize = 256 * 1024 * 1024;
 const RESIDENT_OPERATION_BYTES: usize = 128 * 1024 * 1024;
 const PREPARED_CANDIDATE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Committed blocks between two background rewrites of the base file.
+/// Committed blocks between two exports of the tree.
+#[cfg(not(feature = "test-qmdb-limit"))]
 pub const DEFAULT_QMDB_REBASE_BLOCKS: u64 = 20_000;
+#[cfg(feature = "test-qmdb-limit")]
+pub const DEFAULT_QMDB_REBASE_BLOCKS: u64 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredQmdbBlock {
@@ -388,7 +400,8 @@ pub struct Gov5QmdbStateRootStore {
     persistence_path: Option<PathBuf>,
     wal_read_path: Option<Arc<PathBuf>>,
     rebase_every: u64,
-    commits_since_rebase: AtomicU64,
+    /// How far above the base the newest export is.
+    exported_depth: AtomicU64,
     rebase_in_flight: Arc<AtomicBool>,
     state: Mutex<QmdbBranchState>,
     /// Serializes commits end to end (tree work, insert, WAL append). WAL order
@@ -539,6 +552,14 @@ pub enum Gov5QmdbStateRootError {
     Persistence(String),
     #[error("persisted QMDB branch state does not match the authenticated base")]
     PersistedBaseMismatch,
+    #[error(
+        "the QMDB log is {above} blocks above its base, the store takes no more than {limit}, and no export of the tree can be the base: {refused}. Nothing was changed"
+    )]
+    NoBaseInReach {
+        above: usize,
+        limit: usize,
+        refused: String,
+    },
 }
 
 impl From<QmdbLeafFormIoError> for Gov5QmdbStateRootError {
@@ -654,7 +675,7 @@ impl Gov5QmdbStateRootStore {
                 .and_then(|value| value.parse().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(DEFAULT_QMDB_REBASE_BLOCKS),
-            commits_since_rebase: AtomicU64::new(0),
+            exported_depth: AtomicU64::new(0),
             rebase_in_flight: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(QmdbBranchState {
                 blocks: HashMap::new(),
@@ -719,9 +740,29 @@ impl Gov5QmdbStateRootStore {
     pub fn persistent_from_leaf_tree(
         base_block_hash: B256,
         base_root: B256,
+        tree: QmdbLeafTree,
+        max_replay_depth: usize,
+        path: PathBuf,
+    ) -> Result<Self, Gov5QmdbStateRootError> {
+        let stored = exports::read_stored_blocks(&path)?;
+        Self::persistent_on(
+            base_block_hash,
+            base_root,
+            tree,
+            max_replay_depth,
+            path,
+            stored,
+        )
+    }
+
+    /// Opens the store at `path` on this base; `stored` is what lies there.
+    fn persistent_on(
+        base_block_hash: B256,
+        base_root: B256,
         mut tree: QmdbLeafTree,
         max_replay_depth: usize,
         path: PathBuf,
+        stored: Option<exports::StoredBlocks>,
     ) -> Result<Self, Gov5QmdbStateRootError> {
         let rebuilt = B256::from(tree.root());
         if rebuilt != base_root {
@@ -757,23 +798,16 @@ impl Gov5QmdbStateRootStore {
         )?;
         store.persistence_path = Some(path.clone());
         store.wal_read_path = Some(Arc::new(wal_path(&path)));
-        match std::fs::File::open(&path) {
-            Ok(file) => {
-                let persisted: PersistedQmdbBranchState =
-                    bincode::deserialize_from(std::io::BufReader::new(file))
-                        .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
-                if persisted.version != PERSISTED_BRANCH_STATE_VERSION {
-                    return Err(Gov5QmdbStateRootError::PersistedBaseMismatch);
+        match stored {
+            Some(persisted) => {
+                if let Some(end) = persisted.torn_at {
+                    truncate_incomplete_wal(&wal_path(&path), end)?;
                 }
-                let mut blocks = persisted
-                    .blocks
-                    .into_iter()
-                    .map(|(hash, block)| (hash, IndexedQmdbBlock::resident(block)))
-                    .collect();
-                load_wal(&wal_path(&path), &mut blocks)?;
+                let mut blocks = persisted.blocks;
                 // Earlier releases rolled the base file forward in place and left
-                // the checkpoint on the old base. Such a base is still authentic
-                // when the retained lineage reaches it with the same root.
+                // the checkpoint on the old base, and an export is a base above
+                // that of the checkpoint. Such a base is authentic when the
+                // retained lineage reaches it with the same root.
                 let same_base = persisted.base_block_hash == store.base_block_hash
                     && persisted.base_root == store.base_root;
                 if !same_base
@@ -797,12 +831,7 @@ impl Gov5QmdbStateRootStore {
                 state.blocks = blocks;
                 validate_persisted_blocks(&store, &mut state)?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                store.persist_checkpoint_locked(&HashMap::new())?;
-            }
-            Err(error) => {
-                return Err(Gov5QmdbStateRootError::Persistence(error.to_string()));
-            }
+            None => store.persist_checkpoint_locked(&HashMap::new())?,
         }
         // Open once, after recovery has truncated any torn tail, and keep the
         // handle for the store's lifetime instead of re-opening per block.
@@ -2001,10 +2030,21 @@ impl Gov5QmdbStateRootStore {
         if self.persistence_path.is_none() {
             return;
         }
-        let commits = self.commits_since_rebase.fetch_add(1, Ordering::Relaxed) + 1;
-        if commits < self.rebase_every {
+        // Counted from the newest export, so that a restart does not put it off.
+        let Ok(depth) = self.state.lock().map(|state| state.tree_depth as u64) else {
             return;
+        };
+        let exported = self.exported_depth.load(Ordering::Relaxed);
+        // Not nearer than the margin: else both kept exports could lie within it.
+        if depth >= exported.saturating_add(self.rebase_every.max(BASE_MARGIN)) {
+            self.export_in_background();
         }
+    }
+
+    fn export_in_background(&self) {
+        let Some(path) = self.persistence_path.clone() else {
+            return;
+        };
         if self
             .rebase_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2012,8 +2052,10 @@ impl Gov5QmdbStateRootStore {
         {
             return;
         }
-        self.commits_since_rebase.store(0, Ordering::Relaxed);
-        let (tree, at, depth) = match self.state.lock() {
+        let exported: HashSet<B256> = (exported_blocks(&path).unwrap_or_default().iter())
+            .map(|export| export.hash)
+            .collect();
+        let (tree, at, depth, below) = match self.state.lock() {
             Ok(mut state) => {
                 let tip_not_durable =
                     state.pending_durable.is_some() && state.pending_durable == Some(state.tree_at);
@@ -2021,7 +2063,10 @@ impl Gov5QmdbStateRootStore {
                     self.rebase_in_flight.store(false, Ordering::Release);
                     return;
                 }
-                (state.tree.clone(), state.tree_at, state.tree_depth)
+                let at = state.tree_at;
+                let below =
+                    exports::newest_below(&state.blocks, &exported, self.base_block_hash, at);
+                (state.tree.clone(), at, state.tree_depth, below)
             }
             Err(_) => {
                 self.rebase_in_flight.store(false, Ordering::Release);
@@ -2035,28 +2080,35 @@ impl Gov5QmdbStateRootStore {
                 return;
             }
         };
-        let rolling =
-            rolling_checkpoint_path(self.persistence_path.as_ref().expect("checked above"));
-        let identity = self.identity;
+        // Also when the write fails: the next attempt is as far away.
+        self.exported_depth.store(depth as u64, Ordering::Relaxed);
+        let block_number = self.identity.block_number.saturating_add(depth as u64);
+        let base = QmdbBase {
+            identity: QmdbBaseIdentity {
+                block_number,
+                ..self.identity
+            },
+            hash: at,
+            root,
+        };
         let in_flight = self.rebase_in_flight.clone();
-        let block_number = identity.block_number.saturating_add(depth as u64);
         std::thread::Builder::new()
             .name("qmdb-rebase".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                match write_base_file(&rolling, &tree, identity, block_number, at, root) {
+                match exports::write_export(&path, &tree, &base, below) {
                     Ok(()) => tracing::info!(
                         target: "n42::qmdb",
                         block_number,
                         %at,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         live = tree.len(),
-                        "QMDB base file rewritten in the background"
+                        "QMDB tree exported"
                     ),
                     Err(error) => tracing::error!(
                         target: "n42::qmdb",
                         %error,
-                        "QMDB base file rewrite failed; the previous base stays in use"
+                        "QMDB export failed; the earlier exports stay"
                     ),
                 }
                 in_flight.store(false, Ordering::Release);
@@ -2238,12 +2290,37 @@ fn write_base_file(
     root: B256,
 ) -> Result<(), Gov5QmdbStateRootError> {
     let path = base_file_path(checkpoint_path);
+    let tmp = path.with_extension("qmdb.tmp");
+    write_base_file_as(
+        &path,
+        &tmp,
+        tree,
+        identity,
+        block_number,
+        block_hash,
+        root,
+        |_| (),
+    )
+}
+
+/// Writes `tmp` whole, syncs it, gives it its name and syncs the directory. `reached`
+/// hears of each of these steps, for a test that ends the process there.
+#[allow(clippy::too_many_arguments)]
+fn write_base_file_as(
+    path: &Path,
+    tmp: &Path,
+    tree: &QmdbLeafTree,
+    identity: QmdbBaseIdentity,
+    block_number: u64,
+    block_hash: B256,
+    root: B256,
+    reached: impl Fn(&str),
+) -> Result<(), Gov5QmdbStateRootError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
     }
-    let tmp = path.with_extension("qmdb.tmp");
-    let file = std::fs::File::create(&tmp)
+    let file = std::fs::File::create(tmp)
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
     tree.write_leaf_form_v2(
@@ -2254,19 +2331,24 @@ fn write_base_file(
         &block_hash.0,
         &root.0,
     )?;
+    reached("qmdb_export_unsynced");
     writer
         .into_inner()
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?
         .sync_all()
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
-    std::fs::rename(&tmp, &path)
-        .and_then(|()| n42_jmt::snapshot::sync_parent_directory(&path))
+    reached("qmdb_export_synced");
+    std::fs::rename(tmp, path)
+        .and_then(|()| {
+            reached("qmdb_export_renamed");
+            n42_jmt::snapshot::sync_parent_directory(path)
+        })
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))
 }
 
-/// Checkpoint stem of the rolling export. The tree can sit on an unfinalized
-/// side branch or ahead of Reth's durable head, so this copy must never replace
-/// the base file a restart opens: a start from it could not reach Reth's head.
+/// Checkpoint stem of the exports. The tree can sit on an unfinalized side
+/// branch or ahead of Reth's durable head, so an export never replaces the base
+/// file: a start looks first whether it can be the base.
 fn rolling_checkpoint_path(checkpoint_path: &Path) -> PathBuf {
     let mut rolling = checkpoint_path.as_os_str().to_os_string();
     rolling.push(".rolling");
@@ -2333,11 +2415,11 @@ fn open_wal_file(path: &Path) -> Result<QmdbWalFile, Gov5QmdbStateRootError> {
 fn load_wal(
     path: &Path,
     blocks: &mut HashMap<B256, IndexedQmdbBlock>,
-) -> Result<(), Gov5QmdbStateRootError> {
+) -> Result<Option<u64>, Gov5QmdbStateRootError> {
     use std::io::{BufReader, ErrorKind, Read};
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Gov5QmdbStateRootError::Persistence(error.to_string())),
     };
     let mut reader = BufReader::with_capacity(128 * 1024, file);
@@ -2354,8 +2436,7 @@ fn load_wal(
         }
         if let Err(error) = reader.read_exact(&mut length[1..]) {
             if error.kind() == ErrorKind::UnexpectedEof {
-                truncate_incomplete_wal(path, offset)?;
-                break;
+                return Ok(Some(offset));
             }
             return Err(Gov5QmdbStateRootError::Persistence(error.to_string()));
         }
@@ -2380,8 +2461,7 @@ fn load_wal(
             .and_then(|()| reader.read_exact(&mut checksum))
         {
             if error.kind() == ErrorKind::UnexpectedEof {
-                truncate_incomplete_wal(path, offset)?;
-                break;
+                return Ok(Some(offset));
             }
             return Err(Gov5QmdbStateRootError::Persistence(error.to_string()));
         }
@@ -2427,7 +2507,7 @@ fn load_wal(
                 Gov5QmdbStateRootError::Persistence("QMDB WAL frame length overflow".into())
             })?;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn truncate_incomplete_wal(path: &Path, valid_len: u64) -> Result<(), Gov5QmdbStateRootError> {
@@ -3624,9 +3704,11 @@ mod tests {
             let mut state = store.state.lock().unwrap();
             state.pending_durable = Some(state.tree_at);
         }
-        store.maybe_rebase_in_background();
+        store.export_in_background();
         assert!(!store.rebase_in_flight.load(Ordering::Acquire));
-        assert!(!base_file_path(&rolling_checkpoint_path(&path)).exists());
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !(entry.unwrap().file_name().to_string_lossy()).contains(".rolling")
+        }));
         store.state.lock().unwrap().pending_durable = None;
     }
 
@@ -3763,7 +3845,7 @@ mod tests {
                 .prepare_candidate(base.base_block_hash(), vec![operation(1, 9)])
                 .unwrap();
             if background {
-                store.maybe_rebase_in_background();
+                store.export_in_background();
                 let started = std::time::Instant::now();
                 while store.rebase_in_flight.load(Ordering::Acquire) {
                     assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -3774,7 +3856,9 @@ mod tests {
             }
             assert!(store.state.lock().unwrap().prepared.is_none());
             let written = if background {
-                rolling_checkpoint_path(&path)
+                let mut export = rolling_checkpoint_path(&path).into_os_string();
+                export.push(".0");
+                PathBuf::from(export)
             } else {
                 path.clone()
             };
@@ -4242,7 +4326,9 @@ mod tests {
             bytes.extend_from_slice(&suffix[..cut]);
             std::fs::write(&path, bytes).unwrap();
             let mut blocks = HashMap::new();
-            load_wal(&path, &mut blocks).unwrap();
+            if let Some(end) = load_wal(&path, &mut blocks).unwrap() {
+                truncate_incomplete_wal(&path, end).unwrap();
+            }
             assert_eq!(blocks.len(), 1, "cut={cut}");
             assert_eq!(blocks[&first].materialize(first).unwrap(), block);
             assert_eq!(std::fs::read(&path).unwrap(), prefix, "cut={cut}");
