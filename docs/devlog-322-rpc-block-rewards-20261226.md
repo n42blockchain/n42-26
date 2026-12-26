@@ -22,3 +22,8 @@ the index: changing it there would change what the block is.
 ## State
 
 Unit tests: two blocks in a row with both rewards, one reward, none; the parameters.
+
+Seven members, a chain with a reward of 1 coin for the coinbase and for the faucet, Blockscout 12.2.0 at one of them:
+246 rewards of 123 blocks have the right index, receiver and amount in the node's answer and in the explorer, and the
+explorer has every token, transfer, balance and inner call that was compared. With the place alone as the index the
+explorer repeated a failing insert, and had none of these.

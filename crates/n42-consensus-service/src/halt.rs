@@ -256,7 +256,7 @@ impl Halt {
         self.unwritten.store(self.path.is_some(), Ordering::SeqCst);
         let written = self.path.as_deref().map(|path| write_all(path, &evidence));
         if let (Some(path), Some(Err(error))) = (&self.path, written) {
-            tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{HALT_UNWRITTEN}. Do not restart this node: without the file it would not start halted");
+            error.log(path, &format!("{HALT_UNWRITTEN}. Do not restart this node: without the file it would not start halted"));
         } else {
             self.unwritten.store(false, Ordering::SeqCst);
         }
@@ -283,7 +283,7 @@ impl Halt {
                 true
             }
             Err(error) => {
-                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{HALT_STILL_UNWRITTEN}: do not restart this node");
+                error.log(path, &format!("{HALT_STILL_UNWRITTEN}: do not restart this node"));
                 false
             }
         }
@@ -324,9 +324,38 @@ impl Halt {
     }
 }
 
+/// What of a halt could not be written.
+#[derive(Debug)]
+enum Unwritten {
+    /// One of the halt's own files: a restart may not be halted.
+    Files(std::io::Error),
+    /// Only its line in the note of the first start.
+    Note(std::io::Error),
+}
+
+impl From<std::io::Error> for Unwritten {
+    fn from(error: std::io::Error) -> Self {
+        Self::Files(error)
+    }
+}
+
+impl Unwritten {
+    /// `files` is the line where one of the halt's own files is missing.
+    fn log(&self, path: &Path, files: &str) {
+        match self {
+            Self::Files(error) => {
+                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{files}")
+            }
+            Self::Note(error) => {
+                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "the halt's files are written, so a restart is halted; only {} does not have the halt yet", crate::first_start::FIRST_START_FILE)
+            }
+        }
+    }
+}
+
 /// Writes the files of the evidence that are not there. One that cannot be read stays as
 /// it is. Returns whether anything was written.
-fn write_all(path: &Path, evidence: &HaltEvidence) -> std::io::Result<bool> {
+fn write_all(path: &Path, evidence: &HaltEvidence) -> Result<bool, Unwritten> {
     let mut written = false;
     // The note keeps it also when people have ended the halt. Its failure is told after the
     // files are written.
@@ -346,7 +375,7 @@ fn write_all(path: &Path, evidence: &HaltEvidence) -> std::io::Result<bool> {
         write_synced(path, evidence)?;
         written = true;
     }
-    noted.map(|()| written)
+    noted.map(|()| written).map_err(Unwritten::Note)
 }
 
 fn write_synced(path: &Path, evidence: &HaltEvidence) -> std::io::Result<()> {
@@ -500,6 +529,34 @@ mod tests {
             std::fs::rename(dir.path().join(file), dir.path().join("kept.json")).unwrap();
         }
         assert!(!Halt::open(dir.path()).unwrap().is_halted());
+    }
+
+    /// A missing note is told apart from a missing file of the halt.
+    #[test]
+    fn a_missing_note_is_no_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::first_start::begin(
+            dir.path(),
+            B256::ZERO,
+            &[1; 48],
+            crate::first_start::FirstStart::New {},
+            "test",
+        )
+        .unwrap();
+        let path = dir.path().join(HALT_FILE);
+        let block = |name: &str| std::fs::create_dir(dir.path().join(name)).unwrap();
+        block("first_start.json.tmp");
+        block(&format!("{HALT_FILE}.tmp"));
+        assert!(matches!(
+            write_all(&path, &evidence(1)),
+            Err(Unwritten::Files(_))
+        ));
+        std::fs::remove_dir(dir.path().join(format!("{HALT_FILE}.tmp"))).unwrap();
+        assert!(matches!(
+            write_all(&path, &evidence(1)),
+            Err(Unwritten::Note(_))
+        ));
+        assert!(Halt::open(dir.path()).unwrap().is_halted());
     }
 
     /// The evidence file cannot be written when the halt trips: the node is
