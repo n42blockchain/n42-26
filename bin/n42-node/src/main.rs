@@ -3344,13 +3344,12 @@ fn main() {
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
             let dir = data_dir.clone();
             let _ = n42_consensus::void_views::NOTE_WRONG_HEAD.set(Box::new(move |line| {
-                // This halt has no other file.
-                for _ in 0..10 {
+                // This halt has no other file. No waiting: the node is to end.
+                for _ in 0..3 {
                     let Err(error) = first_start::add_halt(&dir, line) else {
                         return;
                     };
                     error!(target: "n42::cli", %error, "the halt is not in the note");
-                    std::thread::sleep(Duration::from_millis(200));
                 }
             }));
         }

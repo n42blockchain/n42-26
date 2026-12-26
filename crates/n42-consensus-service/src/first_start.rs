@@ -168,7 +168,15 @@ pub fn begin(
         if note.first_start == first_start || begun(dir)? {
             return Ok(());
         }
-        // An earlier start ended before it began: this one is the first.
+        // An earlier start ended before it began: this one is the first. Without a floor of
+        // its own it goes on with that of the vote log.
+        let given = crate::wait_record::load_wait(&dir.join("vote_log.bin"))?
+            .map(|wait| wait.given)
+            .filter(|given| *given > 0);
+        let first_start = match (first_start, given) {
+            (FirstStart::NoFloor {}, Some(floor)) => FirstStart::Floor { floor },
+            (first_start, _) => first_start,
+        };
         let note = Note {
             first_start,
             at_unix_ms: now_ms(),
@@ -285,6 +293,15 @@ mod tests {
         begin_with(dir.path(), 8).unwrap();
         let note = load(dir.path()).unwrap().unwrap();
         assert_eq!(note.first_start, FirstStart::Floor { floor: 8 });
+        // Without a floor in the command the one of the vote log goes on.
+        begin(dir.path(), CHAIN, &KEY, FirstStart::NoFloor {}, "test").unwrap();
+        assert_eq!(kind(), FirstStart::Floor { floor: 8 });
+        let head = FirstStart::of(Some(9), Some((1, CHAIN)));
+        begin(dir.path(), CHAIN, &KEY, head.clone(), "test").unwrap();
+        assert_eq!(kind(), head);
+        begin(dir.path(), CHAIN, &KEY, FirstStart::NoFloor {}, "test").unwrap();
+        assert_eq!(kind(), FirstStart::Floor { floor: 8 });
+        let note = load(dir.path()).unwrap().unwrap();
         // From then on it is as it is.
         std::fs::write(dir.path().join("vote_log.bin"), [0; 40]).unwrap();
         begin_with(dir.path(), 16).unwrap();
