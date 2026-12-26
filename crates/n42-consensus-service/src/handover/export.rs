@@ -333,6 +333,10 @@ pub(super) fn export_with(
     sync_parent_directory(&bar).map_err(at(&bar))?;
     // One that came past the bar before it was there. The same command goes on after its end.
     nobody_in(dir)?;
+    // One that has signed and ended since.
+    if hash_records(dir)? != file.records {
+        return Err(whole("a record changed while the directory was retired"));
+    }
     step("file")?;
     let json = part.join(FILE_NAME);
     std::fs::rename(&unfinished, &json).map_err(at(&json))?;

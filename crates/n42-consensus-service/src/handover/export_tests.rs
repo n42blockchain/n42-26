@@ -294,6 +294,20 @@ fn a_program_without_the_lock_is_kept_out() {
     assert!(error.unwrap_err().to_string().contains("open"));
     assert!(!ended.root.path().join("out").exists());
     ended.with("again", export).unwrap();
+    // One that signs then and is gone again: no file, from the same command neither.
+    let ended = Ended::new();
+    let error = ended.with("out", |request| {
+        export_with(request, &|step| {
+            if step == "bar" {
+                let log = FileVoteLog::open(ended.log()).unwrap();
+                log.record_timeout(566).unwrap();
+            }
+            Ok(())
+        })
+    });
+    assert!(error.unwrap_err().to_string().contains("changed"));
+    let error = ended.with("again", export).unwrap_err();
+    assert!(matches!(error, HandoverError::OtherFile { .. }), "{error}");
 }
 
 #[test]
