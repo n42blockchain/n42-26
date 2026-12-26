@@ -40,8 +40,8 @@ that lock, and several members can move at the same time.
 
 ## Limits
 
-- Before the export switch off whatever starts the old member again (a systemd unit, a script). The old pin's message at a
-  retired directory ends with "remove the file": don't.
+- Before the export switch off whatever starts the old member again (a systemd unit, a script). A program that
+  does not know the mark ends there with "remove the file": don't.
 - A member with a cut-off halt file (`profile1_halt*.json.tmp`) gets no file; it goes the way of a given vote floor.
 - A copy of the retired directory made before its use, or of the new directory, cannot be told from the original. Never
   start a copy.
@@ -57,3 +57,10 @@ that lock, and several members can move at the same time.
   refuses a reason that it does not know.
 - Ending the wait at once with the lock: the member could then vote without being able to give the lock's block to others.
 - Writing the lock into the vote log: one more form of a file that three readers know. The check at each start is enough.
+
+## State
+
+Done: export, start, the wait for the lock's block. Runs with seven members and test keys: one member moves; three at once; a
+SIGKILL between the note of use and the first signature, then the same command; a second use of the file (refused); a start
+in the retired directory (refused); to n42-rs and back, with two other members stopped so that the moved one's vote counts.
+Open: a member without any commit on its chain, and one with a cut-off halt file, are not moved with a file.

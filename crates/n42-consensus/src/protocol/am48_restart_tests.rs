@@ -1418,6 +1418,11 @@ impl tracing::Subscriber for Lines {
 /// returned, once; a failed marker write still stops the node.
 #[test]
 fn am50_a_failed_recheck_writes_the_marker_before_it_stops() {
+    // A second listener that stays: while there is only one, a call site that another test's
+    // thread registers asks that thread alone, and is silent for this one as well.
+    static STAYS: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| tracing::Dispatch::new(Lines::default()));
+    std::sync::LazyLock::force(&STAYS);
     let lines = Lines::default();
     let _listens = tracing::subscriber::set_default(lines.clone());
     let mut node = failing_h2_lock();
