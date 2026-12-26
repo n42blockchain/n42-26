@@ -413,3 +413,20 @@ fn odd_digit_storage_and_a_base_fee_over_u64_are_refused() {
         assert!(error.contains("exceeds u64"), "{over}: {error}");
     }
 }
+
+/// Named: storage, nonce 0 and no code, whatever the balance.
+#[test]
+fn a_genesis_account_with_only_storage_is_named() {
+    let named = |change: fn(&mut Value)| {
+        let mut genesis = json("genesis-mxa1-am39.json");
+        change(&mut genesis["alloc"]["0x00000000000000000000000000000000005107a7"]);
+        let genesis = serde_json::from_value(genesis).unwrap();
+        n42_chainspec::profile1::storage_without_code(&genesis).collect::<Vec<_>>()
+    };
+    let address = alloy_primitives::address!("0x00000000000000000000000000000000005107a7");
+    assert_eq!(named(|_| ()), [address]);
+    assert_eq!(named(|a| a["balance"] = "0x0".into()), [address]);
+    assert!(named(|a| a["nonce"] = "0x1".into()).is_empty());
+    assert!(named(|a| a["code"] = "0x60".into()).is_empty());
+    assert!(named(|a| a["storage"] = serde_json::json!({})).is_empty());
+}

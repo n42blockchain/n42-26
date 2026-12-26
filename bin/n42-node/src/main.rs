@@ -2096,6 +2096,9 @@ fn refuse_pre_am39_profile1_start(genesis: &alloy_genesis::Genesis) -> eyre::Res
     if n42_chainspec::profile1::genesis_declares_profile(genesis) {
         n42_chainspec::profile1::check_profile1_start_genesis(genesis)
             .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+        for address in n42_chainspec::profile1::storage_without_code(genesis) {
+            warn!(target: "n42::profile1", %address, "the genesis has an account with storage, nonce 0 and no code");
+        }
     }
     Ok(())
 }

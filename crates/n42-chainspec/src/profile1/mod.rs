@@ -446,14 +446,31 @@ pub fn qmdb_genesis_tree(genesis: &Genesis) -> Result<QmdbCompatTree, QmdbOperat
     Ok(tree)
 }
 
+/// Storage, but nonce 0 and no code, whatever the balance.
+fn has_only_storage(account: &alloy_genesis::GenesisAccount) -> bool {
+    account.nonce.unwrap_or_default() == 0
+        && account.code.as_ref().is_none_or(|code| code.is_empty())
+        && (account.storage.as_ref()).is_some_and(|storage| !storage.is_empty())
+}
+
+/// The accounts of the genesis allocation with storage, nonce 0 and no code, whatever their
+/// balance. The start of a node names them;
+/// [`check_profile1_alloc`] refuses those with a zero balance.
+pub fn storage_without_code(
+    genesis: &Genesis,
+) -> impl Iterator<Item = alloy_primitives::Address> + '_ {
+    (genesis.alloc.iter())
+        .filter(|(_, account)| has_only_storage(account))
+        .map(|(address, _)| *address)
+}
+
 /// A7 (Q-S1): no storage-only alloc entry, no zero-valued storage slot.
 pub fn check_profile1_alloc(genesis: &Genesis) -> Result<(), Profile1GenesisError> {
     for (address, account) in &genesis.alloc {
         let Some(storage) = account.storage.as_ref().filter(|storage| !storage.is_empty()) else {
             continue;
         };
-        let has_code = account.code.as_ref().is_some_and(|code| !code.is_empty());
-        if account.nonce.unwrap_or_default() == 0 && account.balance.is_zero() && !has_code {
+        if account.balance.is_zero() && has_only_storage(account) {
             return Err(Profile1GenesisError(format!(
                 "alloc {address} is a storage-only entry (nonce 0, balance 0, no code; A7)"
             )));
