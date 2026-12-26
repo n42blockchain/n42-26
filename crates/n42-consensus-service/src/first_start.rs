@@ -156,16 +156,26 @@ pub fn begin(
         if note.public_key[..] != *public_key {
             return Err(damaged(dir, "it is of another key"));
         }
-        // Without other files the first start ended right after the note.
-        if used.is_some() || note.first_start == first_start {
+        if !note.halts.is_empty() {
+            if used.is_none() {
+                return Err(damaged(
+                    dir,
+                    "it names a halt, and the other files are gone",
+                ));
+            }
+            tracing::warn!(target: "n42::cli", halts = ?note.halts, "{FIRST_START_FILE}: this member has halted before");
+        }
+        if note.first_start == first_start || begun(dir)? {
             return Ok(());
         }
-        if !note.halts.is_empty() {
-            return Err(damaged(
-                dir,
-                "it names a halt, and the other files are gone",
-            ));
-        }
+        // An earlier start ended before it began: this one is the first.
+        let note = Note {
+            first_start,
+            at_unix_ms: now_ms(),
+            program: program.to_owned(),
+            ..note
+        };
+        return store(dir, &note);
     } else if let Some(found) = used {
         tracing::info!(target: "n42::cli", found, "{FIRST_START_FILE}: none here, the directory was in use before; its log files are the only record of its first start and its halts");
         return Ok(());
@@ -184,6 +194,24 @@ pub fn begin(
     crate::qualification_abort_at("first_start_noted");
     tracing::info!(target: "n42::cli", first_start = ?note.first_start, "{FIRST_START_FILE}: written");
     Ok(())
+}
+
+/// Whether a start got beyond its floor in `dir`: not while the floor is still to be held
+/// against what is stored, nor where a first write was cut off.
+fn begun(dir: &Path) -> io::Result<bool> {
+    let wait = crate::wait_record::load_wait(&dir.join("vote_log.bin"))?;
+    if wait.is_some_and(|wait| wait.unproven && wait.own_view == 0) {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        let stem = name.split('.').next().unwrap_or_default();
+        if NODE_STATE_NAMES.contains(&stem) && !name.ends_with(".tmp") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
@@ -243,7 +271,21 @@ mod tests {
         begin_with(dir.path(), 8).unwrap();
         let note = load(dir.path()).unwrap().unwrap();
         assert_eq!(note.first_start, FirstStart::Floor { floor: 8 });
-        // From the vote log on it is as it is.
+        // A first write that was cut off, and a floor not yet held against the store.
+        std::fs::write(dir.path().join("vote_log.tmp"), [0; 9]).unwrap();
+        begin_with(dir.path(), 0).unwrap();
+        let kind = || load(dir.path()).unwrap().unwrap().first_start;
+        assert_eq!(kind(), FirstStart::New {});
+        let wait = crate::wait_record::WaitRecord {
+            given: 8,
+            unproven: true,
+            ..crate::wait_record::WaitRecord::after(&[0; 32], false)
+        };
+        std::fs::write(dir.path().join("vote_log.bin"), wait.encode()).unwrap();
+        begin_with(dir.path(), 8).unwrap();
+        let note = load(dir.path()).unwrap().unwrap();
+        assert_eq!(note.first_start, FirstStart::Floor { floor: 8 });
+        // From then on it is as it is.
         std::fs::write(dir.path().join("vote_log.bin"), [0; 40]).unwrap();
         begin_with(dir.path(), 16).unwrap();
         assert_eq!(load(dir.path()).unwrap().unwrap(), note);
@@ -320,6 +362,17 @@ mod tests {
                 .what
                 .starts_with("restore corruption, certificate of view 31: ")
         );
+        // A start that finds the files adds what the note doesn't have yet.
+        let path = dir.path().join(FIRST_START_FILE);
+        let silent = Note {
+            halts: Vec::new(),
+            ..load(dir.path()).unwrap().unwrap()
+        };
+        store(dir.path(), &silent).unwrap();
+        assert!(Halt::open(dir.path()).unwrap().is_halted() && path.exists());
+        let log = dir.path().join("vote_log.bin");
+        crate::persistence::refuse_restore_corruption_marker(&log).unwrap_err();
+        assert_eq!(load(dir.path()).unwrap().unwrap().halts.len(), 2);
 
         let dir = tempfile::tempdir().unwrap();
         begin_with(dir.path(), 0).unwrap();
@@ -341,8 +394,10 @@ mod tests {
             add_halt(dir.path(), what).unwrap();
         }
         // The other files are gone: not a new directory.
-        let error = begin_with(dir.path(), 8).unwrap_err();
-        assert!(error.to_string().contains("names a halt"), "{error}");
+        for floor in [0, 8] {
+            let error = begin_with(dir.path(), floor).unwrap_err();
+            assert!(error.to_string().contains("names a halt"), "{error}");
+        }
         std::fs::write(dir.path().join("vote_log.bin"), [0; 40]).unwrap();
         begin_with(dir.path(), 0).unwrap();
         let halts = load(dir.path()).unwrap().unwrap().halts;

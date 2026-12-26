@@ -2957,9 +2957,11 @@ impl VoteLogWriter for FileVoteLog {
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
         let what = format!("restore corruption, certificate of view {view}: {reason}");
-        let noted = self.note_halt(&what);
+        // The next start adds it if this fails.
+        if let Err(error) = self.note_halt(&what) {
+            tracing::error!(target: "n42::cl::persistence", %error, "the halt is not in the note of the first start");
+        }
         write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
-            .and(noted)
             .map_err(map_io_err)
     }
 }
@@ -3081,7 +3083,14 @@ fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::
 /// operator message (what happened, how to clear it).
 pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), String> {
     let path = restore_corruption_marker_path(vote_log_path);
-    match std::fs::read_to_string(&path) {
+    let record = std::fs::read_to_string(&path);
+    if !matches!(&record, Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && let Some(dir) = path.parent()
+        && let Err(error) = crate::first_start::add_halt(dir, "restore corruption: found at a start")
+    {
+        tracing::error!(target: "n42::cl::persistence", %error, "the halt is not in the note of the first start");
+    }
+    match record {
         Ok(record) => Err(format!(
             "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Never put a backup or copy of consensus files back, whole or in part. To go on, {NEW_DIRECTORY_HELP}. Record (this advice replaces the one in it):\n{record}",
             path.display()

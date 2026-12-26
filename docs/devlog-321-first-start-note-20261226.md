@@ -10,12 +10,14 @@ A form version, the genesis hash, the public key, how the directory was first st
 
 - At the first start of a Profile-1 member, after the checks of the start and before anything else is written in the directory, so before the first signature and before the network opens. Written, synced, renamed, the directory synced. If that fails the node doesn't start.
 - A directory that was in use without a note never gets one: nobody knows what happened in it. The line of the start says so.
-- A stop between the note and the vote log leaves the note alone. The next start is then the first one; with another command it writes the note anew.
-- Each halt is added before its own file is written: the E12 halts, a found fork, a certificate that fails its check after a restore, the wrong start head of the void views, and an own message from elsewhere that could not be written into the vote log. If the note can't be written the halt goes on all the same, its own files are written, and the note is tried again where the halt tries its files again.
+- A stop between the note and the vote log leaves the note alone. The next start is then the first one; with another command it writes the note anew. The same holds while the floor of an earlier start was not yet held against the store.
+- Each halt is added before its own file is written: the E12 halts, a found fork, a certificate that fails its check after a restore, the wrong start head of the void views, and an own message from elsewhere that could not be written into the vote log. If the note can't be written the halt goes on all the same, its own files are written, and the note is tried again where the halt tries its files again. A start that finds the files of a halt adds it if the note doesn't have it.
 
 ## What a later start does
 
 The note must be of this chain and this key and must be whole, else the start is refused and nothing is changed. A noted halt alone refuses nothing: that is the task of the halt's own files.
+
+The other files must never be deleted beside the note: with no halt in it the directory would look like one whose first start stopped right after the note.
 
 ## Considered
 
