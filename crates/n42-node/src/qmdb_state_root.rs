@@ -2522,30 +2522,7 @@ fn validate_persisted_blocks(
             .filter(|hash| !validated.contains(*hash))
             .copied()
             .collect();
-        let orphaned = unreachable
-            .iter()
-            .filter(|hash| {
-                let mut cursor = **hash;
-                let mut steps = 0usize;
-                loop {
-                    let Some(block) = blocks.get(&cursor) else {
-                        // Ancestry leaves the retained set without reaching
-                        // the base: below the base, or truly missing. A block
-                        // below the base has an ancestor chain that ends at a
-                        // hash we never retained; treat as droppable.
-                        return false;
-                    };
-                    if block.parent_hash == base_block_hash {
-                        return true;
-                    }
-                    cursor = block.parent_hash;
-                    steps += 1;
-                    if steps > max_replay_depth {
-                        return true;
-                    }
-                }
-            })
-            .count();
+        let orphaned = broken_ancestry(blocks, &unreachable, base_block_hash);
         if orphaned > 0 {
             return Err(Gov5QmdbStateRootError::Persistence(format!(
                 "{orphaned} retained QMDB blocks have missing or cyclic ancestry"
@@ -2561,6 +2538,42 @@ fn validate_persisted_blocks(
         }
     }
     Ok(())
+}
+
+/// How many of `unreached`, the blocks that no walk up from the base came to, have
+/// an ancestry that runs in a circle or leads to the base after all. The ancestry of
+/// a block below the base ends at a hash that was never kept, however long it is.
+/// Looks at every block once.
+fn broken_ancestry(
+    blocks: &HashMap<B256, IndexedQmdbBlock>,
+    unreached: &[B256],
+    base: B256,
+) -> usize {
+    // A block counts as broken while the walk that met it goes on, so a walk that
+    // comes to it again has found a circle.
+    let mut broken: HashMap<B256, bool> = HashMap::with_capacity(unreached.len());
+    let mut walk = Vec::new();
+    for hash in unreached {
+        let mut cursor = *hash;
+        let verdict = loop {
+            if let Some(known) = broken.get(&cursor) {
+                break *known;
+            }
+            let Some(block) = blocks.get(&cursor) else {
+                break false;
+            };
+            broken.insert(cursor, true);
+            walk.push(cursor);
+            if block.parent_hash == base {
+                break true;
+            }
+            cursor = block.parent_hash;
+        };
+        for hash in walk.drain(..) {
+            broken.insert(hash, verdict);
+        }
+    }
+    unreached.iter().filter(|hash| broken[*hash]).count()
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Gov5QmdbStateRootError> {
@@ -3615,6 +3628,100 @@ mod tests {
         assert!(!store.rebase_in_flight.load(Ordering::Acquire));
         assert!(!base_file_path(&rolling_checkpoint_path(&path)).exists());
         store.state.lock().unwrap().pending_durable = None;
+    }
+
+    /// The rule before it looked at every block once, word for word.
+    fn broken_ancestry_block_by_block(
+        blocks: &HashMap<B256, IndexedQmdbBlock>,
+        unreachable: &[B256],
+        base_block_hash: B256,
+        max_replay_depth: usize,
+    ) -> usize {
+        unreachable
+            .iter()
+            .filter(|hash| {
+                let mut cursor = **hash;
+                let mut steps = 0usize;
+                loop {
+                    let Some(block) = blocks.get(&cursor) else {
+                        return false;
+                    };
+                    if block.parent_hash == base_block_hash {
+                        return true;
+                    }
+                    cursor = block.parent_hash;
+                    steps += 1;
+                    if steps > max_replay_depth {
+                        return true;
+                    }
+                }
+            })
+            .count()
+    }
+
+    fn links(pairs: impl IntoIterator<Item = (u64, u64)>) -> HashMap<B256, IndexedQmdbBlock> {
+        let name = |n| B256::from(alloy_primitives::U256::from(n));
+        let block = |parent| {
+            IndexedQmdbBlock::resident(StoredQmdbBlock {
+                parent_hash: name(parent),
+                root: B256::ZERO,
+                operations: Vec::new(),
+            })
+        };
+        (pairs.into_iter())
+            .map(|(hash, parent)| (name(hash), block(parent)))
+            .collect()
+    }
+
+    /// Every graph of up to five blocks, whose parents are the base, one of the
+    /// blocks or a hash that was never kept: the same count as before.
+    #[test]
+    fn broken_ancestry_is_what_it_was() {
+        const BASE: u64 = 0;
+        const NEVER_KEPT: u64 = 99;
+        let base = B256::ZERO;
+        let mut refused = 0;
+        for count in 1..=5u64 {
+            let parents: Vec<u64> = (BASE..=count).chain([NEVER_KEPT]).collect();
+            for mut graph in 0..(parents.len() as u64).pow(count as u32) {
+                let blocks = links((1..=count).map(|hash| {
+                    let parent = parents[(graph % parents.len() as u64) as usize];
+                    graph /= parents.len() as u64;
+                    (hash, parent)
+                }));
+                let all: Vec<B256> = blocks.keys().copied().collect();
+                let before = broken_ancestry_block_by_block(&blocks, &all, base, 5);
+                assert_eq!(broken_ancestry(&blocks, &all, base), before);
+                refused += usize::from(before > 0);
+            }
+        }
+        assert!(refused > 1000);
+    }
+
+    /// Blocks below the base are more than the replay limit, one line of them: it is
+    /// no fault, and each is looked at once. A circle as long as that is a fault.
+    #[test]
+    fn a_long_line_below_the_base_is_sound_and_a_circle_is_not() {
+        const LENGTH: u64 = 200_000;
+        let line = links((1..=LENGTH).map(|n| (n, if n == 1 { u64::MAX } else { n - 1 })));
+        let all: Vec<B256> = line.keys().copied().collect();
+        assert_eq!(broken_ancestry(&line, &all, B256::ZERO), 0);
+        let circle = links((1..=LENGTH).map(|n| (n, if n == 1 { LENGTH } else { n - 1 })));
+        let count = broken_ancestry(&circle, &all, B256::ZERO);
+        assert_eq!(count, LENGTH as usize);
+    }
+
+    /// Time and memory of the check at a million blocks.
+    #[test]
+    #[ignore = "a measurement"]
+    fn bench_broken_ancestry() {
+        for length in [1_000_000, 4_000_000] {
+            let line = links((1..=length).map(|n| (n, if n == 1 { u64::MAX } else { n - 1 })));
+            let all: Vec<B256> = line.keys().copied().collect();
+            let started = std::time::Instant::now();
+            assert_eq!(broken_ancestry(&line, &all, B256::ZERO), 0);
+            println!("{length} blocks below the base: {:?}", started.elapsed());
+        }
     }
 
     /// Datadirs written by earlier releases already hold a moved base file.
