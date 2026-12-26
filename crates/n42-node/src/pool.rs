@@ -8,7 +8,7 @@ use reth_node_builder::{
 };
 use reth_tasks::{RayonConfig, RuntimeBuilder, RuntimeConfig, TokioConfig};
 use reth_transaction_pool::{
-    CoinbaseTipOrdering, EthTransactionValidator, PoolConfig, SubPoolLimit,
+    CoinbaseTipOrdering, EthTransactionValidator, LocalTransactionConfig, PoolConfig, SubPoolLimit,
     TransactionValidationTaskExecutor, blobstore::DiskFileBlobStore,
 };
 use tracing::info;
@@ -186,7 +186,7 @@ where
         let validator =
             TransactionValidationTaskExecutor::spawn(validator, pool_runtime, additional_tasks);
 
-        let pool_config = idc_pool_config(&ctx.pool_config());
+        let pool_config = idc_pool_config(&ctx.pool_config(), profile1);
 
         let pool = TxPoolBuilder::new(ctx)
             .with_validator(validator)
@@ -216,7 +216,29 @@ where
 ///
 /// When `N42_LOW_MEMORY=1`, limits are reduced ~20× to save ~570 MB per node,
 /// suitable for local multi-node testnets where memory is the bottleneck.
-fn idc_pool_config(base: &PoolConfig) -> PoolConfig {
+///
+/// The pending listener holds as many hashes as the pending pool holds
+/// transactions: a hash that finds it full is dropped, and the bridge that
+/// broadcasts local transactions never sees it.
+///
+/// On Profile 1 a transaction from RPC is held to the same limits as one
+/// from the network: the count per sender and the eviction by price.
+pub(crate) fn idc_pool_config(base: &PoolConfig, profile1: bool) -> PoolConfig {
+    let limits = idc_pool_limits(base);
+    PoolConfig {
+        local_transactions_config: LocalTransactionConfig {
+            no_exemptions: profile1 || limits.local_transactions_config.no_exemptions,
+            ..limits.local_transactions_config.clone()
+        },
+        pending_tx_listener_buffer_size: limits
+            .pending_limit
+            .max_txs
+            .max(base.pending_tx_listener_buffer_size),
+        ..limits
+    }
+}
+
+fn idc_pool_limits(base: &PoolConfig) -> PoolConfig {
     let low_mem = std::env::var("N42_LOW_MEMORY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);

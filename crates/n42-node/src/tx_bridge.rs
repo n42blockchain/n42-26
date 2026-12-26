@@ -713,6 +713,66 @@ mod tests {
             )
         }
 
+        fn pool_of(config: PoolConfig) -> TestPool {
+            Pool::new(
+                StateValidator {
+                    delegated: false,
+                    nonce: Arc::new(AtomicU64::new(0)),
+                    profile1: true,
+                },
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                config.with_disabled_protocol_base_fee(),
+            )
+        }
+
+        /// A burst no one reads the events of loses none of them: each
+        /// transaction the pool takes is still named to the bridge.
+        #[tokio::test]
+        async fn a_burst_names_every_transaction_to_the_bridge() {
+            const BURST: u64 = 3_000;
+            let count = async |config: PoolConfig| {
+                let pool = pool_of(config);
+                let mut listener = pool.pending_transactions_listener();
+                let txs = (0..BURST).map(|n| pooled(&signed(1, n))).collect();
+                let results = pool.add_transactions(TransactionOrigin::Local, txs).await;
+                assert!(results.iter().all(Result::is_ok));
+                std::iter::from_fn(|| listener.try_recv().ok()).count() as u64
+            };
+            assert!(count(PoolConfig::default()).await < BURST);
+            let ours = crate::pool::idc_pool_config(&PoolConfig::default(), true);
+            assert_eq!(count(ours).await, BURST);
+        }
+
+        /// The limit per sender holds for transactions from RPC on Profile 1,
+        /// and only for the sender that reached it.
+        #[tokio::test]
+        async fn the_limit_per_sender_holds_for_local_transactions() {
+            for profile1 in [true, false] {
+                let config = PoolConfig {
+                    max_account_slots: 3,
+                    ..crate::pool::idc_pool_config(&PoolConfig::default(), profile1)
+                };
+                let pool = pool_of(config);
+                let add = async |key, nonce| {
+                    pool.add_transaction(TransactionOrigin::Local, pooled(&signed(key, nonce)))
+                        .await
+                };
+                for nonce in 0..3 {
+                    add(1, nonce).await.unwrap();
+                }
+                let fourth = add(1, 3).await;
+                assert_eq!(fourth.is_err(), profile1);
+                if let Err(error) = fourth {
+                    assert!(matches!(
+                        error.kind,
+                        PoolErrorKind::SpammerExceededCapacity(_)
+                    ));
+                }
+                add(2, 0).await.unwrap();
+            }
+        }
+
         /// The pending events the pool emitted so far, fed to the bridge as
         /// its run loop would.
         async fn deliver_pending(
