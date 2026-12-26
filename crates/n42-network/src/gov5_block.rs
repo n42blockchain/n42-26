@@ -1115,6 +1115,8 @@ pub fn void_header_view(header: &Profile1Header, hash: B256) -> Option<u64> {
         return None;
     }
     let misplaced = !range.admits_at(header.header.number, hash)
+        || (header.header.number.checked_sub(1) == Some(range.number)
+            && header.header.parent_hash != range.hash)
         || void::is_void_block(&header.header.parent_hash);
     let view = [Some(extra.view), qc.map(|qc| qc.view)]
         .into_iter()

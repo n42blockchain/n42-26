@@ -1133,6 +1133,9 @@ mod tests {
     fn void_header(number: u64, view: u64, qc: Option<(u64, B256)>) -> Profile1Header {
         let mut header = sealed(view, GAS_LIMIT, 1);
         header.header.number = number;
+        if let Some((_, parent)) = qc {
+            header.header.parent_hash = parent;
+        }
         let qc = qc.map(|(view, block_hash)| {
             crate::h2_wire::encode_h2_qc(&crate::h2_wire::H2QuorumCertificate {
                 view,
@@ -1167,7 +1170,16 @@ mod tests {
             ("L", void_header(h - 1, l, None), None),
             ("L + 1", void_header(h + 1, l + 1, None), Some(l + 1)),
             ("F", refused, Some(f)),
-            ("F + 1", void_header(h + 1, f + 1, Some((l, other))), None),
+            (
+                "F + 1",
+                void_header(h + 1, f + 1, Some((l, range.hash))),
+                None,
+            ),
+            (
+                "wrong parent",
+                void_header(h + 1, f + 1, Some((l, other))),
+                Some(f + 1),
+            ),
             (
                 "QC of L + 1",
                 void_header(h + 1, f + 2, Some((l + 1, other))),

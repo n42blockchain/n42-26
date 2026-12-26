@@ -263,6 +263,12 @@ pub fn hold_against_chain(
         let Some((_, header)) = (stored.canonical)(number)? else {
             continue;
         };
+        if number.checked_sub(1) == Some(head) && header.parent_hash != range.hash {
+            return Err(format!(
+                "block {number} here names parent {:#x}, not the start head {:#x}",
+                header.parent_hash, range.hash
+            ));
+        }
         let (view, qc) = views(&header)?;
         above = above.or(Some(view));
         let qc_view = qc.map(|(_, view)| view);
@@ -479,6 +485,7 @@ mod tests {
             let Some((_, view, qc)) = blocks.iter().find(|(n, ..)| *n == number) else {
                 return Ok(None);
             };
+            let parent_hash = qc.map_or(B256::ZERO, |(hash, _)| hash);
             let qc = qc.map(|(hash, view)| {
                 n42_network::h2_wire::encode_h2_qc(&n42_network::h2_wire::H2QuorumCertificate {
                     view,
@@ -493,6 +500,7 @@ mod tests {
             extra.extend(qc.unwrap_or_default());
             extra.extend([0; 96]);
             let header = Header {
+                parent_hash,
                 number,
                 extra_data: extra.into(),
                 ..Default::default()
@@ -516,6 +524,8 @@ mod tests {
         let child = |view, qc| chain(&[(4, 8, None), (5, 9, None), (6, view, Some((HASH, qc)))]);
         // The child carries the CommitQC, or a file does, or the import names the head.
         assert_eq!(hold(&child(129, 9), None, &[], true), Ok(Head::Checked));
+        let fork = chain(&[(6, 129, Some((B256::repeat_byte(3), 9)))]);
+        assert!(hold(&fork, Some((6, B256::ZERO, 129)), &[], false).is_err());
         let tip = chain(&[(4, 8, None), (5, 9, None)]);
         assert_eq!(hold(&tip, None, &[(HASH, 9)], true), Ok(Head::Checked));
         // A persisted setting cannot override the head's own header on restart.
