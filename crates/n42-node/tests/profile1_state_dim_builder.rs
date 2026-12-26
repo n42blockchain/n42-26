@@ -191,21 +191,35 @@ fn build(
         InMemoryBlobStore,
     >,
 ) -> (reth_primitives_traits::SealedBlock<Block>, u64) {
-    let provider = provider(chain);
+    let parent = SealedHeader::new(chain.spec.genesis_header().clone(), chain.spec.genesis_hash());
+    build_on(chain, provider(chain), parent, B256::ZERO, pool)
+}
+
+fn build_on(
+    chain: &Chain,
+    provider: MockEthProvider<N42Primitives>,
+    parent: SealedHeader<Header>,
+    parent_beacon_block_root: B256,
+    pool: &Pool<
+        MockTransactionValidator<N42PooledTransaction>,
+        CoinbaseTipOrdering<N42PooledTransaction>,
+        InMemoryBlobStore,
+    >,
+) -> (reth_primitives_traits::SealedBlock<Block>, u64) {
     let evm_config = N42EvmConfig::with_evm_factory(
         chain.spec.clone(),
         N42EvmFactory::with_fast_transfers(false),
     );
-    let parent = Arc::new(SealedHeader::new(chain.spec.genesis_header().clone(), chain.spec.genesis_hash()));
+    let parent = Arc::new(parent);
     let rewards = [chain.coinbase, chain.config.dev_faucet_address].map(|address| n42_consensus::Gov5Reward {
         address,
         amount: chain.config.dev_block_reward,
     });
     let attributes = PayloadAttributes {
-        timestamp: chain.spec.genesis.timestamp + 1,
+        timestamp: parent.timestamp + 1,
         prev_randao: B256::ZERO,
         suggested_fee_recipient: chain.coinbase,
-        parent_beacon_block_root: Some(B256::ZERO),
+        parent_beacon_block_root: Some(parent_beacon_block_root),
         withdrawals: Some(n42_consensus::gov5_rewards_to_withdrawals(&rewards).expect("gwei")),
         ..Default::default()
     };
@@ -449,4 +463,135 @@ async fn a_1g_gas_transfer_on_profile1() {
     let result = executor.execute_transaction(block.transactions_recovered().next().expect("tx"));
     println!("executor inclusion check: {:?}", result.as_ref().map_err(|e| e.to_string()));
     assert!(result.is_err());
+}
+
+/// Every block value a contract can read is final before the leader runs the first
+/// transaction: a contract logs what the opcodes 0x30 to 0x4b give, in block 301, and
+/// the sealed block as it goes over the wire gives a follower the same logs, gas and
+/// state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contract_reads_the_same_block_values_at_the_leader_and_a_follower() {
+    const PROBE: Address = Address::repeat_byte(0x99);
+    const NUMBER: u64 = 301;
+    let mut code = Vec::new();
+    let mut words = 0u16;
+    let mut log = |value: &[u8]| {
+        code.extend_from_slice(value);
+        code.push(0x61); // PUSH2, MSTORE
+        code.extend_from_slice(&(words * 32).to_be_bytes());
+        code.push(0x52);
+        words += 1;
+    };
+    // NUMBER, TIMESTAMP, COINBASE, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE, SLOTNUM.
+    for op in [0x43, 0x42, 0x41, 0x44, 0x45, 0x46, 0x48, 0x4a, 0x4b] {
+        log(&[op]);
+    }
+    // BLOCKHASH of NUMBER - distance.
+    for distance in [0u16, 1, 2, 255, 256, 257] {
+        let [high, low] = distance.to_be_bytes();
+        log(&[0x61, high, low, 0x43, 0x03, 0x40]);
+    }
+    // ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE,
+    // RETURNDATASIZE, SELFBALANCE; then BALANCE, EXTCODESIZE and EXTCODEHASH of
+    // itself and of COINBASE, CALLDATALOAD and BLOBHASH of zero.
+    for op in [0x30, 0x32, 0x33, 0x34, 0x36, 0x38, 0x3a, 0x3d, 0x47] {
+        log(&[op]);
+    }
+    for op in [0x31, 0x3b, 0x3f] {
+        log(&[0x30, op]);
+        log(&[0x41, op]);
+    }
+    log(&[0x5f, 0x35]);
+    log(&[0x5f, 0x49]);
+    let size = (words * 32).to_be_bytes();
+    code.extend_from_slice(&[0x61, size[0], size[1], 0x5f, 0xa0, 0x00]);
+
+    let hash = |number: u64| keccak256(number.to_be_bytes());
+    let mut chain = chain();
+    let mut spec = (*chain.spec).clone();
+    spec.genesis.alloc.insert(
+        PROBE,
+        alloy_genesis::GenesisAccount::default().with_code(Some(code.into())),
+    );
+    chain.spec = Arc::new(spec);
+    let provider = provider(&chain);
+    let mut follower_state = genesis_state(&chain.spec);
+    let mut parent = chain.spec.genesis_header().clone();
+    for number in 1..NUMBER {
+        parent.number = number;
+        parent.timestamp = chain.spec.genesis.timestamp + 8 * number;
+        provider.add_header(hash(number), parent.clone());
+        if number + 256 >= NUMBER {
+            follower_state.insert_block_hash(&U256::from(number), &hash(number));
+        }
+    }
+    let pool = mock_pool();
+    for (key, _) in senders() {
+        let tx = sign(&chain.spec, key, 1_000_000, TxKind::Call(PROBE), U256::from(3), Bytes::from_static(&[7; 9]));
+        pool.add_transaction(TransactionOrigin::Local, pooled(tx)).await.expect("pooled");
+    }
+    let beacon_root = B256::repeat_byte(0x44);
+    let parent = SealedHeader::new(parent, hash(NUMBER - 1));
+    let (built, _) = build_on(&chain, provider, parent, beacon_root, &pool);
+    assert_eq!(built.body().transactions.len(), 5);
+
+    // The leader's seal: only the carried fields, the extra data and the hash change.
+    let payload = alloy_rpc_types_engine::ExecutionPayload::from_block_unchecked(built.hash(), &built.clone().into_block());
+    let payload = alloy_rpc_types_engine::ExecutionData::new(payload.0, payload.1);
+    let carried = n42_consensus::ExecutedFields {
+        state_root: B256::repeat_byte(1),
+        receipts_root: B256::repeat_byte(2),
+        logs_bloom: Default::default(),
+        gas_used: 5,
+        requests_hash: PROFILE1_REQUESTS_HASH,
+    };
+    let key = n42_primitives::BlsSecretKey::key_gen(&[7; 32]).expect("key");
+    let sealed = n42_network::seal_built_payload_for_profile1_signed(
+        &payload, 999, None, &carried, B256::ZERO, &key, || (),
+    )
+    .expect("sealed");
+    assert!(n42_network::profile1_seal_preserves_execution_input(&payload, &sealed.payload));
+
+    // A follower: the environment from the engine payload, and from the sealed header.
+    use alloy_consensus::TxReceipt as _;
+    use reth_evm::ConfigureEngineEvm;
+    let evm_config = N42EvmConfig::new(chain.spec.clone());
+    let from_header = evm_config.evm_env(&sealed.header.header).expect("env");
+    let from_payload = evm_config.evm_env_for_payload(&sealed.payload).expect("env");
+    let mut outputs = Vec::new();
+    for env in [from_header, from_payload] {
+        let evm = evm_config.block_executor_factory().evm_with_database(follower_state.clone(), env);
+        let ctx = evm_config.context_for_payload(&sealed.payload).expect("ctx");
+        let mut executor = evm_config.block_executor_factory().create_executor(evm, ctx);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        for tx in built.clone().try_recover().expect("senders").transactions_recovered() {
+            executor.execute_transaction(tx).expect("included");
+        }
+        outputs.push(executor.finish().expect("finish"));
+    }
+    for output in &outputs {
+        let receipts = &output.result.receipts;
+        assert!(receipts.iter().all(|receipt| receipt.success));
+        assert_eq!(output.result.gas_used, built.gas_used);
+        let blooms: Vec<_> = receipts.iter().map(|receipt| receipt.with_bloom_ref()).collect();
+        assert_eq!(alloy_consensus::proofs::calculate_receipt_root(&blooms), built.receipts_root);
+        assert_eq!(output.state, outputs[0].state);
+        // The values are the sealed header's.
+        let word = |n: usize| B256::from_slice(&receipts[0].logs.last().unwrap().data.data[n * 32..][..32]);
+        let number = |n: usize| U256::from_be_bytes(word(n).0);
+        let header = &sealed.header.header;
+        assert_eq!(number(0), U256::from(NUMBER));
+        assert_eq!(number(1), U256::from(header.timestamp));
+        assert_eq!(word(2), header.beneficiary.into_word());
+        assert_eq!(word(3), header.mix_hash);
+        assert_eq!(number(4), U256::from(header.gas_limit));
+        assert_eq!(number(5), U256::from(chain.spec.chain().id()));
+        assert_eq!(number(6), U256::from(header.base_fee_per_gas.unwrap()));
+        assert_eq!(number(7), U256::ONE);
+        assert_eq!(number(8), U256::from(header.slot_number.unwrap()));
+        assert_eq!(word(9), B256::ZERO);
+        assert_eq!(word(10), header.parent_hash);
+        assert_eq!([word(11), word(12), word(13)], [2, 255, 256].map(|back| hash(NUMBER - back)));
+        assert_eq!(word(14), B256::ZERO);
+    }
 }
