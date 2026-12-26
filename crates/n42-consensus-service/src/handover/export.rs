@@ -90,10 +90,12 @@ pub struct Exported {
 }
 
 /// What a retired directory says of its file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mark {
     pub sha256: B256,
     pub created_at: u64,
+    /// Of the program that made the file.
+    pub tool_version: String,
 }
 
 fn whole(what: impl std::fmt::Display) -> HandoverError {
@@ -119,12 +121,14 @@ pub fn read_mark(dir: &Path) -> Result<Option<Mark>, HandoverError> {
     let mark = text
         .strip_prefix(MARK_TAG)
         .and_then(|rest| rest.strip_suffix('\n'))
-        .and_then(|rest| rest.split_once(' '))
-        .and_then(|(hash, time)| {
-            Some(Mark {
-                sha256: hash.parse().ok()?,
-                created_at: time.parse().ok()?,
-            })
+        .and_then(|rest| {
+            let mut words = rest.split(' ');
+            let mark = Mark {
+                sha256: words.next()?.parse().ok()?,
+                created_at: words.next()?.parse().ok()?,
+                tool_version: words.next()?.to_owned(),
+            };
+            words.next().is_none().then_some(mark)
         });
     mark.map(Some).ok_or_else(|| {
         whole(format!(
@@ -182,14 +186,23 @@ fn prepare(request: &Request<'_>) -> Result<Prepared, HandoverError> {
         return Err(HandoverError::Used);
     }
     let mark = read_mark(dir)?;
-    check_logs(dir, member, request.logs)?;
+    let logged = check_logs(dir, member, request.logs)?;
     let records = hash_records(dir)?;
     let (mut file, blocks) = collect(dir, member, records)?;
-    file.created_at = mark.map_or(request.now, |mark| mark.created_at);
-    file.tool_version = request.tool_version.to_owned();
+    if logged > file.signed_up_to {
+        return Err(whole(format!(
+            "the logs show a signature in view {logged}, and the directory knows of none above \
+             view {}: it is older than its logs",
+            file.signed_up_to
+        )));
+    }
+    (file.created_at, file.tool_version) = match &mark {
+        Some(mark) => (mark.created_at, mark.tool_version.clone()),
+        None => (request.now, request.tool_version.to_owned()),
+    };
     let raw = encode(&mut file)?;
     let made = sha256(&raw);
-    if let Some(mark) = mark
+    if let Some(mark) = &mark
         && mark.sha256 != made
     {
         return Err(HandoverError::OtherFile { given: mark.sha256 });
@@ -236,7 +249,10 @@ pub(super) fn export_with(
     step("mark")?;
     if !prepared.again {
         let tmp = dir.join(format!("{RETIRED_FILE}.part-{}", std::process::id()));
-        let text = format!("{MARK_TAG}{made} {}\n", file.created_at);
+        let text = format!(
+            "{MARK_TAG}{made} {} {}\n",
+            file.created_at, file.tool_version
+        );
         write_new(&tmp, text.as_bytes())?;
         let path = dir.join(RETIRED_FILE);
         std::fs::rename(&tmp, &path).map_err(at(&path))?;
@@ -319,48 +335,75 @@ impl Write for HashWriter<'_> {
 }
 
 /// The line of a start that opens the block journal, with the path and the number of
-/// records in it.
+/// records in it. The journal is empty at later starts too; the snapshot isn't missing.
 const JOURNAL_LINE: &str = "AM35 block journal opened";
+const TORN_LINE: &str = "block journal: dropped a torn or damaged tail";
+const FRESH_LINE: &str = "no consensus snapshot found, starting fresh";
 const INDEX_LINE: &str = "validator identity resolved";
+const SIGNATURE_LINE: &str = "own signature kind=";
+/// The first bytes of a gzip, zstd, xz and bzip2 file.
+const PACKED: [&[u8]; 4] = [
+    &[0x1f, 0x8b],
+    &[0x28, 0xb5, 0x2f, 0xfd],
+    &[0xfd, b'7', b'z', b'X', b'Z'],
+    b"BZh",
+];
 
 /// Looks for halts in every log, for the first start in this directory, and for a start
-/// with another index.
-fn check_logs(dir: &Path, member: &Member, logs: &[PathBuf]) -> Result<(), HandoverError> {
+/// with another index. Gives the highest view that the logs name for a signature.
+fn check_logs(dir: &Path, member: &Member, logs: &[PathBuf]) -> Result<u64, HandoverError> {
     let refuse = |what: String| Err(HandoverError::Logs(what));
     let journal = dir.join(BLOCK_JOURNAL_FILE);
     let journal = journal.canonicalize().unwrap_or(journal);
-    let (mut first_start, mut index_seen) = (false, false);
+    let (mut first_start, mut index_seen, mut signed) = (false, false, 0);
     for path in logs {
         let mut lines = BufReader::with_capacity(1 << 20, File::open(path).map_err(at(path))?);
+        let head = lines.fill_buf().map_err(at(path))?;
+        if PACKED.iter().any(|packed| head.starts_with(packed)) {
+            return refuse(format!(
+                "{} is compressed; give it unpacked",
+                path.display()
+            ));
+        }
+        // Of the start that is read.
+        let (mut torn, mut empty) = (false, false);
         let mut raw = Vec::new();
         loop {
             raw.clear();
             if lines.read_until(b'\n', &mut raw).map_err(at(path))? == 0 {
                 break;
             }
-            if raw.starts_with(&[0x1f, 0x8b]) || raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                return refuse(format!(
-                    "{} is compressed; give it unpacked",
-                    path.display()
-                ));
-            }
             let line = plain(&raw);
-            if let Some(stop) =
-                (crate::stop_lines::STOP_LINES.iter()).find(|stop| line.contains(**stop))
-            {
+            let halted = (crate::stop_lines::STOP_LINES.iter()).any(|stop| line.contains(*stop));
+            // Heard its own key and could not write it down: only the log knows.
+            let unwritten = line.contains(n42_consensus::SIGNED_ELSEWHERE)
+                && field(&line, "written") == Some("false");
+            if halted || unwritten {
                 return refuse(format!(
-                    "{} has the line of a halt ({stop:?}): {}",
+                    "{} has the line of a halt: {}",
                     path.display(),
                     line.trim_end()
                 ));
             }
-            if line.contains(JOURNAL_LINE)
-                && field(&line, "records") == Some("0")
-                && field(&line, "path").is_some_and(|path| same_file(Path::new(path), &journal))
-            {
-                first_start = true;
-            }
-            if line.contains(INDEX_LINE)
+            if line.contains(TORN_LINE) {
+                torn = true;
+            } else if line.contains(JOURNAL_LINE) {
+                empty = !torn
+                    && field(&line, "records") == Some("0")
+                    && field(&line, "path")
+                        .is_some_and(|path| same_file(Path::new(path), &journal));
+                torn = false;
+            } else if line.contains(FRESH_LINE) {
+                first_start |= empty;
+                empty = false;
+            } else if line.contains(SIGNATURE_LINE) {
+                // The line of the event before it names a view too.
+                let own = line.find(SIGNATURE_LINE).map_or("", |from| &line[from..]);
+                let Some(view) = field(own, "view").and_then(|view| view.parse().ok()) else {
+                    return refuse(format!("{}: {}", path.display(), line.trim_end()));
+                };
+                signed = signed.max(view);
+            } else if line.contains(INDEX_LINE)
                 && let Some(index) = field(&line, "validator_index")
             {
                 if index != member.index.to_string() {
@@ -376,14 +419,14 @@ fn check_logs(dir: &Path, member: &Member, logs: &[PathBuf]) -> Result<(), Hando
     }
     if !first_start || !index_seen {
         return refuse(format!(
-            "the first start of validator {} in {} is in none of the {} logs given; all logs \
-             since then are needed",
+            "the first start of validator {} with the journal {} is in none of the {} logs \
+             given; all logs since then are needed",
             member.index,
-            dir.display(),
+            journal.display(),
             logs.len()
         ));
     }
-    Ok(())
+    Ok(signed)
 }
 
 fn same_file(named: &Path, journal: &Path) -> bool {
@@ -425,6 +468,11 @@ fn collect(
     let snapshot_path = dir.join(SNAPSHOT);
     let snapshot = p::load_consensus_state(&snapshot_path).map_err(whole)?;
     // The checks of a start.
+    if let Some(kept) = &snapshot {
+        let set = member.validators.validator_infos();
+        p::profile1_snapshot_names_genesis_set(&set, member.validators.fault_tolerance(), kept)
+            .map_err(whole)?;
+    }
     p::refuse_cut_vote_log(&log).map_err(whole)?;
     if load_wait(&log).map_err(whole)?.is_some() {
         return Err(whole(
@@ -437,6 +485,7 @@ fn collect(
         ));
     }
     let state = p::classify_journal(&log).map_err(whole)?;
+    let state = p::journal_beside_snapshot(state, snapshot.as_ref());
     let p::JournalState::Present(record) = state else {
         return Err(HandoverError::NoSignature);
     };
@@ -453,13 +502,18 @@ fn collect(
     }
 
     let kept = snapshot.as_ref();
-    let vote = record
-        .last_voted_view
-        .max(kept.map_or(0, |kept| kept.last_voted_view));
-    let commit_vote = record
-        .last_commit_voted_view
-        .max(kept.map_or(0, |kept| kept.last_commit_voted_view));
+    let vote = record.last_voted_view;
+    let commit_vote = record.last_commit_voted_view;
     let timeout = record.last_timeout_view;
+    // The log is written first.
+    if let Some(kept) = kept
+        && (kept.last_voted_view > vote || kept.last_commit_voted_view > commit_vote)
+    {
+        return Err(whole(
+            "the snapshot knows of a later vote than the vote log; let the member run until it \
+             has voted again",
+        ));
+    }
     if vote == 0 && commit_vote == 0 && timeout == 0 {
         return Err(HandoverError::NoSignature);
     }
@@ -476,46 +530,63 @@ fn collect(
     // The commits.
     let marker = p::load_committed_head(&log).map_err(whole)?;
     let mut commit = None;
-    for qc in [marker, kept.map(|kept| kept.last_committed_qc.clone())]
-        .into_iter()
-        .flatten()
-    {
+    let engines = kept.map(|kept| kept.last_committed_qc.clone());
+    let marked = marker.as_ref().map_or(0, |qc| qc.view);
+    for qc in [marker, engines].into_iter().flatten() {
         commit = higher(commit, certificates.check(qc, Some(Domain::Commit))?);
     }
     let commit_view = commit.as_ref().map_or(0, |(qc, _)| qc.view);
-    let waiting = load_waiting_commits(&crate::waiting_commits::waiting_commits_path(&log));
-    if waiting
-        .map_err(whole)?
-        .iter()
-        .any(|qc| qc.view > commit_view)
-    {
+    // The engine knows a commit before its block has its place in the chain.
+    let waiting = crate::waiting_commits::waiting_commits_path(&log);
+    if commit_view > marked || !load_waiting_commits(&waiting).map_err(whole)?.is_empty() {
         return Err(whole(
-            "a commit waits for its place; let the member run until it has it",
+            "a commit waits for its place in the chain; let the member run until it has it",
         ));
     }
-    // The certificate by which the last view was entered.
+    for entry in std::fs::read_dir(dir).map_err(at(dir))? {
+        let name = entry.map_err(at(dir))?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&format!(
+            "{}.unread",
+            crate::waiting_commits::WAITING_COMMITS_FILE
+        )) {
+            return Err(whole(format!(
+                "{name} could not be read by an earlier start"
+            )));
+        }
+    }
+    // The certificates by which the last views were entered.
     let load = load_view_entry(&log);
     let damaged = load
         .slots
         .iter()
         .any(|slot| matches!(slot, SlotState::Damaged(_)));
-    if load.read_error.is_some() || (load.best.is_none() && damaged) {
-        return Err(whole("view_entry.bin cannot be read"));
+    if load.read_error.is_some() || damaged {
+        return Err(whole(
+            "view_entry.bin is damaged and may have named a higher view; let the member run \
+             until it has entered another view",
+        ));
     }
-    let (entry_view, entry) = match load.certificate() {
-        None => (0, None),
-        Some(EntryCertificate::Qc(qc)) => (qc.view.saturating_add(1), Some(qc)),
-        Some(EntryCertificate::Tc(tc)) => {
-            verify_tc_with_profile(&tc, &member.validators, member.signing)
-                .map_err(|error| whole(format!("the certificate in view_entry.bin: {error}")))?;
-            (member.view_after_tc(tc.view), Some(tc.high_qc))
+    let (mut entry_view, mut entry) = (0, None);
+    for slot in load.slots {
+        let SlotState::Valid { cert, .. } = slot else {
+            continue;
+        };
+        let (view, qc) = match *cert {
+            EntryCertificate::Qc(qc) => (qc.view.saturating_add(1), Some(qc)),
+            EntryCertificate::Tc(tc) => {
+                verify_tc_with_profile(&tc, &member.validators, member.signing).map_err(
+                    |error| whole(format!("the certificate in view_entry.bin: {error}")),
+                )?;
+                (member.view_after_tc(tc.view), Some(tc.high_qc))
+            }
+            EntryCertificate::Jc(jc) => (jc.enter(), None),
+        };
+        entry_view = entry_view.max(view);
+        if let Some(qc) = qc {
+            entry = higher(entry, certificates.check(qc, None)?);
         }
-        Some(EntryCertificate::Jc(jc)) => (jc.enter(), None),
-    };
-    let entry = match entry {
-        Some(qc) => certificates.check(qc, None)?,
-        None => None,
-    };
+    }
 
     let signer = load_signer_state(&log).map_err(whole)?;
     let floor = record
@@ -532,15 +603,18 @@ fn collect(
     };
 
     let counted = p::load_timeout_count(&log).map_or(0, |(view, _)| view);
+    // A commit or a lock leads to the next view, where a view report may name it.
+    let led_to = lock.view.max(commit_view).saturating_add(1);
     let entered = entry_view
         .max(counted)
+        .max(led_to)
         .max(kept.map_or(0, |kept| kept.current_view));
     let named = |view: u64| (view > 0).then_some(view);
     let signed_parts = SignedParts {
         vote: named(vote),
         commit_vote: named(commit_vote),
         timeout: named(timeout),
-        // Not kept by itself: a proposal is signed in a view entered.
+        // Not kept by itself: the leader's own vote is on record before it seals.
         proposal: None,
         floor: named(floor),
         entered: named(entered),
@@ -551,8 +625,6 @@ fn collect(
         timeout,
         floor,
         entered,
-        lock.view,
-        commit_view,
         signer.map_or(0, |signer| signer.base),
     ];
 

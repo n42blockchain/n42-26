@@ -92,7 +92,9 @@ impl Ended {
         let journal = self.dir().join(BLOCK_JOURNAL_FILE);
         let text = format!(
             "INFO n42::cli: AM35 block journal opened \u{1b}[3mpath\u{1b}[0m\u{1b}[2m=\u{1b}[0m{} \u{1b}[3mrecords\u{1b}[0m\u{1b}[2m=\u{1b}[0m{records}\n\
-             INFO n42::cli: validator identity resolved validator_index={index} validator_count=4\n",
+             INFO n42::cli: validator identity resolved validator_index={index} validator_count=4\n\
+             INFO n42::cli: no consensus snapshot found, starting fresh\n\
+             INFO process_event{{view=900}}: own signature kind=timeout view=565 block=none\n",
             journal.display()
         );
         std::fs::write(self.root.path().join("node.log"), text).unwrap();
@@ -175,7 +177,13 @@ fn a_check_writes_nothing() {
 fn an_export_made_again_gives_the_same_file_or_none() {
     let ended = Ended::new();
     let first = ended.with("out", export).unwrap();
-    let again = ended.with("again", |request| export(&Request { now: 5, ..*request }));
+    let again = ended.with("again", |request| {
+        export(&Request {
+            now: 5,
+            tool_version: "2",
+            ..*request
+        })
+    });
     assert_eq!(again.unwrap().sha256, first.sha256);
     let bytes =
         |out: &str| std::fs::read(ended.root.path().join(out).join("handover.json")).unwrap();
@@ -280,7 +288,31 @@ fn the_logs_have_to_show_the_first_start_of_this_validator() {
     assert!(ended.refused().contains("first start"));
     ended.write_log("0", "1");
     assert!(ended.refused().contains("of validator 1"));
-    std::fs::write(ended.root.path().join("node.log"), [0x1f, 0x8b, 8, 0]).unwrap();
+    ended.write_log("0", "2");
+    let path = ended.root.path().join("node.log");
+    let good = std::fs::read_to_string(&path).unwrap();
+    // A journal that was emptied, at a later start.
+    std::fs::write(&path, good.replace("starting fresh", "")).unwrap();
+    assert!(ended.refused().contains("first start"));
+    std::fs::write(
+        &path,
+        format!("WARN block journal: dropped a torn or damaged tail\n{good}"),
+    )
+    .unwrap();
+    assert!(ended.refused().contains("first start"));
+    // A signature that the directory doesn't know.
+    std::fs::write(&path, good.replace("view=565", "view=567")).unwrap();
+    assert!(ended.refused().contains("older than its logs"));
+    let heard = n42_consensus::SIGNED_ELSEWHERE;
+    for (written, taken) in [("true", true), ("false", false)] {
+        std::fs::write(
+            &path,
+            format!("{good}ERROR {heard}. More view=3 written={written}\n"),
+        )
+        .unwrap();
+        assert_eq!(ended.with("out", check).is_ok(), taken);
+    }
+    std::fs::write(&path, [0x1f, 0x8b, 8, 0]).unwrap();
     assert!(ended.refused().contains("compressed"));
 }
 
@@ -347,7 +379,7 @@ fn the_highest_of_all_counts() {
     let later = qc(566, B256::repeat_byte(7), Domain::Commit);
     p::write_committed_head(&ended.log(), &later).unwrap();
     let file = ended.file();
-    assert_eq!((file.signed_up_to, file.lock.view), (566, 566));
+    assert_eq!((file.signed_up_to, file.lock.view), (567, 566));
     assert_eq!(file.lock_block, LockBlock::Committed);
     assert_eq!(file.commit.unwrap().height, None);
     // The snapshot is ahead of the record.
@@ -357,6 +389,37 @@ fn the_highest_of_all_counts() {
     let path = ended.dir().join("consensus_state.json");
     p::save_consensus_state(&path, &snapshot(590, lock, committed)).unwrap();
     assert_eq!(ended.file().signed_up_to, 590);
+}
+
+/// The other slot of the entry record: the higher certificate counts, and a damaged one
+/// may have been the higher.
+#[test]
+fn both_entries_count() {
+    let ended = Ended::new();
+    let mut entries = ViewEntryWriter::new(&ended.log());
+    for view in [570, 568] {
+        let entry = qc(view, ended.blocks[2], Domain::Prepare);
+        entries
+            .write(&OsJournalIo, &EntryCertificate::Qc(entry))
+            .unwrap();
+    }
+    assert_eq!(ended.file().lock.view, 570);
+    let path = ended.dir().join("view_entry.bin");
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[40] ^= 1;
+    std::fs::write(&path, raw).unwrap();
+    assert!(ended.refused().contains("view_entry.bin is damaged"));
+}
+
+#[test]
+fn a_vote_log_behind_its_snapshot_gives_no_file() {
+    let ended = Ended::new();
+    let committed = qc(547, ended.blocks[0], Domain::Commit);
+    let lock = qc(563, ended.blocks[2], Domain::Prepare);
+    let mut later = snapshot(565, lock, committed);
+    later.last_voted_view = 564;
+    p::save_consensus_state(&ended.dir().join("consensus_state.json"), &later).unwrap();
+    assert!(ended.refused().contains("later vote"));
 }
 
 #[test]
@@ -371,7 +434,17 @@ fn certificates_that_do_not_go_together_give_no_file() {
     let prepared = qc(550, ended.blocks[0], Domain::Prepare);
     p::write_committed_head(&ended.log(), &prepared).unwrap();
     assert!(ended.refused().contains("no commit certificate"));
-    // A commit without its place.
+    // Commits without their place, above the committed head and below it.
+    let ended = Ended::new();
+    let commit = qc(566, B256::repeat_byte(7), Domain::Commit);
+    let path = ended.dir().join("consensus_state.json");
+    p::save_consensus_state(&path, &snapshot(567, commit.clone(), commit)).unwrap();
+    assert!(ended.refused().contains("waits for its place"));
+    let ended = Ended::new();
+    let below = qc(540, B256::repeat_byte(7), Domain::Commit);
+    let path = crate::waiting_commits::waiting_commits_path(&ended.log());
+    crate::waiting_commits::write_waiting_commits(&path, &[below]).unwrap();
+    assert!(ended.refused().contains("waits for its place"));
     let ended = Ended::new();
     let waiting = qc(566, B256::repeat_byte(7), Domain::Commit);
     let path = crate::waiting_commits::waiting_commits_path(&ended.log());
