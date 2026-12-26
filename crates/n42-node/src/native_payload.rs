@@ -19,7 +19,7 @@ use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::ConsensusError;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_evm::{
-    ConfigureEvm, EvmEnv, NextBlockEnvAttributes, OnStateHook,
+    CommitChanges, ConfigureEvm, EvmEnv, NextBlockEnvAttributes, OnStateHook,
     database::StateProviderDatabase,
     execute::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutionOutput,
@@ -448,6 +448,9 @@ where
     let deferred_hashes: std::collections::HashSet<_> =
         deferred_first.iter().map(|tx| *tx.hash()).collect();
 
+    let deposit_contract =
+        crate::deposit_log::contract(chain_spec.as_ref(), builder.evm_env().spec_id());
+
     // `find` drives the pool iterator's `next()`, so skipping a transaction
     // already taken first still unlocks its sender's next nonce (reth
     // `BestTransactions::next_tx_and_priority`), and does not mark the
@@ -460,6 +463,14 @@ where
         // check if the job was cancelled, if so we can exit early
         if cancel.is_cancelled() {
             return Ok(BuildOutcome::Cancelled);
+        }
+
+        if crate::deposit_log::was_left_out(pool_tx.hash()) {
+            best_txs.mark_invalid(
+                &pool_tx,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
+            );
+            continue;
         }
 
         let admitted = match includability.as_ref() {
@@ -613,8 +624,26 @@ where
 
         let miner_fee = tx.effective_tip_per_gas(base_fee);
         let tx_hash = *tx.tx_hash();
-        let gas_output = match builder.execute_transaction(tx) {
-            Ok(gas_output) => gas_output,
+        let executed = builder.execute_transaction_with_commit_condition(tx, |result, _| {
+            if crate::deposit_log::refused(deposit_contract, &result.logs) {
+                CommitChanges::No
+            } else {
+                CommitChanges::Yes
+            }
+        });
+        let gas_output = match executed {
+            Ok(Some(gas_output)) => gas_output,
+            // EIP-6110: its log would make the whole block invalid.
+            Ok(None) => {
+                crate::deposit_log::leave_out(&pool, tx_hash);
+                best_txs.mark_invalid(
+                    &pool_tx,
+                    InvalidPoolTransactionError::Consensus(
+                        InvalidTransactionError::TxTypeNotSupported,
+                    ),
+                );
+                continue;
+            }
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
             })) => {

@@ -5,6 +5,7 @@ mod components;
 pub mod committed_rpc;
 pub mod cp1_history;
 pub mod cp1_rpc;
+mod deposit_log;
 pub mod el;
 pub mod engine_types;
 pub mod engine_validator;

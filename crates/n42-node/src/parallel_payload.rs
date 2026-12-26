@@ -26,7 +26,7 @@ use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::ConsensusError;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_evm::{
-    ConfigureEvm, EvmEnv, NextBlockEnvAttributes,
+    CommitChanges, ConfigureEvm, EvmEnv, NextBlockEnvAttributes,
     database::StateProviderDatabase,
     execute::{
         BasicBlockBuilder, BlockAssemblerInput, BlockBuilder, BlockBuilderOutcome,
@@ -78,7 +78,9 @@ fn move_executed<T: Send>(
         && candidates.iter().all(|candidate| candidate.get().is_some());
     if every_candidate && order.len() >= 4_096 {
         transactions.par_extend(candidates.into_par_iter().map(|candidate| {
-            candidate.into_inner().expect("every candidate was converted: checked above")
+            candidate
+                .into_inner()
+                .expect("every candidate was converted: checked above")
         }));
         return;
     }
@@ -154,8 +156,7 @@ where
 {
     // Profile 1 builds with the sequential builder, which applies the
     // deferred includability filter (design 3.3) per transaction.
-    if !parallel
-        || n42_chainspec::profile1::genesis_declares_profile(client.chain_spec().genesis())
+    if !parallel || n42_chainspec::profile1::genesis_declares_profile(client.chain_spec().genesis())
     {
         return default_n42_payload(
             evm_config,
@@ -403,11 +404,16 @@ where
             let batch_started = std::time::Instant::now();
             // Each candidate as the block carries it, kept from its
             // conversion on the batch's thread.
-            let consensus: Vec<std::sync::OnceLock<Recovered<N42TxEnvelope>>> =
-                (0..candidates.len()).map(|_| std::sync::OnceLock::new()).collect();
+            let consensus: Vec<std::sync::OnceLock<Recovered<N42TxEnvelope>>> = (0..candidates
+                .len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect();
             let convert = |i: usize| {
                 let tx = consensus[i].get_or_init(|| candidates[i].to_consensus());
-                Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(tx.inner()), tx.signer())
+                Recovered::new_unchecked(
+                    n42_tx_types::execution::evm_tx_of(tx.inner()),
+                    tx.signer(),
+                )
             };
             // Every batch reads the block's parent. A pre-execution system
             // call that changed a batch account is caught by the cache half
@@ -415,7 +421,9 @@ where
             let open = || {
                 let provider =
                     crate::build_on_output::parent_state(&client, parent_header.hash()).ok()?;
-                Some(StateProviderDatabase::new(provider.into_evm_state_provider()))
+                Some(StateProviderDatabase::new(
+                    provider.into_evm_state_provider(),
+                ))
             };
             // N42_GRAFT_NO_CACHE=1: a batch that fills the block, in a block
             // without withdrawals, is not written into the executor's cache.
@@ -520,8 +528,13 @@ where
                 } else {
                     CacheScope::Only(&[])
                 };
-                let committed =
-                    parallel_build::commit_run(&mut builder.executor, results, merged, touched, scope)?;
+                let committed = parallel_build::commit_run(
+                    &mut builder.executor,
+                    results,
+                    merged,
+                    touched,
+                    scope,
+                )?;
                 Ok((order, skipped, fees, committed, phases))
             });
             let commit_ms = commit_started.elapsed().as_millis() as u64;
@@ -593,6 +606,8 @@ where
         inner: best_txs,
     };
 
+    let deposit_contract =
+        crate::deposit_log::contract(chain_spec.as_ref(), builder.evm_env().spec_id());
     while let Some(pool_tx) = {
         let iter_start = std::time::Instant::now();
         let tx = best_txs.next();
@@ -610,6 +625,14 @@ where
         // check if the job was cancelled, if so we can exit early
         if cancel.is_cancelled() {
             return Ok(BuildOutcome::Cancelled);
+        }
+
+        if crate::deposit_log::was_left_out(pool_tx.hash()) {
+            best_txs.mark_invalid(
+                &pool_tx,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
+            );
+            continue;
         }
 
         // ensure we still have capacity for this transaction
@@ -731,8 +754,26 @@ where
         let miner_fee = tx.effective_tip_per_gas(base_fee);
         let tx_hash = *tx.tx_hash();
         let evm_start = std::time::Instant::now();
-        let gas_output = match builder.execute_transaction(tx) {
-            Ok(gas_output) => gas_output,
+        let executed = builder.execute_transaction_with_commit_condition(tx, |result, _| {
+            if crate::deposit_log::refused(deposit_contract, &result.logs) {
+                CommitChanges::No
+            } else {
+                CommitChanges::Yes
+            }
+        });
+        let gas_output = match executed {
+            Ok(Some(gas_output)) => gas_output,
+            // EIP-6110: its log would make the whole block invalid.
+            Ok(None) => {
+                crate::deposit_log::leave_out(&pool, tx_hash);
+                best_txs.mark_invalid(
+                    &pool_tx,
+                    InvalidPoolTransactionError::Consensus(
+                        InvalidTransactionError::TxTypeNotSupported,
+                    ),
+                );
+                continue;
+            }
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
             })) => {
@@ -802,7 +843,6 @@ where
             blob_sidecars.push_sidecar_variant(sidecar.as_ref().clone());
         }
     }
-
 
     let packing_elapsed = packing_start.elapsed();
     let other_ms = packing_elapsed
@@ -896,13 +936,12 @@ where
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
                     let restored = n42_execution::restored_slots_for(key).unwrap_or_default();
-                    let operations =
-                        crate::exec_cache::gov5_sorted_operations(
-                            bundle_state,
-                            &restored,
-                            root_chain_spec,
-                            timestamp,
-                        );
+                    let operations = crate::exec_cache::gov5_sorted_operations(
+                        bundle_state,
+                        &restored,
+                        root_chain_spec,
+                        timestamp,
+                    );
                     // A parent built just before this block may still be
                     // committing its own candidate, the one the store holds.
                     crate::build_on_output::wait_parent_committed(store, parent_hash);
@@ -1537,5 +1576,49 @@ mod tests {
             transaction(B, TxKind::Call(C), 1, 1, Bytes::new(), 21_000),
         ];
         compare_provider(osaka, &oversize, 200_000_000);
+    }
+
+    /// EIP-6110: a transaction whose deposit log no block may hold is left
+    /// out, its sender's later ones with it; the rest is built, and the next
+    /// build does not run it again. A log of the contract under another topic
+    /// stays in.
+    #[test]
+    fn a_malformed_deposit_log_costs_its_transaction_not_the_block() {
+        const DEPOSIT: Address = alloy_eips::eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS;
+        let event = alloy_primitives::hex!(
+            "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"
+        );
+        for (topic, malformed) in [(event, true), ([7; 32], false)] {
+            // PUSH32 topic, no data, LOG1.
+            let mut code = vec![0x7f];
+            code.extend(topic);
+            code.extend([0x5f, 0x5f, 0xa1, 0x00]);
+            for parallel in [false, true] {
+                // Another value per round: what was left out is remembered.
+                let value = u64::from(parallel) + 2 * u64::from(malformed);
+                let logs = transaction(A, TxKind::Call(DEPOSIT), 0, value, Bytes::new(), 100_000);
+                let hash = *logs.hash();
+                let txs = [
+                    logs,
+                    transaction(A, TxKind::Call(C), 1, 1, Bytes::new(), 21_000),
+                    transaction(B, TxKind::Call(C), 0, 1, Bytes::new(), 21_000),
+                ];
+                for _ in 0..2 {
+                    let provider = provider();
+                    provider.add_account(
+                        DEPOSIT,
+                        ExtendedAccount::new(1, U256::ZERO).with_bytecode(code.clone().into()),
+                    );
+                    let (payload, _) = build(provider, &txs, parallel, 1_000_000);
+                    let block = payload.recovered_block();
+                    if malformed {
+                        assert_eq!(block.senders(), &[B], "parallel {parallel}");
+                    } else {
+                        assert_eq!(block.body().transactions.len(), 3, "parallel {parallel}");
+                    }
+                    assert_eq!(crate::deposit_log::was_left_out(&hash), malformed);
+                }
+            }
+        }
     }
 }

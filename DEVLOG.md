@@ -337,3 +337,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-322-rpc-block-rewards-20261226](docs/devlog-322-rpc-block-rewards-20261226.md) — `eth_getBlockBy*` shows a block reward with an index that is unique in the chain: `2 * height + place`
 - [devlog-321-first-start-note-20261226](docs/devlog-321-first-start-note-20261226.md) — `first_start.json`: how a member's directory was first started, and every halt since
 - [devlog-323-handover-of-a-vote-record-20261226](docs/devlog-323-handover-of-a-vote-record-20261226.md) — a validator moves to a new directory with its lock and vote floor: `export-handover`, `--consensus.handover`
+- [devlog-324-deposit-log-in-a-build-20261226](docs/devlog-324-deposit-log-in-a-build-20261226.md) — a transaction with a malformed deposit log is left out of a build; the start names genesis accounts with only storage
