@@ -70,6 +70,12 @@ whole at a start. Proofs of old state (`qmdb` archive reads) begin at the base i
 **A smaller limit for tests.** The feature `test-qmdb-limit` sets the limit to 64, the interval to 16 and the margin to
 8. A build without debug assertions does not compile with it.
 
+**Cost.** The store alone, release build, 20 writes a block, 2,000,000 live entries, a log of 2,000,000 blocks (4.5 GB) and
+an export 1,000,000 blocks below its end: 38 s to open and 2.3 GiB of memory at the highest. The check that the blocks
+below the base are sound takes 1.9 s for a million of them and 8.5 s for four million in an unoptimised build; it grew
+with the square of that number before. With an export every 20,000 blocks the base is 8,192 to about 48,000 blocks below
+the head at a start, and reading the log is most of the time.
+
 Tests: `qmdb_state_root/exports_tests.rs`, `stored_chain.rs`.
 
 ## Next
