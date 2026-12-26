@@ -653,6 +653,10 @@ where
         error!(target: "n42::ingest", %error, "refusing to start");
         std::process::exit(2);
     }
+    if let Err(error) = crate::recover_pool::init(chain_id) {
+        error!(target: "n42::ingest", %error, "refusing to start");
+        std::process::exit(2);
+    }
     let native = match NativeIngest::from_env(chain_id) {
         Ok(native) => Arc::new(native),
         Err(error) => {
@@ -712,6 +716,7 @@ where
             interval.tick().await;
             let received = stats_clone.received.load(Ordering::Relaxed);
             if received > 0 {
+                let (recover_busy_ms, recover_threads) = crate::recover_pool::busy();
                 info!(
                     target: "n42::ingest",
                     received,
@@ -724,6 +729,8 @@ where
                     partial_batches = stats_clone.partial_batches.load(Ordering::Relaxed),
                     deferred = stats_clone.deferred.load(Ordering::Relaxed),
                     batch_sig_verified = BATCH_VERIFIED_TXS.load(Ordering::Relaxed),
+                    recover_busy_ms,
+                    recover_threads,
                     "ingest stats"
                 );
                 if crate::direct_frames::enabled() {
@@ -1268,56 +1275,62 @@ where
             let verify_start = Instant::now();
             let x8 = secp_x8_enabled();
             let decoded: Vec<Option<N42PooledTransaction>> = tokio::task::block_in_place(|| {
-                if x8 {
-                    return raw_txs[..take_limit.min(raw_txs.len())]
-                        .par_chunks(n42_secp256k1_x8::KERNEL_BATCH)
-                        .flat_map_iter(|chunk| {
-                            let txs: Vec<Option<N42TxEnvelope>> = chunk
-                                .iter()
-                                .map(|(range, _)| {
-                                    alloy_eips::eip2718::Decodable2718::decode_2718(
-                                        &mut &batch_data[range.clone()][..],
-                                    )
-                                    .ok()
+                crate::recover_pool::run(|| {
+                    if x8 {
+                        return raw_txs[..take_limit.min(raw_txs.len())]
+                            .par_chunks(n42_secp256k1_x8::KERNEL_BATCH)
+                            .flat_map_iter(|chunk| {
+                                crate::recover_pool::timed(|| {
+                                    let txs: Vec<Option<N42TxEnvelope>> = chunk
+                                        .iter()
+                                        .map(|(range, _)| {
+                                            alloy_eips::eip2718::Decodable2718::decode_2718(
+                                                &mut &batch_data[range.clone()][..],
+                                            )
+                                            .ok()
+                                        })
+                                        .collect();
+                                    let ok: Vec<N42TxEnvelope> =
+                                        txs.iter().flatten().cloned().collect();
+                                    let mut signers = recover_signers_x8(&ok).into_iter();
+                                    chunk
+                                        .iter()
+                                        .zip(txs)
+                                        .map(|((_, sender), tx)| {
+                                            let tx = tx?;
+                                            let signer = signers.next().flatten()?;
+                                            if signer != *sender {
+                                                return None;
+                                            }
+                                            N42PooledTransaction::try_from_consensus(
+                                                Recovered::new_unchecked(tx, signer),
+                                            )
+                                            .ok()
+                                        })
+                                        .collect::<Vec<_>>()
                                 })
-                                .collect();
-                            let ok: Vec<N42TxEnvelope> = txs.iter().flatten().cloned().collect();
-                            let mut signers = recover_signers_x8(&ok).into_iter();
-                            chunk
-                                .iter()
-                                .zip(txs)
-                                .map(|((_, sender), tx)| {
-                                    let tx = tx?;
-                                    let signer = signers.next().flatten()?;
-                                    if signer != *sender {
-                                        return None;
-                                    }
-                                    N42PooledTransaction::try_from_consensus(
-                                        Recovered::new_unchecked(tx, signer),
-                                    )
-                                    .ok()
-                                })
-                                .collect::<Vec<_>>()
+                            })
+                            .collect();
+                    }
+                    raw_txs[..take_limit.min(raw_txs.len())]
+                        .par_iter()
+                        .map(|(range, sender)| {
+                            let tx: N42TxEnvelope =
+                                alloy_eips::eip2718::Decodable2718::decode_2718(
+                                    &mut &batch_data[range.clone()][..],
+                                )
+                                .ok()?;
+                            let signer = tx.recover_signer().ok()?;
+                            if signer != *sender {
+                                return None;
+                            }
+                            N42PooledTransaction::try_from_consensus(Recovered::new_unchecked(
+                                tx, signer,
+                            ))
+                            .ok()
                         })
-                        .collect();
-                }
-                raw_txs[..take_limit.min(raw_txs.len())]
-                    .par_iter()
-                    .map(|(range, sender)| {
-                        let tx: N42TxEnvelope = alloy_eips::eip2718::Decodable2718::decode_2718(
-                            &mut &batch_data[range.clone()][..],
-                        )
-                        .ok()?;
-                        let signer = tx.recover_signer().ok()?;
-                        if signer != *sender {
-                            return None;
-                        }
-                        N42PooledTransaction::try_from_consensus(Recovered::new_unchecked(
-                            tx, signer,
-                        ))
-                        .ok()
-                    })
-                    .collect()
+                        .collect()
+                })
             });
             // Track B data ahead: a whole batch whose every sender this node
             // recovered is kept as a frame, for blocks that refer to it.
@@ -1744,9 +1757,14 @@ where
     metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "native_authenticate", "auth" => outcome)
         .record(auth_start.elapsed().as_secs_f64() * 1_000.0);
     if hold_only {
-        let held = stored || n42_tx_types::FrameStore::global().get(&frame.root()).is_some();
+        let held = stored
+            || n42_tx_types::FrameStore::global()
+                .get(&frame.root())
+                .is_some();
         if stored {
-            let mut held = HELD_FRAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut held = HELD_FRAMES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if held.len() >= MAX_HELD_FRAMES {
                 held.clear();
             }
