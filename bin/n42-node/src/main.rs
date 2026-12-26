@@ -7497,7 +7497,7 @@ mod am50_start_guard_tests {
         at("elseifonly_validator_lost{given_floor::check_only_validator_followed_nothing(");
         // After it the floor of the command is `start_floor`, none where the member waits.
         let after = &code[order[2] + 60..];
-        assert_eq!(after.matches("operator_vote_floor").count(), 2, "the bound of an import, a log line");
+        assert_eq!(after.matches("operator_vote_floor").count(), 3, "the bound of an import, the note of the command, a log line");
     }
 
     /// Every start that may sign marks the directory after its journal checks and
