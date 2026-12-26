@@ -115,6 +115,12 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> eyre::Result<()> {
         file.lock_block
     );
     println!("least floor  : {}", made.least_floor);
+    if made.unseen > 0 {
+        println!(
+            "not checked  : {} processes of other users; see that none of them is a node in this directory",
+            made.unseen
+        );
+    }
     if args.retire {
         println!(
             "written      : {}, sha256 {}",

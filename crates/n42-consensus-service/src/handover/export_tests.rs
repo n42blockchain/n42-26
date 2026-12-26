@@ -211,7 +211,7 @@ fn an_export_made_again_gives_the_same_file_or_none() {
 /// command goes on.
 #[test]
 fn a_stop_at_each_step_is_made_good() {
-    for stop in ["mark", "file", "name"] {
+    for stop in ["mark", "bar", "file", "name"] {
         let ended = Ended::new();
         let stopped = ended.with("out", |request| {
             export_with(request, &|step| match step == stop {
@@ -250,6 +250,30 @@ fn a_directory_in_use_gives_no_file() {
     ended.with("out", export).unwrap();
 }
 
+/// A program that takes no lock on its directory is found by its open files, and does not
+/// start in a retired one.
+#[test]
+fn a_program_without_the_lock_is_kept_out() {
+    let ended = Ended::new();
+    let open = std::fs::File::open(ended.log()).unwrap();
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(open)
+        .spawn()
+        .unwrap();
+    let error = ended.with("out", export).unwrap_err().to_string();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(error.contains(&other.id().to_string()), "{error}");
+    let bar = ended.dir().join("epoch_schedule.json");
+    std::fs::write(&bar, "{}").unwrap();
+    assert!(ended.refused().contains("epoch_schedule.json"));
+    std::fs::remove_file(&bar).unwrap();
+    ended.with("out", export).unwrap();
+    let text = std::fs::read_to_string(&bar).unwrap();
+    assert!(text.starts_with("RETIRED"), "{text}");
+}
+
 #[test]
 fn the_output_is_new_and_outside() {
     let ended = Ended::new();
@@ -270,6 +294,10 @@ fn a_member_that_halted_gives_no_file() {
     ] {
         let ended = Ended::new();
         std::fs::write(ended.dir().join(name), "").unwrap();
+        assert!(ended.refused().contains(name));
+        // Cut off while it was written: the member was about to halt.
+        let ended = Ended::new();
+        std::fs::write(ended.dir().join(format!("{name}.tmp")), "").unwrap();
         assert!(ended.refused().contains(name));
     }
     for line in crate::stop_lines::STOP_LINES {

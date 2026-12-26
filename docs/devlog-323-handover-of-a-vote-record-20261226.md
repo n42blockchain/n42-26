@@ -35,6 +35,9 @@ that lock, and several members can move at the same time.
   below them is not there, the member asks its peers.
 - Names and forms of the note of use and the reader of the other mark are those of n42-rs, so a file goes both ways.
 
+- **Programs that do not know the mark** `handed_over`: the export also leaves an `epoch_schedule.json` that says "RETIRED",
+  beside which no validator of a Profile-1 chain starts, and it refuses a directory in which another process has a file open.
+
 ## Limits
 
 - A copy of the retired directory made before its use, or of the new directory, cannot be told from the original. Never

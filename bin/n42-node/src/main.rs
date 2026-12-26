@@ -7532,7 +7532,7 @@ mod am50_start_guard_tests {
         // The note of the first start stands before everything.
         let noted = at("first_start::begin(&data_dir,");
         assert!(noted < at("floor_given.record(&vote_log_path)"));
-        assert!(noted > at("persistence::check_cp1_vote_floor(persistence::VoteFloorPlan::Floor(floor)"));
+        assert!(noted > at("persistence::check_cp1_vote_floor(persistence::VoteFloorPlan::Floor(floor),journal_state"));
         let order = [
             at("persistence::classify_journal_at_start("),
             at("letfloor_given=ifmay_wait{letfirst_start="),
@@ -7773,7 +7773,7 @@ mod am50_start_guard_tests {
         assert!(noted < body.find("persistence::begin_abstention(").unwrap());
         // CP1 refuses a floor before it is recorded.
         assert!(body.find("persistence::check_cp1_vote_floor(").unwrap() < begin);
-        assert_eq!(body.matches("persistence::check_cp1_vote_floor(").count(), 2);
+        assert_eq!(body.matches("persistence::check_cp1_vote_floor(").count(), 3);
         assert_eq!(body.matches("persistence::begin_vote_floor_request(").count(), 1);
         assert!(body[..begin].trim_end().ends_with("if !observer_mode {"));
         assert_eq!(body.matches("persistence::finish_vote_floor_request(").count(), 1);

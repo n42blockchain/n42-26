@@ -56,6 +56,11 @@ const RECORDS: [&str; 19] = [
     crate::consensus_state::EQUIVOCATIONS_FILE,
 ];
 
+/// In a retired directory, for a program that does not know [`RETIRED_FILE`]: a validator of
+/// a Profile-1 chain never starts beside a file of this name.
+pub(super) const BAR_FILE: &str = "epoch_schedule.json";
+const BAR_TEXT: &str = "RETIRED. This validator's key signs from another directory (see the file handed_over). Do not remove this file, and start no node here: the key would sign twice.\n";
+
 /// Files that say that the member has halted, or that its state failed a check.
 const HALTS: [&str; 5] = [
     HALT_FILE,
@@ -87,6 +92,8 @@ pub struct Exported {
     pub sha256: B256,
     /// The lowest floor that a start with the file takes.
     pub least_floor: u64,
+    /// Processes of other users: whether one has the directory open is not known.
+    pub unseen: usize,
 }
 
 /// What a retired directory says of its file.
@@ -145,18 +152,64 @@ pub fn export(request: &Request<'_>) -> Result<Exported, HandoverError> {
 
 /// Every check of [`export`]. Writes nothing.
 pub fn check(request: &Request<'_>) -> Result<Exported, HandoverError> {
-    let _held = hold(request)?;
-    Ok(prepare(request)?.exported(request.member))
+    let (_held, unseen) = hold(request)?;
+    Ok(prepare(request)?.exported(request.member, unseen))
 }
 
-/// The lock on the directory: as long as it lives no node starts there.
-fn hold(request: &Request<'_>) -> Result<crate::dir_lock::Held, HandoverError> {
+/// The lock on the directory: as long as it lives no node starts there. A program that takes
+/// no lock is found by its open files; also gives how many processes could not be looked into.
+fn hold(request: &Request<'_>) -> Result<(crate::dir_lock::Held, usize), HandoverError> {
     let dir = request.dir;
     if !dir.join(VOTE_LOG).is_file() {
         return Err(whole(format!("{} holds no vote log", dir.display())));
     }
     refuse_output(dir, request.out)?;
-    crate::dir_lock::take(dir).map_err(at(dir))
+    let held = crate::dir_lock::take(dir).map_err(at(dir))?;
+    // A process that is just being started has the files of its parent for a moment.
+    let mut looks = 1;
+    let unseen = loop {
+        match refuse_open(dir) {
+            Ok(unseen) => break unseen,
+            Err(error) if looks == 3 => return Err(error),
+            Err(_) => looks += 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    Ok((held, unseen))
+}
+
+/// Refuses a directory in which another process has a file open.
+fn refuse_open(dir: &Path) -> Result<usize, HandoverError> {
+    let (proc, own) = (Path::new("/proc"), std::process::id().to_string());
+    let dir = dir.canonicalize().map_err(at(dir))?;
+    let mut unseen = 0;
+    for process in std::fs::read_dir(proc).map_err(at(proc))? {
+        let process = process.map_err(at(proc))?;
+        let pid = process.file_name().to_string_lossy().into_owned();
+        if pid == own || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let files = match std::fs::read_dir(process.path().join("fd")) {
+            Ok(files) => files,
+            // It has ended.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unseen += 1;
+                continue;
+            }
+        };
+        let open = files
+            .flatten()
+            .filter_map(|file| std::fs::read_link(file.path()).ok())
+            .find(|file| file.starts_with(&dir));
+        if let Some(open) = open {
+            return Err(whole(format!(
+                "process {pid} has {} open: end the member first",
+                open.display()
+            )));
+        }
+    }
+    Ok(unseen)
 }
 
 /// The file before it is written.
@@ -170,12 +223,13 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn exported(self, member: &Member) -> Exported {
+    fn exported(self, member: &Member, unseen: usize) -> Exported {
         let highest = self.file.signed_up_to.max(self.file.lock.view);
         Exported {
             least_floor: member.view_after_tc(highest),
             sha256: self.sha256,
             file: self.file,
+            unseen,
         }
     }
 }
@@ -186,6 +240,12 @@ fn prepare(request: &Request<'_>) -> Result<Prepared, HandoverError> {
         return Err(HandoverError::Used);
     }
     let mark = read_mark(dir)?;
+    match std::fs::read(dir.join(BAR_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(text) if mark.is_some() && text == BAR_TEXT.as_bytes() => {}
+        Ok(_) => return Err(whole(format!("{BAR_FILE} is there"))),
+        Err(error) => return Err(at(&dir.join(BAR_FILE))(error)),
+    }
     let noted = check_note(dir, member)?;
     let logged = check_logs(dir, member, request.logs, noted)?;
     let records = hash_records(dir)?;
@@ -225,7 +285,7 @@ pub(super) fn export_with(
     let Request {
         dir, out, member, ..
     } = *request;
-    let _held = hold(request)?;
+    let (_held, unseen) = hold(request)?;
     let prepared = prepare(request)?;
     let (file, made) = (&prepared.file, prepared.sha256);
 
@@ -259,6 +319,14 @@ pub(super) fn export_with(
         std::fs::rename(&tmp, &path).map_err(at(&path))?;
     }
     sync_parent_directory(&dir.join(RETIRED_FILE)).map_err(at(dir))?;
+    step("bar")?;
+    let bar = dir.join(BAR_FILE);
+    if !bar.exists() {
+        let tmp = dir.join(format!("{BAR_FILE}.part-{}", std::process::id()));
+        write_new(&tmp, BAR_TEXT.as_bytes())?;
+        std::fs::rename(&tmp, &bar).map_err(at(&bar))?;
+    }
+    sync_parent_directory(&bar).map_err(at(&bar))?;
     step("file")?;
     let json = part.join(FILE_NAME);
     std::fs::rename(&unfinished, &json).map_err(at(&json))?;
@@ -266,7 +334,7 @@ pub(super) fn export_with(
     step("name")?;
     std::fs::rename(&part, out).map_err(at(out))?;
     sync_parent_directory(out).map_err(at(out))?;
-    Ok(prepared.exported(member))
+    Ok(prepared.exported(member, unseen))
 }
 
 /// The file goes to a new directory outside the one that is retired.
@@ -490,9 +558,12 @@ fn collect(
     member: &Member,
     records: Vec<RecordHash>,
 ) -> Result<(HandoverFile, Vec<Vec<u8>>), HandoverError> {
-    for name in HALTS {
+    for name in HALTS
+        .iter()
+        .flat_map(|name| [(*name).to_owned(), format!("{name}.tmp")])
+    {
         // Anything but "not there" counts as there.
-        let found = dir.join(name).symlink_metadata();
+        let found = dir.join(&name).symlink_metadata();
         if !matches!(&found, Err(error) if error.kind() == io::ErrorKind::NotFound) {
             return Err(whole(format!("the member has halted: {name} is there")));
         }
