@@ -581,9 +581,11 @@ impl BlockJournal {
     /// Whether `hash` is durable in the journal, or the execution layer's
     /// persisted canonical block at its height. Writes nothing.
     pub fn is_durable_or_persisted(&self, hash: B256) -> bool {
-        if self.is_durable(&hash) {
-            return true;
-        }
+        self.is_durable(&hash) || self.is_persisted_block(hash)
+    }
+
+    /// Whether `hash` is the execution layer's persisted canonical block at its height.
+    pub fn is_persisted_block(&self, hash: B256) -> bool {
         self.persisted_chain()
             .and_then(|chain| chain.number_of(hash))
             .is_some_and(|number| self.is_persisted(hash, number))

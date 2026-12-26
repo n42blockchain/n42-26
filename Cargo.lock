@@ -7041,6 +7041,7 @@ dependencies = [
  "n42-twig-core",
  "n42-tx-types",
  "n42-zkproof",
+ "rand 0.10.4",
  "rayon",
  "reth-ethereum-primitives",
  "rmp-serde",

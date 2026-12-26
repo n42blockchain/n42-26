@@ -4,6 +4,7 @@ mod cp1_import;
 #[cfg(all(feature = "jemalloc-prof", unix))]
 mod heap_profile;
 mod handover_export;
+mod handover_start;
 mod keystore;
 mod p1_cli_intake;
 #[cfg(feature = "pprof")]
@@ -2386,6 +2387,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let args = match handover_start::take_flags(args) {
+        Ok((args, given)) => {
+            if let Some(given) = given {
+                handover_start::set_given(given);
+            }
+            args
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
     let args = match given_floor::take_first_start_flag(args) {
         Ok((args, head)) => {
             if let Some(head) = head {
@@ -3246,6 +3259,32 @@ fn main() {
             && !observer_mode
             && !follower_mode
             && initial_validator_set.len() > 1;
+        // A handover file is taken before all other writes of a start. From then on this
+        // is a member that waits with a given floor, as at each later start.
+        let mut handed = {
+            let chain = &builder.config().chain;
+            handover_start::begin(
+                &handover_start::Start {
+                    vote_log_path: &vote_log_path,
+                    genesis: &chain.genesis,
+                    genesis_hash: chain.genesis_hash(),
+                    validators: &initial_validator_set,
+                    key: &secret_key.public_key(),
+                    floor: operator_vote_floor,
+                    may_wait,
+                    other_flag: given_floor::first_start_head().is_some(),
+                },
+                |floor| {
+                    persistence::check_cp1_vote_floor(
+                        persistence::VoteFloorPlan::Floor(floor),
+                        persistence::JournalState::Missing,
+                        cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q),
+                    )
+                    .map_err(|e| eyre::eyre!("{e}"))
+                },
+            )
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?
+        };
         let persistence::JournalAtStart {
             state: journal_state,
             lock_alone,
@@ -5950,6 +5989,13 @@ fn main() {
                             number_of_provider.block_number(hash).ok().flatten()
                         }),
                     ));
+                    if let Some((taking, member)) = handed.take()
+                        && !taking
+                            .journal_blocks(&member, journal)
+                            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?
+                    {
+                        warn!(target: "n42::cli", "the block of the handed lock is not in the handover file, or the block below it is not here: this member asks its peers and signs nothing meanwhile");
+                    }
                     orchestrator = orchestrator.with_block_journal(Arc::clone(journal));
                 }
 

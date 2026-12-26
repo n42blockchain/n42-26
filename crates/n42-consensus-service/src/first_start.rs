@@ -31,6 +31,11 @@ pub enum FirstStart {
     },
     /// No floor: the member waits.
     NoFloor {},
+    /// With the handover file of SHA-256 `file`, from the old directory of this key.
+    Handover {
+        file: B256,
+        floor: u64,
+    },
     /// The whole chain starts from the head of an import.
     ChainFromHead {
         number: u64,
@@ -208,7 +213,9 @@ pub fn begin(
 /// against what is stored, nor where a first write was cut off.
 fn begun(dir: &Path) -> io::Result<bool> {
     let wait = crate::wait_record::load_wait(&dir.join("vote_log.bin"))?;
-    if wait.is_some_and(|wait| wait.unproven && wait.own_view == 0) {
+    // One that waits with a handed record has begun: the file is for this directory alone.
+    let handed = crate::wait_record::WaitReason::Handed;
+    if wait.is_some_and(|wait| wait.unproven && wait.own_view == 0 && wait.reason != handed) {
         return Ok(false);
     }
     for entry in std::fs::read_dir(dir)? {

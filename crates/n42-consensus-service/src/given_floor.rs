@@ -113,6 +113,7 @@ pub const NODE_STATE_NAMES: &[&str] = &[
     "signer_state",
     // The key signs from another directory.
     p::RETIRED_FILE,
+    "handover_start",
     "locked_qc",
     "view_entry",
     "timeout_count",
@@ -222,7 +223,9 @@ pub fn given_floor_of_a_start(
         Some(wait) => Some(wait),
         None => load_wait(vote_log_path)?,
     }
-    .is_some_and(|wait| wait.unproven && wait.own_view == 0);
+    .is_some_and(|wait| {
+        wait.unproven && wait.own_view == 0 && wait.reason != WaitReason::Handed
+    });
     let new = matches!(journal, JournalState::Missing) && !vote_log_path.try_exists()?;
     if !begun && !new {
         tracing::warn!(target: "n42::cl::vote_log", "{FIRST_START_FLAG} is left out: this directory has a vote record of its own; take the flag out of the command");

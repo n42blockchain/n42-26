@@ -33,6 +33,9 @@ pub enum WaitReason {
     NoSignature = 2,
     /// A message of this key came that the record does not know.
     OwnMessage = 3,
+    /// The record was handed on by another directory of this key; the member waits for the
+    /// block of the lock that came with it.
+    Handed = 4,
 }
 
 /// The vote log of a member that waits.
@@ -151,6 +154,7 @@ impl WaitRecord {
             1 => WaitReason::Lost,
             2 => WaitReason::NoSignature,
             3 => WaitReason::OwnMessage,
+            4 => WaitReason::Handed,
             _ => return Err(damaged("its reason is not known")),
         };
         if u64_at(bytes, FLOOR.start) != n42_consensus::VOTE_FLOOR_UNKNOWN

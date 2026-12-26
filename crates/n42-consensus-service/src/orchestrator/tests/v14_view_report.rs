@@ -24,6 +24,7 @@ use n42_primitives::consensus::{
 mod arrived;
 mod halts;
 mod given_floor;
+mod handed;
 mod lock_alone;
 mod lost_records;
 mod new_key;

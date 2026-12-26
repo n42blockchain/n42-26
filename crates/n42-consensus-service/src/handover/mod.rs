@@ -6,10 +6,14 @@
 
 pub mod export;
 pub mod format;
+pub mod seal;
+pub mod start;
 pub mod verify;
 
 #[cfg(test)]
 mod export_tests;
+#[cfg(test)]
+mod start_tests;
 #[cfg(test)]
 mod tests;
 
@@ -146,6 +150,8 @@ pub enum HandoverError {
     OtherFile { given: B256 },
     #[error("no handover from this directory: a new directory has taken its file already")]
     Used,
+    #[error("no start with this handover file: {0}")]
+    Start(String),
     #[error(
         "vote floor {floor} is too low: with this handover file it has to be at least {least}, \
          the view after a timeout of view {view} ({what})"

@@ -28,16 +28,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-
-/// In a retired directory: a new directory has taken its file.
-pub const USED_FILE: &str = "handed_over_used";
 const VOTE_LOG: &str = "vote_log.bin";
 const SNAPSHOT: &str = "consensus_state.json";
 const MARK_TAG: &str = "N42 handed over v1 ";
 
 /// The fixed files of a consensus directory that say what the member did. The file names
 /// each of them, there or not. The block journal is none: its blocks stand under `blocks`.
-const RECORDS: [&str; 18] = [
+const RECORDS: [&str; 19] = [
     VOTE_LOG,
     "locked_qc.bin",
     SNAPSHOT,
@@ -55,6 +52,7 @@ const RECORDS: [&str; 18] = [
     FORK_EVIDENCE_FILE,
     crate::void_views::VOID_VIEWS_FILE,
     crate::first_start::FIRST_START_FILE,
+    super::start::START_FILE,
     crate::consensus_state::EQUIVOCATIONS_FILE,
 ];
 
@@ -184,7 +182,7 @@ impl Prepared {
 
 fn prepare(request: &Request<'_>) -> Result<Prepared, HandoverError> {
     let Request { dir, member, .. } = *request;
-    if dir.join(USED_FILE).symlink_metadata().is_ok() {
+    if dir.join(super::seal::USED_FILE).symlink_metadata().is_ok() {
         return Err(HandoverError::Used);
     }
     let mark = read_mark(dir)?;
@@ -305,23 +303,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), HandoverError> {
 
 /// The hash of every record file as it is now.
 pub fn hash_records(dir: &Path) -> Result<Vec<RecordHash>, HandoverError> {
-    let hash = |name: &&str| {
-        let path = dir.join(name);
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        let len = match File::open(&path) {
-            Ok(mut file) => {
-                Some(io::copy(&mut file, &mut HashWriter(&mut hasher)).map_err(at(&path))?)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(at(&path)(error)),
-        };
-        Ok(RecordHash {
-            name: (*name).to_owned(),
-            len,
-            sha256: len.map(|_| B256::from_slice(&sha2::Digest::finalize(hasher))),
-        })
+    RECORDS.iter().map(|name| hash_file(dir, name)).collect()
+}
+
+pub(super) fn hash_file(dir: &Path, name: &str) -> Result<RecordHash, HandoverError> {
+    let path = dir.join(name);
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let len = match File::open(&path) {
+        Ok(mut file) => Some(io::copy(&mut file, &mut HashWriter(&mut hasher)).map_err(at(&path))?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(at(&path)(error)),
     };
-    RECORDS.iter().map(hash).collect()
+    Ok(RecordHash {
+        name: name.to_owned(),
+        len,
+        sha256: len.map(|_| B256::from_slice(&sha2::Digest::finalize(hasher))),
+    })
 }
 
 struct HashWriter<'a>(&'a mut sha2::Sha256);

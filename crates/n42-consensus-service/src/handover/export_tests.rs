@@ -1,4 +1,4 @@
-use super::export::{Request, USED_FILE, check, export, export_with, read_mark};
+use super::export::{Request, check, export, export_with, read_mark};
 use super::format::{ChainPart, HandoverFile, LockBlock};
 use super::tests::{block_with, member, qc};
 use super::*;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 /// The directory of a member that has ended, and its log beside it: committed in view 547,
 /// two blocks above it, locked in view 563 on the last one, a Timeout in view 565.
-struct Ended {
-    root: tempfile::TempDir,
+pub(super) struct Ended {
+    pub(super) root: tempfile::TempDir,
     blocks: [B256; 3],
 }
 
@@ -37,7 +37,7 @@ fn snapshot(view: u64, lock: QuorumCertificate, commit: QuorumCertificate) -> Co
 }
 
 impl Ended {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("consensus");
         std::fs::create_dir(&dir).unwrap();
@@ -80,7 +80,7 @@ impl Ended {
         ended
     }
 
-    fn dir(&self) -> PathBuf {
+    pub(super) fn dir(&self) -> PathBuf {
         self.root.path().join("consensus")
     }
 
@@ -100,7 +100,7 @@ impl Ended {
         std::fs::write(self.root.path().join("node.log"), text).unwrap();
     }
 
-    fn with<T>(&self, out: &str, run: impl FnOnce(&Request<'_>) -> T) -> T {
+    pub(super) fn with<T>(&self, out: &str, run: impl FnOnce(&Request<'_>) -> T) -> T {
         run(&Request {
             dir: &self.dir(),
             out: &self.root.path().join(out),
@@ -125,7 +125,7 @@ impl Ended {
 }
 
 /// Every file below `dir` with its bytes; the lock file of a process says nothing.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -202,7 +202,7 @@ fn an_export_made_again_gives_the_same_file_or_none() {
             .contains("made now is another")
     );
     std::fs::write(ended.log(), record).unwrap();
-    std::fs::write(ended.dir().join(USED_FILE), "").unwrap();
+    std::fs::write(ended.dir().join(super::seal::USED_FILE), "").unwrap();
     let error = ended.with("other", export).unwrap_err();
     assert!(matches!(error, HandoverError::Used), "{error}");
 }
@@ -345,7 +345,11 @@ fn a_note_of_the_first_start_stands_for_the_old_logs() {
     let ended = noted(chain, index);
     let file = bare(&ended).unwrap().file;
     assert_eq!(file.signed_up_to, 565);
-    let hashed = |name: &str| file.records.iter().any(|r| r.name == name && r.len.is_some());
+    let hashed = |name: &str| {
+        file.records
+            .iter()
+            .any(|r| r.name == name && r.len.is_some())
+    };
     assert!(hashed("first_start.json"));
     // The first start is in no log.
     ended.write_log("3", "2");

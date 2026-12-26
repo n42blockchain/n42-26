@@ -1227,6 +1227,9 @@ pub fn begin_abstention(
             wait.barred,
             wait.reason == crate::wait_record::WaitReason::OwnMessage,
         );
+        if wait.reason == crate::wait_record::WaitReason::Handed {
+            engine.wait_for_handed_lock();
+        }
     }
     engine.note_own_signed_view(own_view);
     Ok(known.max(least))
@@ -1960,6 +1963,23 @@ struct LockExtWire {
     never_fails: bool,
 }
 
+/// Writes `qc` as the durable lock beside the vote log. For a directory whose member
+/// doesn't run; a running one uses [`FileVoteLog`].
+pub(crate) fn write_durable_lock(vote_log_path: &Path, qc: &QuorumCertificate) -> io::Result<()> {
+    let bytes = encode_durable_lock(qc, None).map_err(io::Error::other)?;
+    write_lock_file(&durable_lock_path(vote_log_path), &bytes)
+}
+
+fn write_lock_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp_path = path.with_extension("bin.tmp");
+    let mut tmp = File::create(&tmp_path)?;
+    tmp.write_all(bytes)?;
+    tmp.sync_data()?;
+    drop(tmp);
+    std::fs::rename(&tmp_path, path)?;
+    n42_jmt::snapshot::sync_parent_directory(path)
+}
+
 /// The bytes of `locked_qc.bin` for `qc` with the extension `ext`
 /// (`None`: the plain record).
 pub fn encode_durable_lock(
@@ -2530,6 +2550,7 @@ impl FileVoteLog {
             .map_err(|e| io::Error::other(format!("vote log mutex poisoned: {e}")))?;
         let wait = read_wait(&mut log.file)?
             .filter(|wait| wait.unproven && wait.own_view == 0 && !wait.barred)
+            .filter(|wait| wait.reason != crate::wait_record::WaitReason::Handed)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2694,6 +2715,12 @@ impl VoteLogWriter for FileVoteLog {
         self.block_journal
             .as_ref()
             .is_none_or(|journal| journal.is_durable_or_persisted(block_hash))
+    }
+
+    fn block_is_persisted(&self, block_hash: B256) -> bool {
+        self.block_journal
+            .as_ref()
+            .is_some_and(|journal| journal.is_persisted_block(block_hash))
     }
 
     fn ensure_block_durable(
@@ -2918,13 +2945,7 @@ impl VoteLogWriter for FileVoteLog {
                     "the durable lock on disk cannot be read any more: replaced by the lock held now");
             }
         }
-        let tmp_path = path.with_extension("bin.tmp");
-        let mut tmp = File::create(&tmp_path).map_err(map_io_err)?;
-        tmp.write_all(&bytes).map_err(map_io_err)?;
-        tmp.sync_data().map_err(map_io_err)?;
-        drop(tmp);
-        std::fs::rename(&tmp_path, &path).map_err(map_io_err)?;
-        n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
+        write_lock_file(&path, &bytes).map_err(map_io_err)
     }
 
     fn record_committed_head(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {

@@ -254,7 +254,7 @@ fn a_damaged_wait_refuses_the_start() {
     }
     refused(&[&whole[..], &[0]].concat(), "105 bytes");
     // Whole, and yet not known: a later version, another reason, a bit without a meaning.
-    for (at, value) in [(40, 2), (42, 0), (42, 4), (43, 16)] {
+    for (at, value) in [(40, 2), (42, 0), (42, 5), (43, 16)] {
         let mut bytes = whole.clone();
         bytes[at] = value;
         let sum = blake3::hash(&bytes[..72]);
