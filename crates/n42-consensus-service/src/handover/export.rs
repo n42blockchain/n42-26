@@ -165,17 +165,21 @@ fn hold(request: &Request<'_>) -> Result<(crate::dir_lock::Held, usize), Handove
     }
     refuse_output(dir, request.out)?;
     let held = crate::dir_lock::take(dir).map_err(at(dir))?;
+    let unseen = nobody_in(dir)?;
+    Ok((held, unseen))
+}
+
+fn nobody_in(dir: &Path) -> Result<usize, HandoverError> {
     // A process that is just being started has the files of its parent for a moment.
     let mut looks = 1;
-    let unseen = loop {
+    loop {
         match refuse_open(dir) {
-            Ok(unseen) => break unseen,
+            Ok(unseen) => return Ok(unseen),
             Err(error) if looks == 3 => return Err(error),
             Err(_) => looks += 1,
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-    };
-    Ok((held, unseen))
+    }
 }
 
 /// Refuses a directory in which another process has a file open.
@@ -327,6 +331,8 @@ pub(super) fn export_with(
         std::fs::rename(&tmp, &bar).map_err(at(&bar))?;
     }
     sync_parent_directory(&bar).map_err(at(&bar))?;
+    // One that came past the bar before it was there. The same command goes on after its end.
+    nobody_in(dir)?;
     step("file")?;
     let json = part.join(FILE_NAME);
     std::fs::rename(&unfinished, &json).map_err(at(&json))?;

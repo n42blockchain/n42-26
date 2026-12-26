@@ -40,6 +40,9 @@ that lock, and several members can move at the same time.
 
 ## Limits
 
+- Before the export switch off whatever starts the old member again (a systemd unit, a script). The old pin's message at a
+  retired directory ends with "remove the file": don't.
+- A member with a cut-off halt file (`profile1_halt*.json.tmp`) gets no file; it goes the way of a given vote floor.
 - A copy of the retired directory made before its use, or of the new directory, cannot be told from the original. Never
   start a copy.
 - Give exactly the least floor that the export prints. Once the lock has ended the wait, a message of this key from a

@@ -272,6 +272,28 @@ fn a_program_without_the_lock_is_kept_out() {
     ended.with("out", export).unwrap();
     let text = std::fs::read_to_string(&bar).unwrap();
     assert!(text.starts_with("RETIRED"), "{text}");
+    // One that starts before the bar is there leaves no file until it has ended.
+    let ended = Ended::new();
+    let late = std::cell::RefCell::new(None);
+    let error = ended.with("out", |request| {
+        export_with(request, &|step| {
+            if step == "bar" {
+                let open = std::fs::File::open(ended.log()).unwrap();
+                let run = std::process::Command::new("sleep")
+                    .arg("60")
+                    .stdin(open)
+                    .spawn();
+                *late.borrow_mut() = Some(run.unwrap());
+            }
+            Ok(())
+        })
+    });
+    let mut late = late.into_inner().unwrap();
+    late.kill().unwrap();
+    late.wait().unwrap();
+    assert!(error.unwrap_err().to_string().contains("open"));
+    assert!(!ended.root.path().join("out").exists());
+    ended.with("again", export).unwrap();
 }
 
 #[test]
