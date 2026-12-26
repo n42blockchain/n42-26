@@ -3894,6 +3894,14 @@ fn main() {
                 ctx.modules.replace_configured(n42_node::p1_admission::pending_nonce_module(
                     ctx.registry.eth_api().clone(),
                 ))?;
+                // The rewards of a block are shown as withdrawals with an index of their
+                // own in the whole chain.
+                if n42_chainspec::profile1::genesis_declares_profile(&ctx.config().chain.genesis) {
+                    ctx.modules
+                        .replace_configured(n42_node::reward_rpc::block_module(
+                            ctx.registry.eth_api().clone(),
+                        ))?;
+                }
                 cp1_hashes.fill_from(ctx.provider(), &cp1_snapshot)?;
                 committed_tip.install(
                     ctx.provider().clone(),

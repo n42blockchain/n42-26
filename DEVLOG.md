@@ -334,3 +334,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-314-free-disk-guard-20261224](docs/devlog-314-free-disk-guard-20261224.md) — the free disk space is watched: `--n42.min-free-disk` (default 5GB), `stop_reason.txt`, the `STOPPED:` line, exit code 28
 - [devlog-316-commit-passed-by-catch-up-20261225](docs/devlog-316-commit-passed-by-catch-up-20261225.md) — a commit that waits for its turn while a catch-up passes its block is finished without a forkchoice update; WARN after a minute
 - [devlog-317-void-views-20261225](docs/devlog-317-void-views-20261225.md) — `--consensus.void-views` names one range of views without certificates; three points of the catch-up
+- [devlog-322-rpc-block-rewards-20261226](docs/devlog-322-rpc-block-rewards-20261226.md) — `eth_getBlockBy*` shows a block reward with an index that is unique in the chain: `2 * height + place`
