@@ -1,0 +1,94 @@
+{
+  "format": "n42-handover",
+  "version": 1,
+  "chain_id": 1144,
+  "genesis_hash": "0x3751f4e97f1b9b4b339587acc11ccc8d413b50cbb87d4aca90d310ddca9fd911",
+  "epoch": 0,
+  "validator_set_hash": "0x024ba2a053b6dff40b738ca016fbbcdad20631441a4ef4391a09a2b3eed21218",
+  "member_index": 3,
+  "public_key": "0x894f06c3710d20c22b0c039a0aae3d64139ee6485b5effd3b9dd0f7f8a3609e390d5fc95b4a1e6302e6b986f5b126318",
+  "signed_up_to": 7,
+  "signed_parts": {
+    "vote": 6,
+    "commit_vote": 6,
+    "timeout": null,
+    "proposal": null,
+    "floor": 0,
+    "entered": 7
+  },
+  "records": [
+    {
+      "name": "vote-log.bin",
+      "len": 69876,
+      "sha256": "0x9dbd5c723d144b965d9944d13fb908807539529bbb2d6958a8375dac0c4da05a"
+    },
+    {
+      "name": "consensus-checkpoint.json",
+      "len": 2574,
+      "sha256": "0x22791b5cc9a9cebf196b7f2a70694e3cbd1a86b3deedbacf4bcc53e772ce8bab"
+    },
+    {
+      "name": "vote-floor.bin",
+      "len": 21,
+      "sha256": "0x79789ac56ac4aa49b8a23c87f5e7bf8ba13240b53154b58d7f05d146a773d347"
+    },
+    {
+      "name": "vote-abstain.bin",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "vote-floor-request",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "committed-head.bin",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "first-commit.bin",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "handover-start.bin",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "own-key.json",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "execution-halt.json",
+      "len": null,
+      "sha256": null
+    },
+    {
+      "name": "refused-commit.json",
+      "len": null,
+      "sha256": null
+    }
+  ],
+  "lock": {
+    "domain": "prepare",
+    "view": 6,
+    "qc": "0x060000000000000020000000ea0228352e4970aa9e0508f74cffca631910892c509e49dae9650a4784a6055f60000000a7c73bed08c54ec1caa98313e0d33e588e6e8da6c21908d28c0f26dee78ceb0ba232c3498cb1402a0f9ac23fa55612f9128cd84f9b23fa21dd5b337f63be522c4707f0948ee64c96ab834cd9fdd25f575c473281093192193286db744678014f0300000004000e"
+  },
+  "commit": {
+    "hash": "0xea0228352e4970aa9e0508f74cffca631910892c509e49dae9650a4784a6055f",
+    "height": 6,
+    "view": 6,
+    "qc": "0x060000000000000020000000ea0228352e4970aa9e0508f74cffca631910892c509e49dae9650a4784a6055f60000000b07fb6a248287423a19c9d49804332b95fd4d616cb75ce32662175c2d4d2a1fa4eb1b774f27cca1fda57c454ea9605a40398736db79bcd90cf8c406898596e3d8d0386b1328b8ab4e8ad56fc2e882695416f8fe7a1e43d70030f0119bce792560300000004000d"
+  },
+  "lock_block": "committed",
+  "chain": "whole",
+  "blocks": [],
+  "created_at": 1798294218,
+  "client": "n42-rs",
+  "tool_version": "2.1.5",
+  "checksum": "0x44c327bc80b4f19058704d2643cc4e61f118568fcec9542845514867af1a6c69"
+}

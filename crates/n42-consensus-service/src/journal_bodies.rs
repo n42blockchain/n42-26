@@ -4,7 +4,7 @@
 //! the R2 vote on the body is in the block journal. A journalled block is
 //! served by its hash only and is no part of a range.
 
-use crate::block_journal::BlockJournal;
+use crate::block_journal::{BlockJournal, JournalRecord};
 use crate::orchestrator::{BlockDataBroadcast, decode_execution_payload_owned, decompress_payload};
 use alloy_primitives::B256;
 use n42_network::PeerId;
@@ -158,28 +158,34 @@ impl JournalBodies {
     /// `InvalidData` for a damaged record, another kind when it could not be
     /// read this time.
     fn read(&self, hash: B256) -> Result<Option<Vec<u8>>, Error> {
-        fn damaged(error: impl ToString) -> Error {
-            Error::new(ErrorKind::InvalidData, error.to_string())
+        match self.journal.get(&hash)? {
+            Some(record) => wire_body(record).map(Some),
+            None => Ok(None),
         }
-        let Some(record) = self.journal.get(&hash)? else {
-            return Ok(None);
-        };
-        let data: BlockDataBroadcast = bincode::deserialize(&record.block_data).map_err(damaged)?;
-        if n42_consensus::gov5_native_header_rlp(&hash).is_none()
-            && let Some(raw) = data.native_header_rlp.or(record.native_header)
-        {
-            n42_consensus::remember_gov5_native_header(&raw);
-        }
-        let execution = decompress_payload(&data.payload_json)
-            .and_then(decode_execution_payload_owned)
-            .map_err(damaged)?;
-        let body = n42_network::encode_gov5_block_rlp(&execution).map_err(damaged)?;
-        let block = n42_network::decode_wire_block_rlp(&body).map_err(damaged)?;
-        if block.block_hash != hash {
-            return Err(damaged(format!("the body is that of {}", block.block_hash)));
-        }
-        Ok(Some(body))
     }
+}
+
+/// The wire form of a journalled block, checked against its hash.
+pub(crate) fn wire_body(record: JournalRecord) -> Result<Vec<u8>, Error> {
+    fn damaged(error: impl ToString) -> Error {
+        Error::new(ErrorKind::InvalidData, error.to_string())
+    }
+    let hash = record.block_hash;
+    let data: BlockDataBroadcast = bincode::deserialize(&record.block_data).map_err(damaged)?;
+    if n42_consensus::gov5_native_header_rlp(&hash).is_none()
+        && let Some(raw) = data.native_header_rlp.or(record.native_header)
+    {
+        n42_consensus::remember_gov5_native_header(&raw);
+    }
+    let execution = decompress_payload(&data.payload_json)
+        .and_then(decode_execution_payload_owned)
+        .map_err(damaged)?;
+    let body = n42_network::encode_gov5_block_rlp(&execution).map_err(damaged)?;
+    let block = n42_network::decode_wire_block_rlp(&body).map_err(damaged)?;
+    if block.block_hash != hash {
+        return Err(damaged(format!("the body is that of {}", block.block_hash)));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

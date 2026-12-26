@@ -22,7 +22,7 @@ fn keys() -> Vec<BlsSecretKey> {
         .collect()
 }
 
-fn member() -> Member {
+pub(super) fn member() -> Member {
     let infos: Vec<_> = (keys().iter().enumerate())
         .map(|(index, key)| ValidatorInfo {
             address: Address::with_last_byte(index as u8),
@@ -48,7 +48,7 @@ fn member() -> Member {
     }
 }
 
-fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
+pub(super) fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
     let Member {
         signing,
         validators,
@@ -71,6 +71,15 @@ fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
 
 /// The hash of a block and its RLP.
 fn block(number: u64, parent: B256, view: u64) -> (B256, Vec<u8>) {
+    block_with(number, parent, view, |_| ())
+}
+
+pub(super) fn block_with(
+    number: u64,
+    parent: B256,
+    view: u64,
+    change: impl FnOnce(&mut Profile1Header),
+) -> (B256, Vec<u8>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json");
     let v1: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -80,6 +89,7 @@ fn block(number: u64, parent: B256, view: u64) -> (B256, Vec<u8>) {
     header.header.parent_hash = parent;
     header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
     header.header.extra_data = n42_network::gov5_header_extra(view, &[]).into();
+    change(&mut header);
     let rlp = n42_network::encode_profile1_block_rlp(&header, &[], &[]);
     (header.hash(), rlp)
 }
@@ -515,4 +525,51 @@ fn the_sample_is_the_one_kept() {
     }
     let verified = Handover::read(&kept).unwrap().verify(&member()).unwrap();
     verified.check_floor(&member(), 568).unwrap();
+}
+
+/// A file that n42-rs wrote: another tenure and epoch length, the lock on the committed
+/// block, records this client doesn't know.
+#[test]
+fn a_file_of_another_client_is_read() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/handover");
+    let raw = std::fs::read(dir.join("n42-rs-1-member.json")).unwrap();
+    let theirs: Value = serde_json::from_slice(&raw).unwrap();
+    let (chain_id, number) = (4458, |name: &str| theirs[name].as_u64().unwrap());
+    assert_ne!(number("chain_id"), chain_id);
+    let genesis_hash = theirs["genesis_hash"].as_str().unwrap().parse().unwrap();
+    let infos: Vec<_> = (theirs["public_keys"].as_array().unwrap().iter())
+        .map(|key| {
+            let key: Bytes = key.as_str().unwrap().parse().unwrap();
+            ValidatorInfo {
+                address: Address::ZERO,
+                bls_public_key: n42_primitives::BlsPublicKey::from_bytes(
+                    key[..].try_into().unwrap(),
+                )
+                .unwrap(),
+                p2p_peer_id: None,
+            }
+        })
+        .collect();
+    let member = Member {
+        chain_id: number("chain_id"),
+        genesis_hash,
+        signing: ConsensusSigningProfile::H2V4(H2V4ChainIdentity {
+            chain_id: number("chain_id"),
+            genesis_hash,
+        }),
+        validators: ValidatorSet::new(&infos, 1),
+        index: number("member_index") as u32,
+        schedule: LeaderSchedule {
+            tenure: number("leader_tenure"),
+            rotate_on_timeout_from: Some(0),
+        },
+        epoch_length: number("epoch_length"),
+        profile1: true,
+    };
+    let read = Handover::read(&dir.join("n42-rs-1")).unwrap();
+    let verified = read.verify(&member).unwrap();
+    let least = number("least_floor");
+    verified.check_floor(&member, least).unwrap();
+    verified.check_floor(&member, least - 1).unwrap_err();
+    assert_eq!(verified.lock_block, LockBlock::Committed);
 }

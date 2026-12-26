@@ -1,0 +1,16 @@
+{
+  "chain_id": 1144,
+  "epoch_length": 10800,
+  "genesis_hash": "0x3751f4e97f1b9b4b339587acc11ccc8d413b50cbb87d4aca90d310ddca9fd911",
+  "leader_tenure": 1,
+  "least_floor": 8,
+  "member_index": 3,
+  "profile1": true,
+  "public_keys": [
+    "0xafd09cc64bacffee8fc5ebd078f8e577cab6a8791566cd9e5cb2e033b32c8db509df730366fa28f1129a3cfa5015adc9",
+    "0xa98e40d77c8b997e9b7bede8a65904cda7657f3192bb71748ad0379089c51d03848f320f2e1bf04fc81829a757171c0d",
+    "0xac7143dfe0cd32997376570c3006aefc76d309c3a212434343c5cdbb61905ffa7f15b766a0bab2f7769c53dcb4bde438",
+    "0x894f06c3710d20c22b0c039a0aae3d64139ee6485b5effd3b9dd0f7f8a3609e390d5fc95b4a1e6302e6b986f5b126318"
+  ],
+  "rotate_on_timeout_from": 0
+}

@@ -3,6 +3,7 @@ mod cp1_anchor;
 mod cp1_import;
 #[cfg(all(feature = "jemalloc-prof", unix))]
 mod heap_profile;
+mod handover_export;
 mod keystore;
 mod p1_cli_intake;
 #[cfg(feature = "pprof")]
@@ -2259,6 +2260,15 @@ fn main() {
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         // SAFETY: Called from main() before any threads are spawned.
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
+    }
+
+    // Reads one directory and starts no node.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == handover_export::COMMAND) {
+        if let Err(error) = handover_export::run(std::env::args_os()) {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     // A trusting ingest (shard verification, frame gateways, an ingest server

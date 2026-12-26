@@ -136,7 +136,7 @@ pub fn recover_execution_lineage_proof(
 ///
 /// v5 adds `last_commit_voted_view`. Together with the expanded 16-byte vote
 /// log, it extends the crash-safe same-view voting guard from R1 to R2.
-const SNAPSHOT_VERSION: u32 = 5;
+pub(crate) const SNAPSHOT_VERSION: u32 = 5;
 
 fn default_version() -> u32 {
     SNAPSHOT_VERSION

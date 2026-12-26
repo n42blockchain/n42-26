@@ -196,6 +196,15 @@ pub struct Handover {
 }
 
 impl Handover {
+    /// A file whose blocks lie in `dir`.
+    pub(super) fn from_parts(dir: &Path, file: HandoverFile, sha256: B256) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            sha256,
+            file,
+        }
+    }
+
     /// Reads `handover.json` in `dir`. No block file is opened.
     pub fn read(dir: &Path) -> Result<Self, HandoverError> {
         let raw = read_regular(&dir.join(FILE_NAME), MAX_JSON_BYTES)?;

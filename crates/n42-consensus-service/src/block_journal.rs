@@ -296,6 +296,78 @@ impl Read for FileAt<'_> {
     }
 }
 
+/// The records in `file` with their places, where the last whole frame ends, and what
+/// was found.
+fn index_frames(file: &mut File) -> io::Result<(HashMap<B256, DurableMeta>, u64, OpenReport)> {
+    let file_len = file.metadata()?.len();
+    let mut report = OpenReport::default();
+    let mut durable = HashMap::new();
+    let mut offset = 0u64;
+    {
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        loop {
+            match read_frame(&mut reader, file_len - offset) {
+                Ok(Some((record, frame_len))) => {
+                    durable.insert(
+                        record.block_hash,
+                        DurableMeta {
+                            number: record.number,
+                            view: record.view,
+                            offset,
+                            len: frame_len,
+                        },
+                    );
+                    offset += frame_len;
+                    report.records += 1;
+                }
+                Ok(None) => break,
+                Err(reason) => {
+                    report.truncated_bytes = file_len - offset;
+                    report.truncation_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+    }
+    Ok((durable, offset, report))
+}
+
+/// The journal of a directory that no node uses, read without a change to it.
+#[derive(Debug)]
+pub struct ReadOnlyJournal {
+    file: File,
+    durable: HashMap<B256, DurableMeta>,
+}
+
+impl ReadOnlyJournal {
+    /// `None` when there is no journal at `path`. A torn or damaged tail is left out.
+    pub fn open(path: &Path) -> io::Result<Option<Self>> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (durable, _, _) = index_frames(&mut file)?;
+        Ok(Some(Self { file, durable }))
+    }
+
+    pub fn get(&self, hash: &B256) -> io::Result<Option<JournalRecord>> {
+        let Some(meta) = self.durable.get(hash) else {
+            return Ok(None);
+        };
+        let mut reader = FileAt {
+            file: &self.file,
+            at: meta.offset,
+            failed: None,
+        };
+        match read_frame(&mut reader, meta.len) {
+            Ok(record) => Ok(record.map(|(record, _)| record)),
+            Err(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
+        }
+    }
+}
+
 /// Reads the frame at the reader's position. `Ok(None)` at a clean end of
 /// file; `Err` with a reason for a torn or damaged frame.
 fn read_frame(
@@ -359,37 +431,7 @@ impl BlockJournal {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let file_len = file.metadata()?.len();
-        let mut report = OpenReport::default();
-        let mut durable = HashMap::new();
-        let mut offset = 0u64;
-        {
-            file.seek(SeekFrom::Start(0))?;
-            let mut reader = BufReader::with_capacity(1 << 20, &mut file);
-            loop {
-                match read_frame(&mut reader, file_len - offset) {
-                    Ok(Some((record, frame_len))) => {
-                        durable.insert(
-                            record.block_hash,
-                            DurableMeta {
-                                number: record.number,
-                                view: record.view,
-                                offset,
-                                len: frame_len,
-                            },
-                        );
-                        offset += frame_len;
-                        report.records += 1;
-                    }
-                    Ok(None) => break,
-                    Err(reason) => {
-                        report.truncated_bytes = file_len - offset;
-                        report.truncation_reason = Some(reason);
-                        break;
-                    }
-                }
-            }
-        }
+        let (durable, offset, report) = index_frames(&mut file)?;
         if report.truncated_bytes > 0 {
             file.set_len(offset)?;
             file.sync_all()?;

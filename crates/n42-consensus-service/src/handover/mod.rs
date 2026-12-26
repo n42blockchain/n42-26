@@ -1,12 +1,15 @@
 //! The handover file: what a validator's key has signed, the lock it holds and the highest
 //! commit it knows, written when the member moves from one directory to another.
 //!
-//! [`format`] is the file itself, [`verify`] its checks for one member. The file can raise a
+//! [`format`] is the file itself, [`verify`] its checks for one member, [`export`] writes it. The file can raise a
 //! vote floor and a lock and does nothing else.
 
+pub mod export;
 pub mod format;
 pub mod verify;
 
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod tests;
 
@@ -127,6 +130,22 @@ pub enum HandoverError {
     Commit(String),
     #[error("block {hash} of the handover file: {reason}")]
     Block { hash: B256, reason: String },
+    #[error("no handover from this directory: {0}")]
+    NotWhole(String),
+    #[error(
+        "no handover from this directory: it shows no signature of this member's key, and an \
+         empty record does not say that there was none. The way out is a new directory with a \
+         vote floor above every view the key may have signed in"
+    )]
+    NoSignature,
+    #[error("no handover from this directory: {0}")]
+    Logs(String),
+    #[error(
+        "no handover from this directory: it gave the file of SHA-256 {given}, and one made now is another"
+    )]
+    OtherFile { given: B256 },
+    #[error("no handover from this directory: a new directory has taken its file already")]
+    Used,
     #[error(
         "vote floor {floor} is too low: with this handover file it has to be at least {least}, \
          the view after a timeout of view {view} ({what})"
