@@ -32,7 +32,7 @@ use n42_consensus_service::disk_guard;
 use n42_consensus_service::el::ExecutionPath;
 use n42_consensus_service::{
     ReplayExecutionPlan, bootstrap::Gov5BootstrapBundle, build_replay_execution_plan_with_profile,
-    given_floor, void_views,
+    first_start, given_floor, void_views,
 };
 use n42_jmt::{EMPTY_CODE_HASH, PersistentSbmt, PersistentTwig};
 use n42_network::NetworkService;
@@ -3332,7 +3332,24 @@ fn main() {
             )
             .map_err(|e| eyre::eyre!("{e}"))?;
         }
-        // The first write of a start that may sign. There is no way back for this
+        // How a member's directory was first started, before anything else in it.
+        if profile1_node && !observer_mode && !follower_mode {
+            first_start::begin(
+                &data_dir,
+                builder.config().chain.genesis_hash(),
+                &secret_key.public_key().to_bytes(),
+                first_start::FirstStart::of(operator_vote_floor, given_floor::first_start_head()),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+            let dir = data_dir.clone();
+            let _ = n42_consensus::void_views::NOTE_WRONG_HEAD.set(Box::new(move |line| {
+                if let Err(error) = first_start::add_halt(&dir, line) {
+                    error!(target: "n42::cli", %error, "the halt is not in the note");
+                }
+            }));
+        }
+        // The first write of the vote record. There is no way back for this
         // directory from here on, and no start without it.
         floor_given
             .record(&vote_log_path)
@@ -7444,6 +7461,10 @@ mod am50_start_guard_tests {
             assert_eq!(code.matches(part).count(), 1, "{part}");
             code.find(part).unwrap()
         };
+        // The note of the first start stands before everything.
+        let noted = at("first_start::begin(&data_dir,");
+        assert!(noted < at("floor_given.record(&vote_log_path)"));
+        assert!(noted > at("persistence::check_cp1_vote_floor(persistence::VoteFloorPlan::Floor(floor)"));
         let order = [
             at("persistence::classify_journal_at_start("),
             at("letfloor_given=ifmay_wait{letfirst_start="),

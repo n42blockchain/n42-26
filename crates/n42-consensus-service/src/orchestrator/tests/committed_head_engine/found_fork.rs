@@ -52,6 +52,8 @@ fn member(
 ) -> (ConsensusService, Lanes) {
     let flag = dir.join(DIVERGENCE_FLAG_FILE);
     let fork = found != Found::Nothing;
+    use crate::first_start::{self, FirstStart};
+    first_start::begin(dir, B256::ZERO, &[7; 48], FirstStart::New {}, "test").unwrap();
     let (mut orch, lanes) = start(dir, 59, store);
     orch.engine.on_timeout().unwrap();
     commit(&mut orch.engine, 60, main[45]);
@@ -67,6 +69,9 @@ fn member(
     });
     assert_eq!(lines, usize::from(fork));
     assert_eq!(orch.engine.committed_head_diverged(), fork);
+    let halts = first_start::load(dir).unwrap().unwrap().halts;
+    assert_eq!(halts.len(), usize::from(fork), "{halts:?}");
+    assert!(halts.iter().all(|halt| halt.what.starts_with("found fork: ")));
     assert_eq!(flag.exists(), fork && found != Found::ForkNotWritten);
     if !restart {
         return (orch, lanes);

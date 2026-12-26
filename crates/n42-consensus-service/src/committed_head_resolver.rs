@@ -977,6 +977,13 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut unwritten = self.unwritten();
         if let (Some(path), Some(flag)) = (self.divergence_flag.as_deref(), unwritten.as_ref()) {
+            let noted = path.parent().map_or(Ok(()), |dir| {
+                let what = format!(
+                    "found fork: commit {:#x} of view {} beside {:#x} of view {}",
+                    flag.commit, flag.commit_view, flag.head, flag.head_view
+                );
+                crate::first_start::add_halt(dir, &what)
+            });
             let evidence = write_divergence_flag(&evidence_file(path), flag);
             if evidence.is_ok() {
                 crate::qualification_abort_at("fork_evidence_persisted");
@@ -986,7 +993,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
                 self.divergence_on_disk.store(true, SeqCst);
                 crate::qualification_abort_at("divergence_flag_persisted");
             }
-            match evidence.and(halt) {
+            match evidence.and(halt).and(noted) {
                 Ok(()) => *unwritten = None,
                 Err(error) if once_a_minute(&self.unwritten_logged_at) => tracing::error!(
                     target: "n42::cl::committed_head",

@@ -2515,6 +2515,11 @@ impl FileVoteLog {
         Ok(())
     }
 
+    /// Adds a halt to the note of the first start.
+    fn note_halt(&self, what: &str) -> io::Result<()> {
+        (self.path.parent()).map_or(Ok(()), |dir| crate::first_start::add_halt(dir, what))
+    }
+
     /// The whole chain starts from one import with one floor: this key votes above the
     /// floor of the wait that this start began, and that wait is over. One write; the
     /// marker of a new key says why there is a floor without a signature.
@@ -2769,7 +2774,16 @@ impl VoteLogWriter for FileVoteLog {
                 wait.given = wait.given.max(own.view);
             }
         })
-        .map_err(map_io_err)
+        .map_err(|error| {
+            // The wait is in memory only.
+            if own.signed_elsewhere {
+                let what = format!("this key signed elsewhere, view {}: not in the vote log", own.view);
+                if let Err(error) = self.note_halt(&what) {
+                    tracing::error!(target: "n42::cl::persistence", %error, "{what}, and not in the note");
+                }
+            }
+            map_io_err(error)
+        })
     }
 
     fn end_wait(&self, floor: u64, commit: &QuorumCertificate) -> ConsensusResult<()> {
@@ -2942,7 +2956,10 @@ impl VoteLogWriter for FileVoteLog {
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
+        let what = format!("restore corruption, certificate of view {view}: {reason}");
+        let noted = self.note_halt(&what);
         write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
+            .and(noted)
             .map_err(map_io_err)
     }
 }
