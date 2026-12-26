@@ -70,6 +70,12 @@ whole at a start. Proofs of old state (`qmdb` archive reads) begin at the base i
 **A smaller limit for tests.** The feature `test-qmdb-limit` sets the limit to 64, the interval to 16 and the margin to
 8. A build without debug assertions does not compile with it.
 
+**The limit still bounds one run.** A node takes no more blocks at the limit above the base of its start; restart it
+before. At one block in 8 seconds the limit is 388 days.
+
+**Four members** (test chain, limit 64, 8-second slots, directories with 38 blocks taken over): stops, `kill -9` and starts up
+to block 115. A member at the limit goes on after its next start. One chain, no second signature in a view. A member without its export files was refused at its start and its directory was not changed.
+
 **Cost.** The store alone, release build, 20 writes a block, 2,000,000 live entries, a log of 2,000,000 blocks (4.5 GB) and
 an export 1,000,000 blocks below its end: 38 s to open and 2.3 GiB of memory at the highest. The check that the blocks
 below the base are sound takes 1.9 s for a million of them and 8.5 s for four million in an unoptimised build; it grew
