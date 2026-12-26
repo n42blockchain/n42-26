@@ -2,7 +2,8 @@
 //!
 //! [`check`] reads only. [`Taking::begin`] then writes, each step synced before the next:
 //!
-//! 1. the note of the first start ([`crate::first_start`]), and [`START_FILE`] in the new directory: the file's SHA-256, a random token, the lock;
+//! 1. the note of the first start ([`crate::first_start`]), and [`START_FILE`] in the new directory: the file's SHA-256, a random token, the lock, the
+//!    highest view signed;
 //! 2. the note of use in the retired directory: from here on the file is for this one alone;
 //! 3. the lock, as this member's durable lock;
 //! 4. the vote log: this member waits, with the floor of the command, for the block of that
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 /// In the new directory: which file it was begun with.
 pub const START_FILE: &str = "handover_start.bin";
 const START_TAG: &[u8; 8] = b"N42HNEW1";
-const START_BYTES: usize = 8 + 32 + 32 + 8 + 32;
+const START_BYTES: usize = 8 + 32 + 32 + 8 + 32 + 8;
 
 #[derive(Debug)]
 pub struct Request<'a> {
@@ -59,6 +60,8 @@ pub struct Begun {
     pub token: B256,
     pub lock_view: u64,
     pub lock_hash: B256,
+    /// The highest view that the file knows as signed.
+    pub signed_up_to: u64,
 }
 
 #[derive(Debug)]
@@ -115,11 +118,14 @@ pub fn read_begun(dir: &Path) -> io::Result<Option<Begun>> {
     }
     let mut view = [0; 8];
     view.copy_from_slice(&raw[72..80]);
+    let mut signed = [0; 8];
+    signed.copy_from_slice(&raw[112..120]);
     Ok(Some(Begun {
         file: B256::from_slice(&raw[8..40]),
         token: B256::from_slice(&raw[40..72]),
         lock_view: u64::from_le_bytes(view),
         lock_hash: B256::from_slice(&raw[80..112]),
+        signed_up_to: u64::from_le_bytes(signed),
     }))
 }
 
@@ -129,6 +135,7 @@ fn write_begun(dir: &Path, begun: &Begun) -> io::Result<()> {
     raw.extend_from_slice(begun.token.as_slice());
     raw.extend_from_slice(&begun.lock_view.to_le_bytes());
     raw.extend_from_slice(begun.lock_hash.as_slice());
+    raw.extend_from_slice(&begun.signed_up_to.to_le_bytes());
     let sum = blake3::hash(&raw);
     raw.extend_from_slice(sum.as_bytes());
     let path = dir.join(START_FILE);
@@ -142,12 +149,13 @@ fn write_begun(dir: &Path, begun: &Begun) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn write_begun_for_test(dir: &Path, lock_view: u64, lock_hash: B256) {
+pub(crate) fn write_begun_for_test(dir: &Path, signed: u64, lock_view: u64, lock_hash: B256) {
     let begun = Begun {
         file: B256::ZERO,
         token: B256::ZERO,
         lock_view,
         lock_hash,
+        signed_up_to: signed,
     };
     write_begun(dir, &begun).unwrap();
 }
@@ -298,6 +306,7 @@ pub fn check(request: &Request<'_>) -> Result<Plan, HandoverError> {
             token: B256::from(rand::random::<[u8; 32]>()),
             lock_view: view,
             lock_hash: hash,
+            signed_up_to: verified.signed_up_to,
         }),
         marked: begun.is_some(),
         noted: used.is_some(),
@@ -313,6 +322,7 @@ pub fn check(request: &Request<'_>) -> Result<Plan, HandoverError> {
 
 /// A new directory, or the unused output of an import, holds nothing that a node writes.
 /// `begun` and `lock_written`: but for what a start with the file wrote before it stopped.
+/// Nothing is ever read from the part of a file that was cut off.
 fn refuse_used(dir: &Path, begun: bool, lock_written: bool) -> Result<(), HandoverError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -323,8 +333,9 @@ fn refuse_used(dir: &Path, begun: bool, lock_written: bool) -> Result<(), Handov
         let name = entry.map_err(at(dir))?.file_name();
         let name = name.to_string_lossy();
         let stem = name.split('.').next().unwrap_or_default();
-        let ours = begun && stem == "handover_start"
-            || lock_written && (stem == "locked_qc" || name.ends_with(".tmp"));
+        let ours = begun && (stem == "handover_start" || name.ends_with(".tmp"))
+            || name == "handover_start.tmp"
+            || lock_written && stem == "locked_qc";
         if NODE_STATE_NAMES.contains(&stem) && !ours {
             return refuse(format!(
                 "{} was in use before ({name} is there). The file is for a new directory",
@@ -351,6 +362,10 @@ impl Taking {
         let _held = crate::dir_lock::take(&self.sealed).map_err(at(&self.sealed))?;
         let begun = &self.begun;
         std::fs::create_dir_all(dir).map_err(at(dir))?;
+        let voided = crate::void_views::VOID_VIEWS_FILE;
+        if (self.handover.file.records.iter()).any(|r| r.name == voided && r.len.is_some()) {
+            tracing::warn!(target: "n42::cli", "the old directory has {voided}, which the handover file does not carry: give the same --consensus.void-views here");
+        }
         step("noted")?;
         let first = FirstStart::Handover {
             file: begun.file,
@@ -391,7 +406,8 @@ impl Taking {
         let record = WaitRecord {
             reason: WaitReason::Handed,
             given: self.floor,
-            unproven: true,
+            // A floor held against what is stored here stays so when it is raised.
+            unproven: wait.is_none_or(|wait| wait.unproven),
             ..wait.unwrap_or_else(|| WaitRecord::after(&[0; 32], false))
         };
         if wait.is_none_or(|wait| wait.given < self.floor) {

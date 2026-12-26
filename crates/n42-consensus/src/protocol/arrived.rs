@@ -49,8 +49,9 @@ pub(crate) struct Abstention {
     pub(super) given: ViewNumber,
     /// The given floor counts no more; only one collected since does.
     pub(super) barred: bool,
-    /// The lock came with the record of this key: its block ends the wait too.
-    pub(super) handed: bool,
+    /// The lock came with the record of this key: its block ends the wait too. The highest
+    /// view that this record knows as signed; a higher given floor does not raise it.
+    pub(super) handed: Option<ViewNumber>,
     /// Nobody knows whether this key signed a message that came in: the given floor does not
     /// count in this process. A restart begins the checks anew.
     pub(super) own_unknown: bool,
@@ -168,19 +169,20 @@ impl ConsensusEngine {
     }
 
     /// The durable lock was handed on together with the given floor: the wait ends when
-    /// the lock's block was imported here, and no message of this key lies above the floor.
-    /// Call after [`Self::wait_with_given_floor`].
-    pub fn wait_for_handed_lock(&mut self) {
-        self.abstention.handed = true;
+    /// the lock's block was imported here. The lock is the highest one of this key only as
+    /// far as its record goes: no message of the key may lie above `signed_up_to`, whatever
+    /// the floor is. Call after [`Self::wait_with_given_floor`].
+    pub fn wait_for_handed_lock(&mut self, signed_up_to: ViewNumber) {
+        self.abstention.handed = Some(signed_up_to);
         let lock = &self.durable_locked_qc;
-        tracing::info!(target: "n42::cl::rejoin", floor = self.abstention.given, lock_view = lock.view, lock_block = %lock.block_hash, "abstaining: waiting for the block of the handed lock, or for a commit above the floor");
+        tracing::info!(target: "n42::cl::rejoin", floor = self.abstention.given, signed_up_to, lock_view = lock.view, lock_block = %lock.block_hash, "abstaining: waiting for the block of the handed lock, or for a commit above the floor");
     }
 
     /// Whether the handed lock can end the wait.
     pub(super) fn handed_lock_counts(&self) -> bool {
-        self.abstention.handed
+        let own = self.abstention.own_view;
+        (self.abstention.handed).is_some_and(|signed_up_to| own <= signed_up_to)
             && self.given_floor().is_some()
-            && self.abstention.own_view <= self.abstention.given
             && self.durable_locked_qc.view > 0
             && !self.unverified_at_restore(&self.durable_locked_qc)
     }

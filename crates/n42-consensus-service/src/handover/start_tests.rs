@@ -268,3 +268,42 @@ fn the_retired_directory_has_to_be_as_it_was() {
     inside(&sealed);
     moved.take("new", FLOOR);
 }
+
+/// A file that was cut off while it was written is no use of the directory.
+#[test]
+fn the_part_of_a_cut_off_write_is_no_dead_end() {
+    for (stop, part) in [
+        ("token", "handover_start.tmp"),
+        ("lock", "locked_qc.bin.tmp"),
+        ("log", "vote_log.tmp"),
+    ] {
+        let moved = Moved::new();
+        let Plan::Take(taking) = moved.check("new", FLOOR).unwrap() else {
+            panic!("left out")
+        };
+        taking
+            .begin_with(&|step| match step == stop {
+                true => Err(HandoverError::Start("stop".to_owned())),
+                false => Ok(()),
+            })
+            .unwrap_err();
+        std::fs::write(moved.at("new").join(part), [7; 5]).unwrap();
+        moved.take("new", FLOOR);
+        moved.assert_waits("new", FLOOR);
+    }
+}
+
+/// The head may have moved since the floor was held against it: a raise asks for no new proof.
+#[test]
+fn a_raised_floor_stays_proven() {
+    let moved = Moved::new();
+    moved.take("new", FLOOR);
+    let log = moved.at("new").join("vote_log.bin");
+    let unproven = || load_wait(&log).unwrap().unwrap().unproven;
+    assert!(unproven());
+    crate::given_floor::prove_given_floor(&log, || Ok(0)).unwrap();
+    assert!(!unproven());
+    moved.take("new", FLOOR + 8);
+    moved.assert_waits("new", FLOOR + 8);
+    assert!(!unproven());
+}

@@ -1228,7 +1228,10 @@ pub fn begin_abstention(
             wait.reason == crate::wait_record::WaitReason::OwnMessage,
         );
         if wait.reason == crate::wait_record::WaitReason::Handed {
-            engine.wait_for_handed_lock();
+            let dir = vote_log_path.parent().unwrap_or(Path::new("."));
+            let begun = crate::handover::start::read_begun(dir)?;
+            // `check_lock` has asked for the file at this start.
+            engine.wait_for_handed_lock(begun.map_or(0, |begun| begun.signed_up_to));
         }
     }
     engine.note_own_signed_view(own_view);

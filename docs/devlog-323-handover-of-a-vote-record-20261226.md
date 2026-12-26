@@ -21,17 +21,26 @@ that lock, and several members can move at the same time.
   (`handover-used`: file hash and token), written once with a hard link that cannot overwrite. A start whose token is
   not the noted one is refused: the file is dead, and what the key signed with it is not known.
 - **The lock before the floor.** Order of the writes, each synced: `first_start.json` (kind `handover`),
-  `handover_start.bin` (file hash, token, lock), the note of use, `locked_qc.bin`, the vote log. The vote log says that the
+  `handover_start.bin` (file hash, token, lock, highest view signed), the note of use, `locked_qc.bin`, the vote log. The vote log says that the
   member waits, with the floor, and names the reason `Handed`. Every later start of a member that waits so needs the lock
   that `handover_start.bin` names, or a higher one; otherwise the record counts as lost.
 - **Nothing is signed while it waits**, Timeouts included. The wait ends when the lock's block was imported (or is
   persisted), is durable with its ancestors, and has its place on the committed chain. A commit above the floor ends it as
-  well, and so does one above the handed lock whose block is here: it is a higher lock, and the floor stays. A message of the own key above the floor, or a barred floor, leaves only such a commit.
+  well, and so does one above the handed lock whose block is here: it is a higher lock, and the floor stays. A message
+  of the own key above the highest view that the file knows as signed leaves only a commit above the floor and above that
+  message, whatever the floor is; `handover_start.bin` keeps that view.
 - **After the wait** the floor and the lock are the member's own record, and the file is left out. A record that does not
   cover the file is refused.
 - The blocks of the file go into the block journal, and its replay imports them like every journalled block. If the block
   below them is not there, the member asks its peers.
 - Names and forms of the note of use and the reader of the other mark are those of n42-rs, so a file goes both ways.
+
+## Limits
+
+- A copy of the retired directory made before its use, or of the new directory, cannot be told from the original. Never
+  start a copy.
+- Void views are not in the file: give the same `--consensus.void-views` (the start warns).
+- On a chain without any commit the handed lock does not end the wait; such a chain is begun anew.
 
 ## Considered
 

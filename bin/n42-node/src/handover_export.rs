@@ -92,7 +92,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> eyre::Result<()> {
     };
     let made = if args.retire {
         println!(
-            "retiring {}: there is no way back; no node of any version starts there again",
+            "retiring {}: there is no way back; no node starts there again, and none may be started there that does not know the mark",
             args.dir.display()
         );
         export(&request)?

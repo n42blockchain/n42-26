@@ -310,7 +310,11 @@ pub(super) fn hash_file(dir: &Path, name: &str) -> Result<RecordHash, HandoverEr
     let path = dir.join(name);
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     let len = match File::open(&path) {
-        Ok(mut file) => Some(io::copy(&mut file, &mut HashWriter(&mut hasher)).map_err(at(&path))?),
+        Ok(mut file) => {
+            // The hash is of what a loss of power leaves, too.
+            file.sync_all().map_err(at(&path))?;
+            Some(io::copy(&mut file, &mut HashWriter(&mut hasher)).map_err(at(&path))?)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(at(&path)(error)),
     };

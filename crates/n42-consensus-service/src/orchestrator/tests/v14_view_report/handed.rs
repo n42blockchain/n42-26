@@ -7,12 +7,13 @@ use crate::wait_record::{WaitReason, WaitRecord, load_wait};
 
 const FLOOR: u64 = 22;
 const LOCK: u64 = 20;
+const SIGNED: u64 = 21;
 
 /// The directory after [`crate::handover::start::Taking::begin`].
 fn taken(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("vote_log.bin");
     let lock = vote_qc(LOCK);
-    write_begun_for_test(dir, lock.view, lock.block_hash);
+    write_begun_for_test(dir, SIGNED, lock.view, lock.block_hash);
     p::write_durable_lock(&path, &lock).unwrap();
     let record = WaitRecord {
         reason: WaitReason::Handed,
@@ -134,6 +135,35 @@ fn an_own_message_above_the_floor_bars_the_handed_lock() {
     commit(&mut member, FLOOR + 8);
     assert!(!settle(&mut member, true));
     commit(&mut member, FLOOR + 9);
+    assert!(settle(&mut member, true));
+}
+
+/// The floor is only the operator's: raised above the message, or above it from the start,
+/// it does not make the handed lock the highest one of the key.
+#[test]
+fn a_higher_floor_does_not_free_the_handed_lock() {
+    for (own, first, then) in [
+        (FLOOR + 8, FLOOR, FLOOR + 9),
+        (SIGNED + 1, FLOOR + 40, FLOOR + 40),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        taken(dir.path());
+        let mut member = plain(dir.path(), Some(first));
+        member.orch.engine.note_own_signed_view(own);
+        drop(member);
+        let mut member = plain(dir.path(), Some(then));
+        assert_eq!(member.orch.engine.given_floor(), Some(then));
+        import(&mut member, LOCK);
+        assert!(!settle(&mut member, true), "own message in view {own}");
+        commit(&mut member, then + 1);
+        assert!(settle(&mut member, true));
+    }
+    // One that the file knows bars nothing.
+    let dir = tempfile::tempdir().unwrap();
+    taken(dir.path());
+    let mut member = plain(dir.path(), None);
+    member.orch.engine.note_own_signed_view(SIGNED);
+    import(&mut member, LOCK);
     assert!(settle(&mut member, true));
 }
 
