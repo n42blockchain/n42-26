@@ -2515,6 +2515,11 @@ impl FileVoteLog {
         Ok(())
     }
 
+    /// Adds a halt to the note of the first start.
+    fn note_halt(&self, what: &str) -> io::Result<()> {
+        (self.path.parent()).map_or(Ok(()), |dir| crate::first_start::add_halt(dir, what))
+    }
+
     /// The whole chain starts from one import with one floor: this key votes above the
     /// floor of the wait that this start began, and that wait is over. One write; the
     /// marker of a new key says why there is a floor without a signature.
@@ -2769,7 +2774,16 @@ impl VoteLogWriter for FileVoteLog {
                 wait.given = wait.given.max(own.view);
             }
         })
-        .map_err(map_io_err)
+        .map_err(|error| {
+            // The wait is in memory only.
+            if own.signed_elsewhere {
+                let what = format!("this key signed elsewhere, view {}: not in the vote log", own.view);
+                if let Err(error) = self.note_halt(&what) {
+                    tracing::error!(target: "n42::cl::persistence", %error, "{what}, and not in the note");
+                }
+            }
+            map_io_err(error)
+        })
     }
 
     fn end_wait(&self, floor: u64, commit: &QuorumCertificate) -> ConsensusResult<()> {
@@ -2942,6 +2956,11 @@ impl VoteLogWriter for FileVoteLog {
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
+        let what = format!("restore corruption, certificate of view {view}: {reason}");
+        // The next start adds it if this fails.
+        if let Err(error) = self.note_halt(&what) {
+            tracing::error!(target: "n42::cl::persistence", %error, "the halt is not in the note of the first start");
+        }
         write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
             .map_err(map_io_err)
     }
@@ -3064,7 +3083,14 @@ fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::
 /// operator message (what happened, how to clear it).
 pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), String> {
     let path = restore_corruption_marker_path(vote_log_path);
-    match std::fs::read_to_string(&path) {
+    let record = std::fs::read_to_string(&path);
+    if !matches!(&record, Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && let Some(dir) = path.parent()
+        && let Err(error) = crate::first_start::add_halt(dir, "restore corruption: found at a start")
+    {
+        tracing::error!(target: "n42::cl::persistence", %error, "the halt is not in the note of the first start");
+    }
+    match record {
         Ok(record) => Err(format!(
             "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Never put a backup or copy of consensus files back, whole or in part. To go on, {NEW_DIRECTORY_HELP}. Record (this advice replaces the one in it):\n{record}",
             path.display()
