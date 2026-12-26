@@ -232,6 +232,22 @@ impl ConsensusEngine {
             return;
         }
         self.abstention.due = None;
+        if self.handed_lock_counts() {
+            let lock = self.durable_locked_qc.clone();
+            if self.imported_blocks.contains(&lock.block_hash)
+                || self.vote_log.block_is_persisted(lock.block_hash)
+            {
+                match self.end_abstention_with(collected, &lock, end) {
+                    AbstentionEnd::Ended => return,
+                    AbstentionEnd::Due => {
+                        self.abstention.due = Some(collected.saturating_add(1));
+                        return;
+                    }
+                    AbstentionEnd::NoBlock => {}
+                    AbstentionEnd::NotWritten => return,
+                }
+            }
+        }
         self.abstention_commits.retain(|view, _| *view > collected);
         // The lowest first: its block is the most likely to be durable, and it is
         // the nearest to the committed head it is decided against.
@@ -306,7 +322,10 @@ impl ConsensusEngine {
         if !end {
             return AbstentionEnd::Due;
         }
-        self.advance_durable_lock_on_commit(commit);
+        // A handed lock is the durable one already, and may be no commit.
+        if *commit != self.durable_locked_qc {
+            self.advance_durable_lock_on_commit(commit);
+        }
         if self.durable_locked_qc.view < commit.view {
             return AbstentionEnd::NotWritten;
         }
@@ -325,7 +344,7 @@ impl ConsensusEngine {
         self.abstention.collected = self.abstention.given == 0;
         self.abstention.ended();
         self.abstention_commits.clear();
-        tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");
+        tracing::info!(target: "n42::cl::rejoin", collected, lock_view = commit.view, vote_floor = floor, "V14-1: the abstention ends; the lock and the floor are written");
         AbstentionEnd::Ended
     }
 

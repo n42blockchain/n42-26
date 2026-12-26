@@ -49,6 +49,8 @@ pub(crate) struct Abstention {
     pub(super) given: ViewNumber,
     /// The given floor counts no more; only one collected since does.
     pub(super) barred: bool,
+    /// The lock came with the record of this key: its block ends the wait too.
+    pub(super) handed: bool,
     /// Nobody knows whether this key signed a message that came in: the given floor does not
     /// count in this process. A restart begins the checks anew.
     pub(super) own_unknown: bool,
@@ -163,6 +165,24 @@ impl ConsensusEngine {
         self.abstention.signed_elsewhere = signed_elsewhere;
         self.abstention.barred = barred;
         tracing::info!(target: "n42::cl::rejoin", floor, barred, "abstaining: a vote floor was given; waiting for a commit above it");
+    }
+
+    /// The durable lock was handed on together with the given floor: the wait ends when
+    /// the lock's block was imported here, and no message of this key lies above the floor.
+    /// Call after [`Self::wait_with_given_floor`].
+    pub fn wait_for_handed_lock(&mut self) {
+        self.abstention.handed = true;
+        let lock = &self.durable_locked_qc;
+        tracing::info!(target: "n42::cl::rejoin", floor = self.abstention.given, lock_view = lock.view, lock_block = %lock.block_hash, "abstaining: waiting for the block of the handed lock, or for a commit above the floor");
+    }
+
+    /// Whether the handed lock can end the wait.
+    pub(super) fn handed_lock_counts(&self) -> bool {
+        self.abstention.handed
+            && self.given_floor().is_some()
+            && self.abstention.own_view <= self.abstention.given
+            && self.durable_locked_qc.view > 0
+            && !self.unverified_at_restore(&self.durable_locked_qc)
     }
 
     /// The given floor, while it counts.

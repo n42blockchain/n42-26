@@ -169,6 +169,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether the execution layer has persisted `block_hash`, so has executed it or was
+    /// filled with its state.
+    fn block_is_persisted(&self, _block_hash: B256) -> bool {
+        false
+    }
+
     /// Whether this node signs nothing more, records on disk or not: it is about to end.
     /// Once true it stays true.
     fn signing_closed(&self) -> bool {
