@@ -39,9 +39,15 @@ the block comes after its time T (votes cast, and how long after the arrival):
 | 5 s | T + 0.1 s | none | 10, 2.9 s later |
 | 5 s | T + 1.0 s | none | 10, 2.0 s later |
 
-Open: when the early block was staged by the reverse walk, above a parent that
-was missing too, it is imported with its parent and without a clock. The engine
-votes at once, the vote is withheld for the time, and none leaves in that view.
+When the early block was staged by the reverse walk, above a parent that was
+missing too, it is imported with its parent and without a clock (2026-12-26). The
+engine then votes before the time of the block. That vote is on record, and the
+engine casts no other in the view, so it is now kept and leaves once the time has
+come. It does not leave after this member's own Timeout for the view, after the
+view was left, or when the committed-head rule refuses the block by then. After a
+restart it is gone, and the vote record allows no other for the view. One vote
+leaves whether the body came before the proposal or after it (test
+`an_early_block_above_a_missing_parent`).
 
 ## A line for every own signature
 

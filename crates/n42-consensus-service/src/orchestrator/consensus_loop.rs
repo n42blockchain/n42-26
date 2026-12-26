@@ -195,11 +195,13 @@ impl ConsensusService {
         }
         // Profile 1, B4: the Round-1 vote leaves only for a header whose time
         // is at most floor(now) + 2. The engine has recorded the vote for the
-        // view, so holding it back means this node does not vote in the view.
+        // view, so this node casts no other in it: one refused for the time
+        // alone is kept until that has come.
         if let EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote))
         | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(vote)) = &output
             && !self.profile1_vote_allowed(vote.block_hash, vote.view)
         {
+            self.keep_early_vote(output);
             return;
         }
         // TC gap R3(b): this node's own Timeout(v), however it was sent

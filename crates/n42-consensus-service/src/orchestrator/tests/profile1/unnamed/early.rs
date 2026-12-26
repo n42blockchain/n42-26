@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::orchestrator::tests::log_lines::LogLines;
+use n42_consensus::committed_head::{CommittedHeadResolver, Refuse, Verdict};
 use std::cell::Cell;
 
 thread_local! {
@@ -59,7 +60,7 @@ impl Fleet {
     async fn tick(&mut self, served: &mut usize, blocks: &[Profile1Header]) {
         let due = self.orch.early_block_deadline();
         if due.is_some_and(|due| due <= tokio::time::Instant::now()) {
-            self.orch.look_at_early_block();
+            self.orch.look_at_early_block().await;
         }
         self.answer(served, blocks).await;
     }
@@ -221,7 +222,7 @@ async fn an_early_block_is_taken_up_when_its_time_has_come() {
             t.tick(&mut served, blocks).await;
             assert!(t.executed().is_empty(), "{road}: {early} ms early");
             assert_eq!(t.votes(), 0, "{road}: {early} ms early");
-            t.orch.look_at_early_block();
+            t.orch.look_at_early_block().await;
             assert!(t.orch.early_block_deadline().is_some(), "it waits on");
         }
         for early in [2_000, 1_000, 0] {
@@ -359,31 +360,117 @@ async fn a_member_whose_clock_stays_behind_votes_in_every_view() {
     assert_eq!(table, want);
 }
 
-/// The parent of the early block is missing too. A body that waits for its parent
-/// is taken up like any other. One that the reverse walk staged with its parent is
-/// imported without a clock: the engine then votes at once, that vote is withheld,
-/// and none leaves in the view.
+/// Block 2 is three seconds ahead of the clock, and its parent is missing until
+/// it is asked for. The body comes before the proposal of view 2 on two of the
+/// roads and after it on the others.
+async fn early_above_a_missing_parent(road: &str) -> (Fleet, Vec<Profile1Header>, usize) {
+    let (mut t, _) = member(0, 0);
+    let blocks = chain(&t, 2, |n| n + 1);
+    set_true_time(blocks[1].header.timestamp * 1000 - 3_000);
+    match road {
+        "push first" => t.push(&blocks[1]).await,
+        "gov5 push first" => t.gov5(&blocks[1], false).await,
+        _ => {}
+    }
+    let justify = t.qc(1, blocks[0].hash());
+    t.propose_on(2, blocks[1].hash(), justify).await;
+    match road {
+        "push after" => t.push(&blocks[1]).await,
+        "gov5 push after" => t.gov5(&blocks[1], false).await,
+        _ => {}
+    }
+    let mut served = 0;
+    t.answer(&mut served, &blocks).await;
+    assert_eq!(t.votes(), 0, "{road}");
+    (t, blocks, served)
+}
+
+/// One vote leaves in the view, once the time of the block has come, whether its
+/// body was here before the proposal or came after it.
 #[tokio::test]
 async fn an_early_block_above_a_missing_parent() {
-    for (road, imported, votes) in [("fetch", 1, 1), ("push", 1, 1), ("gov5 push", 2, 0)] {
-        let (mut t, _) = member(0, 0);
-        let blocks = chain(&t, 2, |n| n + 1);
+    for road in [
+        "fetch",
+        "push first",
+        "push after",
+        "gov5 push first",
+        "gov5 push after",
+    ] {
+        let (mut t, blocks, mut served) = early_above_a_missing_parent(road).await;
         let time = blocks[1].header.timestamp * 1000;
-        set_true_time(time - 3_000);
-        match road {
-            "push" => t.push(&blocks[1]).await,
-            "gov5 push" => t.gov5(&blocks[1], false).await,
-            _ => {}
-        }
-        let justify = t.qc(1, blocks[0].hash());
-        t.propose_on(2, blocks[1].hash(), justify).await;
-        let mut served = 0;
-        t.answer(&mut served, &blocks).await;
-        assert_eq!(t.executed().len(), imported, "{road}");
-        assert_eq!(t.votes(), 0, "{road}");
-        set_true_time(time - 2_000);
+        set_true_time(time - 2_001);
         t.tick(&mut served, &blocks).await;
-        assert_eq!(t.executed().len(), 2, "{road}");
-        assert_eq!(t.votes(), votes, "{road}");
+        assert_eq!(t.votes(), 0, "{road}: its time has not come");
+        for early in [2_000, 1_000, 0] {
+            set_true_time(time - early);
+            t.tick(&mut served, &blocks).await;
+            assert_eq!(t.executed().len(), 2, "{road}");
+            assert_eq!(t.votes(), 1, "{road}");
+        }
+        assert_eq!(t.orch.engine.current_view(), 2, "{road}");
+        assert!(t.orch.early_block_deadline().is_none(), "{road}");
+    }
+}
+
+/// A staged body that the reverse walk ran with its parent: its vote is cast
+/// before the time of the block, and kept.
+async fn with_a_kept_vote() -> (Fleet, Vec<Profile1Header>, usize) {
+    let (t, blocks, served) = early_above_a_missing_parent("gov5 push first").await;
+    assert_eq!(t.executed().len(), 2, "it ran");
+    assert_eq!(t.orch.engine.last_voted_view(), 2, "the vote is on record");
+    assert!(t.orch.early_block_deadline().is_some());
+    (t, blocks, served)
+}
+
+/// More copies of the block, refused for its time, leave the kept vote alone.
+#[tokio::test]
+async fn a_kept_vote_outlives_more_copies_of_its_block() {
+    let (mut t, blocks, mut served) = with_a_kept_vote().await;
+    assert!(!t.orch.profile1_vote_allowed(blocks[1].hash(), 2));
+    t.push(&blocks[1]).await;
+    t.gov5(&blocks[1], false).await;
+    t.answer(&mut served, &blocks).await;
+    set_true_time(blocks[1].header.timestamp * 1000 - 2_000);
+    t.tick(&mut served, &blocks).await;
+    assert_eq!(t.votes(), 1);
+}
+
+/// The committed chain has gone on beside the block.
+#[derive(Debug)]
+struct Beside;
+
+impl CommittedHeadResolver for Beside {
+    fn verdict(&self, _: B256, _: Option<B256>) -> Verdict {
+        Verdict::Refuse(Refuse::ConflictsWithHead)
+    }
+    fn child_verdict(&self, _: B256) -> Verdict {
+        Verdict::Refuse(Refuse::ConflictsWithHead)
+    }
+}
+
+/// The kept vote does not leave once this member has sent its Timeout for the view
+/// (the proposal may come again after it) or has left the view, or when the
+/// committed-head rule refuses the block by now.
+#[tokio::test]
+async fn a_kept_vote_stays_here_when_the_view_or_the_chain_went_on() {
+    for end in ["timeout", "timeout and proposal", "new view", "commit"] {
+        let (mut t, blocks, mut served) = with_a_kept_vote().await;
+        match end {
+            "new view" => t.certify(5, B256::repeat_byte(0x77)).await,
+            "commit" => t.orch.engine.set_committed_head_resolver(Arc::new(Beside)),
+            _ => t.orch.engine.on_timeout().unwrap(),
+        }
+        if end == "timeout and proposal" {
+            let justify = t.qc(1, blocks[0].hash());
+            t.propose_on(2, blocks[1].hash(), justify).await;
+            let pending = t.orch.engine.pending_round1_proposal();
+            assert_eq!(pending, Some((2, blocks[1].hash())));
+        }
+        assert_eq!(t.orch.engine.current_view() == 2, end != "new view");
+        t.answer(&mut served, &blocks).await;
+        set_true_time(blocks[1].header.timestamp * 1000);
+        t.tick(&mut served, &blocks).await;
+        assert_eq!(t.votes(), 0, "{end}");
+        assert!(t.orch.early_block_deadline().is_none(), "{end}");
     }
 }

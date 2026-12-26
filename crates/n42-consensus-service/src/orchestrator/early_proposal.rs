@@ -4,7 +4,9 @@
 use super::ConsensusService;
 use crate::profile1_header::{Profile1HeaderInvalid, Profile1Refusal, log_profile1_refusal};
 use alloy_primitives::B256;
+use n42_consensus::{EngineOutput, committed_head::Verdict};
 use n42_network::gossipsub::profile1::LIVE_TIME_SLACK_SECS;
+use n42_primitives::ConsensusMessage;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -21,11 +23,14 @@ pub(super) struct EarlyBlocks {
     waiting: Option<Waiting>,
 }
 
-#[derive(Clone, Copy)]
 struct Waiting {
     view: u64,
     hash: B256,
     time: u64,
+    /// The Round-1 vote for the block, when an import without a clock ran it
+    /// before its time. The engine has recorded it and casts no other in the view.
+    /// Its target and message.
+    vote: Option<(u32, ConsensusMessage)>,
 }
 
 struct EarlyBlock {
@@ -84,7 +89,14 @@ impl ConsensusService {
         let Some(EarlyBlock { time, ahead_ms, .. }) = refused.remove(at) else {
             return;
         };
-        self.early.waiting = Some(Waiting { view, hash, time });
+        let same = |waiting: &Waiting| (waiting.view, waiting.hash) == (view, hash);
+        let vote = (self.early.waiting.take().filter(same)).and_then(|waiting| waiting.vote);
+        self.early.waiting = Some(Waiting {
+            view,
+            hash,
+            time,
+            vote,
+        });
         if self.early.warned_view == Some(view) {
             return;
         }
@@ -101,10 +113,21 @@ impl ConsensusService {
         );
     }
 
+    /// Keeps a vote that was refused, when that was for the time of its block.
+    pub(super) fn keep_early_vote(&mut self, output: EngineOutput) {
+        if let EngineOutput::SendToValidator(target, message) = output
+            && let ConsensusMessage::Vote(vote) = &message
+            && let Some(waiting) = &mut self.early.waiting
+            && (waiting.view, waiting.hash) == (vote.view, vote.block_hash)
+        {
+            waiting.vote = Some((target, message));
+        }
+    }
+
     /// When the waiting block is looked at. At most a second ahead: the clock
     /// may be set meanwhile.
     pub(super) fn early_block_deadline(&self) -> Option<Instant> {
-        let (waiting, gate) = (self.early.waiting?, self.profile1.as_ref()?);
+        let (waiting, gate) = (self.early.waiting.as_ref()?, self.profile1.as_ref()?);
         let opens_ms = waiting
             .time
             .saturating_sub(LIVE_TIME_SLACK_SECS)
@@ -121,9 +144,10 @@ impl ConsensusService {
     }
 
     /// Takes up the waiting block once its time has come, if it is still the
-    /// one proposed: the body that is here, else a new fetch.
-    pub(super) fn look_at_early_block(&mut self) {
-        let Some(Waiting { view, hash, .. }) = self.early.waiting else {
+    /// one proposed: its vote if it ran already, the body that is here, or a new
+    /// fetch.
+    pub(super) async fn look_at_early_block(&mut self) {
+        let Some(&Waiting { view, hash, .. }) = self.early.waiting.as_ref() else {
             return;
         };
         let proposed = self.engine.pending_round1_proposal() == Some((view, hash));
@@ -138,7 +162,19 @@ impl ConsensusService {
         {
             return;
         }
-        self.early.waiting = None;
+        let vote = self.early.waiting.take().and_then(|waiting| waiting.vote);
+        if let Some((target, vote)) = vote {
+            // A view that was left has no proposal; one timed out here may get its
+            // proposal again.
+            if proposed
+                && self.engine.last_timeout_view() < view
+                && matches!(self.engine.committed_head_verdict(hash), Verdict::Allow)
+            {
+                let vote = EngineOutput::SendToValidator(target, vote);
+                self.handle_engine_output(vote).await;
+            }
+            return;
+        }
         if !proposed
             || self.pending_block_data.contains_key(&hash)
             || self.eager_execution_validated.contains(&hash)

@@ -6694,7 +6694,7 @@ impl ConsensusService {
                 }
 
                 _ = &mut early_block_timer => {
-                    self.look_at_early_block();
+                    self.look_at_early_block().await;
                 }
 
                 _ = &mut range_catchup_timer => {
