@@ -37,7 +37,7 @@ const MARK_TAG: &str = "N42 handed over v1 ";
 
 /// The fixed files of a consensus directory that say what the member did. The file names
 /// each of them, there or not. The block journal is none: its blocks stand under `blocks`.
-const RECORDS: [&str; 17] = [
+const RECORDS: [&str; 18] = [
     VOTE_LOG,
     "locked_qc.bin",
     SNAPSHOT,
@@ -54,6 +54,7 @@ const RECORDS: [&str; 17] = [
     DIVERGENCE_FLAG_FILE,
     FORK_EVIDENCE_FILE,
     crate::void_views::VOID_VIEWS_FILE,
+    crate::first_start::FIRST_START_FILE,
     crate::consensus_state::EQUIVOCATIONS_FILE,
 ];
 
@@ -73,7 +74,8 @@ pub struct Request<'a> {
     /// The directory of the file; it must not exist.
     pub out: &'a Path,
     pub member: &'a Member,
-    /// Every log of the member since its first start in `dir`.
+    /// Every log of the member since its first start in `dir`; with the note of the first
+    /// start those that there are.
     pub logs: &'a [PathBuf],
     /// Unix seconds; an export made again keeps those of the first one.
     pub now: u64,
@@ -186,7 +188,8 @@ fn prepare(request: &Request<'_>) -> Result<Prepared, HandoverError> {
         return Err(HandoverError::Used);
     }
     let mark = read_mark(dir)?;
-    let logged = check_logs(dir, member, request.logs)?;
+    let noted = check_note(dir, member)?;
+    let logged = check_logs(dir, member, request.logs, noted)?;
     let records = hash_records(dir)?;
     let (mut file, blocks) = collect(dir, member, records)?;
     if logged > file.signed_up_to {
@@ -349,9 +352,38 @@ const PACKED: [&[u8]; 4] = [
     b"BZh",
 ];
 
-/// Looks for halts in every log, for the first start in this directory, and for a start
-/// with another index. Gives the highest view that the logs name for a signature.
-fn check_logs(dir: &Path, member: &Member, logs: &[PathBuf]) -> Result<u64, HandoverError> {
+/// Whether the directory has the note of its first start, which stands for the old logs. A
+/// note with a halt, of another chain or key, or a damaged one gives no file.
+fn check_note(dir: &Path, member: &Member) -> Result<bool, HandoverError> {
+    let Some(note) = crate::first_start::load(dir).map_err(at(dir))? else {
+        return Ok(false);
+    };
+    let name = crate::first_start::FIRST_START_FILE;
+    if let Some(halt) = note.halts.first() {
+        return Err(whole(format!("{name} has a halt: {}", halt.what)));
+    }
+    let key = member.validators.get_public_key(member.index);
+    if !key.is_ok_and(|key| key.to_bytes()[..] == note.public_key[..]) {
+        return Err(whole(format!(
+            "{name} is not of validator {}",
+            member.index
+        )));
+    }
+    if note.genesis_hash != member.genesis_hash {
+        return Err(whole(format!("{name} is of another chain")));
+    }
+    Ok(true)
+}
+
+/// Looks for halts in every log, for a start with another index, and, unless the first
+/// start is `noted`, for that one in this directory. Gives the highest view that the logs
+/// name for a signature.
+fn check_logs(
+    dir: &Path,
+    member: &Member,
+    logs: &[PathBuf],
+    noted: bool,
+) -> Result<u64, HandoverError> {
     let refuse = |what: String| Err(HandoverError::Logs(what));
     let journal = dir.join(BLOCK_JOURNAL_FILE);
     let journal = journal.canonicalize().unwrap_or(journal);
@@ -417,10 +449,10 @@ fn check_logs(dir: &Path, member: &Member, logs: &[PathBuf]) -> Result<u64, Hand
             }
         }
     }
-    if !first_start || !index_seen {
+    if !noted && (!first_start || !index_seen) {
         return refuse(format!(
             "the first start of validator {} with the journal {} is in none of the {} logs \
-             given; all logs since then are needed",
+             given, and the directory has no first_start.json; all logs since then are needed",
             member.index,
             journal.display(),
             logs.len()

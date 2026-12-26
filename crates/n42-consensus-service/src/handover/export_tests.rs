@@ -316,6 +316,59 @@ fn the_logs_have_to_show_the_first_start_of_this_validator() {
     assert!(ended.refused().contains("compressed"));
 }
 
+/// The note of the first start stands for the old logs; what the logs that are given say
+/// still counts.
+#[test]
+fn a_note_of_the_first_start_stands_for_the_old_logs() {
+    use crate::first_start::{FirstStart, add_halt, begin};
+    let noted = |chain: B256, key: u32| {
+        let ended = Ended::new();
+        let away = ended.root.path().join("away");
+        std::fs::rename(ended.dir(), &away).unwrap();
+        let key = member().validators.get_public_key(key).unwrap().to_bytes();
+        begin(&ended.dir(), chain, &key, FirstStart::New {}, "1").unwrap();
+        let note = std::fs::read(ended.dir().join("first_start.json")).unwrap();
+        std::fs::remove_dir_all(ended.dir()).unwrap();
+        std::fs::rename(&away, ended.dir()).unwrap();
+        std::fs::write(ended.dir().join("first_start.json"), note).unwrap();
+        ended
+    };
+    let bare = |ended: &Ended| {
+        ended.with("bare", |request| {
+            check(&Request {
+                logs: &[],
+                ..*request
+            })
+        })
+    };
+    let (chain, index) = (member().genesis_hash, member().index);
+    let ended = noted(chain, index);
+    let file = bare(&ended).unwrap().file;
+    assert_eq!(file.signed_up_to, 565);
+    let hashed = |name: &str| file.records.iter().any(|r| r.name == name && r.len.is_some());
+    assert!(hashed("first_start.json"));
+    // The first start is in no log.
+    ended.write_log("3", "2");
+    ended.with("out", check).unwrap();
+    ended.write_log("3", "1");
+    assert!(ended.refused().contains("of validator 1"));
+    let line = crate::stop_lines::STOP_LINES[0];
+    std::fs::write(ended.root.path().join("node.log"), format!("{line}\n")).unwrap();
+    assert!(ended.refused().contains("the line of a halt"));
+    // A noted halt, also when its own files are gone.
+    add_halt(&ended.dir(), "a halt of old").unwrap();
+    let error = bare(&ended).unwrap_err().to_string();
+    assert!(error.contains("a halt of old"), "{error}");
+    let refused = |ended: Ended| bare(&ended).unwrap_err().to_string();
+    assert!(refused(noted(B256::ZERO, index)).contains("another chain"));
+    assert!(refused(noted(chain, index + 1)).contains("not of validator"));
+    let ended = noted(chain, index);
+    std::fs::write(ended.dir().join("first_start.json"), "{").unwrap();
+    bare(&ended).unwrap_err();
+    // No note: the logs have to show it.
+    assert!(refused(Ended::new()).contains("first start"));
+}
+
 #[test]
 fn a_record_that_does_not_say_all_gives_no_file() {
     // No signature on record.

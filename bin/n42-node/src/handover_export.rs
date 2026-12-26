@@ -28,8 +28,10 @@ struct Args {
     /// The new directory for the file.
     #[arg(long)]
     out: PathBuf,
-    /// Every log of the validator since its first start in that directory.
-    #[arg(long = "log", required = true, num_args = 1..)]
+    /// The logs of the validator in that directory. Without a first_start.json there: every
+    /// one since its first start. With it: every one that there is, for one halt is in the
+    /// log alone, if the note could not be written (void views of a wrong start head).
+    #[arg(long = "log", num_args = 1..)]
     logs: Vec<PathBuf>,
     /// Write the file and retire the directory: no node starts there again. Without it
     /// everything is checked and nothing is written.
