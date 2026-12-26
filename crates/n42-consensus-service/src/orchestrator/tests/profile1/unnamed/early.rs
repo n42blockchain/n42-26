@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::orchestrator::tests::log_lines::LogLines;
-use n42_consensus::committed_head::{CommittedHeadResolver, Refuse, Verdict};
+use n42_consensus::committed_head::{CommittedHeadResolver, Refuse, Verdict, Wait};
 use std::cell::Cell;
 
 thread_local! {
@@ -435,17 +435,42 @@ async fn a_kept_vote_outlives_more_copies_of_its_block() {
     assert_eq!(t.votes(), 1);
 }
 
-/// The committed chain has gone on beside the block.
+/// Gives this answer for every block.
 #[derive(Debug)]
-struct Beside;
+struct Always(Verdict);
 
-impl CommittedHeadResolver for Beside {
+impl CommittedHeadResolver for Always {
     fn verdict(&self, _: B256, _: Option<B256>) -> Verdict {
-        Verdict::Refuse(Refuse::ConflictsWithHead)
+        self.0
     }
     fn child_verdict(&self, _: B256) -> Verdict {
-        Verdict::Refuse(Refuse::ConflictsWithHead)
+        self.0
     }
+}
+
+/// The committed-head rule has no answer yet when the time comes: the kept vote is
+/// looked at again after a while, not at once, and leaves when the rule allows it.
+#[tokio::test]
+async fn a_kept_vote_waits_for_the_committed_head() {
+    let (mut t, blocks, mut served) = with_a_kept_vote().await;
+    let answer = |t: &mut Fleet, verdict| {
+        t.orch
+            .engine
+            .set_committed_head_resolver(Arc::new(Always(verdict)));
+    };
+    answer(&mut t, Verdict::Wait(Wait::PendingCommit));
+    set_true_time(blocks[1].header.timestamp * 1000);
+    for _ in 0..2 {
+        t.tick(&mut served, &blocks).await;
+        assert_eq!(t.votes(), 0);
+        let next = t.orch.early_block_deadline().unwrap();
+        assert!(next >= tokio::time::Instant::now() + Duration::from_millis(100));
+        tokio::time::sleep_until(next).await;
+    }
+    answer(&mut t, Verdict::Allow);
+    t.tick(&mut served, &blocks).await;
+    assert_eq!(t.votes(), 1);
+    assert!(t.orch.early_block_deadline().is_none());
 }
 
 /// The kept vote does not leave once this member has sent its Timeout for the view
@@ -453,11 +478,15 @@ impl CommittedHeadResolver for Beside {
 /// committed-head rule refuses the block by now.
 #[tokio::test]
 async fn a_kept_vote_stays_here_when_the_view_or_the_chain_went_on() {
+    let beside = Verdict::Refuse(Refuse::ConflictsWithHead);
     for end in ["timeout", "timeout and proposal", "new view", "commit"] {
         let (mut t, blocks, mut served) = with_a_kept_vote().await;
         match end {
             "new view" => t.certify(5, B256::repeat_byte(0x77)).await,
-            "commit" => t.orch.engine.set_committed_head_resolver(Arc::new(Beside)),
+            "commit" => t
+                .orch
+                .engine
+                .set_committed_head_resolver(Arc::new(Always(beside))),
             _ => t.orch.engine.on_timeout().unwrap(),
         }
         if end == "timeout and proposal" {

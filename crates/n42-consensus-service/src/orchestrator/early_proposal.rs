@@ -31,6 +31,8 @@ struct Waiting {
     /// before its time. The engine has recorded it and casts no other in the view.
     /// Its target and message.
     vote: Option<(u32, ConsensusMessage)>,
+    /// Not looked at before: the committed-head rule had no answer yet.
+    not_before: Option<Instant>,
 }
 
 struct EarlyBlock {
@@ -96,6 +98,7 @@ impl ConsensusService {
             hash,
             time,
             vote,
+            not_before: None,
         });
         if self.early.warned_view == Some(view) {
             return;
@@ -134,6 +137,9 @@ impl ConsensusService {
             .saturating_mul(1000);
         let wait = opens_ms.saturating_sub(gate.now_ms()).min(1000);
         let now = Instant::now();
+        if let Some(at) = waiting.not_before.filter(|at| *at > now) {
+            return Some(at);
+        }
         if wait == 0 {
             // In the past, so the timer is ready at its first poll: one that ends
             // "now" is rounded up to the next millisecond, and it is made anew at
@@ -162,16 +168,28 @@ impl ConsensusService {
         {
             return;
         }
-        let vote = self.early.waiting.take().and_then(|waiting| waiting.vote);
-        if let Some((target, vote)) = vote {
+        let Some(mut waiting) = self.early.waiting.take() else {
+            return;
+        };
+        if waiting.vote.is_some() {
             // A view that was left has no proposal; one timed out here may get its
             // proposal again.
-            if proposed
-                && self.engine.last_timeout_view() < view
-                && matches!(self.engine.committed_head_verdict(hash), Verdict::Allow)
-            {
-                let vote = EngineOutput::SendToValidator(target, vote);
-                self.handle_engine_output(vote).await;
+            if !proposed || self.engine.last_timeout_view() >= view {
+                return;
+            }
+            match self.engine.committed_head_verdict(hash) {
+                Verdict::Allow => {
+                    if let Some((target, vote)) = waiting.vote {
+                        let vote = EngineOutput::SendToValidator(target, vote);
+                        self.handle_engine_output(vote).await;
+                    }
+                }
+                // As for a vote that is sent again: it is asked once more later.
+                Verdict::Wait(_) => {
+                    waiting.not_before = Some(Instant::now() + Self::vote_resend_delay());
+                    self.early.waiting = Some(waiting);
+                }
+                Verdict::Refuse(_) => {}
             }
             return;
         }

@@ -44,7 +44,8 @@ missing too, it is imported with its parent and without a clock (2026-12-26). Th
 engine then votes before the time of the block. That vote is on record, and the
 engine casts no other in the view, so it is now kept and leaves once the time has
 come. It does not leave after this member's own Timeout for the view, after the
-view was left, or when the committed-head rule refuses the block by then. After a
+view was left, or when the committed-head rule refuses the block by then; while that
+rule has no answer yet, the vote is looked at again every two seconds. After a
 restart it is gone, and the vote record allows no other for the view. One vote
 leaves whether the body came before the proposal or after it (test
 `an_early_block_above_a_missing_parent`).
