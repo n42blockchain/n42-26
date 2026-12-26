@@ -478,7 +478,9 @@ fn the_floor_is_above_all_that_was_signed() {
         let verified = Case::new()
             .check(|_, file| file.signed_up_to = signed_up_to)
             .unwrap();
-        verified.check_floor(&member(), floor).is_ok()
+        let passes = verified.check_floor(&member(), floor).is_ok();
+        assert_eq!(passes, floor >= verified.least_floor(&member()));
+        passes
     };
     assert!(floor(565, 568) && !floor(565, 567));
     assert!(floor(599, 600) && !floor(599, 599));

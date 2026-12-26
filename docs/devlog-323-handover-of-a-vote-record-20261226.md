@@ -45,7 +45,7 @@ that lock, and several members can move at the same time.
 - A member with a cut-off halt file (`profile1_halt*.json.tmp`) gets no file; it goes the way of a given vote floor.
 - A copy of the retired directory made before its use, or of the new directory, cannot be told from the original. Never
   start a copy.
-- Give exactly the least floor that the export prints. Once the lock has ended the wait, a message of this key from a
+- Give exactly the least floor that the export prints. The start warns when the given one is higher. Once the lock has ended the wait, a message of this key from a
   view between the highest one that the file knows and the floor is not told from an old one; before that it bars the lock.
   Nothing here makes a second process with the key safe.
 - Void views are not in the file: give the same `--consensus.void-views` (the start warns).

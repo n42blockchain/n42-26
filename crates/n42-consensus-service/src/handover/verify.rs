@@ -203,6 +203,12 @@ fn same<T: PartialEq + std::fmt::Display>(
 }
 
 impl Verified {
+    /// The lowest vote floor that covers the file: above the tenure of the highest view the key
+    /// signed in, and of the lock's.
+    pub fn least_floor(&self, member: &Member) -> u64 {
+        member.view_after_tc(self.signed_up_to.max(self.lock.view))
+    }
+
     /// The operator's floor has to be at least the view after a timeout of the highest view
     /// signed, and of the lock's.
     pub fn check_floor(&self, member: &Member, floor: u64) -> Result<(), HandoverError> {

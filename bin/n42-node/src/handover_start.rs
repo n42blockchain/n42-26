@@ -122,6 +122,10 @@ pub fn begin(
         Plan::Take(taking) => {
             check_floor(floor)?;
             taking.begin()?;
+            let least = taking.verified.least_floor(&member);
+            if floor > least {
+                warn!(target: "n42::cli", floor, least, "the vote floor is higher than the handover file needs: give exactly {least}, the least floor the export printed");
+            }
             let lock = &taking.verified.lock;
             info!(target: "n42::cli", floor, signed_up_to = taking.verified.signed_up_to, lock_view = lock.view, lock_block = %lock.block_hash, blocks = taking.verified.blocks.len(), "the handover file is taken: this member signs nothing before the block of the lock is checked here, and votes above the floor");
             Ok(Some((taking, member)))
