@@ -19,6 +19,8 @@ The note must be of this chain and this key and must be whole, else the start is
 
 The other files must never be deleted beside the note: with no halt in it the directory would look like one whose first start stopped right after the note.
 
+If the halt's own files are written and only the note is not, the log says just that: a restart is halted then.
+
 ## Considered
 
 - A second file for the halts: one file is one thing to check, and halts are rare.

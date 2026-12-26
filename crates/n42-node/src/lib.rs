@@ -36,6 +36,7 @@ pub mod qmdb_read_view;
 pub mod qmdb_state;
 pub mod qmdb_state_reader;
 pub mod qmdb_state_root;
+pub mod reward_rpc;
 pub mod rpc;
 pub mod rpc_batch;
 mod rpc_compat;
