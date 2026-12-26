@@ -186,8 +186,9 @@ const QMDB_CHECKPOINT: &str = "gov5_qmdb_branches.bin";
 /// Refuses a node directory that holds anything a node or an import writes. One that is
 /// not there yet is empty; one that cannot be read is refused.
 fn refuse_used_node_dir(dir: &Path) -> eyre::Result<()> {
+    use n42_consensus_service::first_start::FIRST_START_NAME;
     use n42_consensus_service::given_floor::{IMPORTED_NAMES, NODE_STATE_NAMES, first_file_of};
-    match first_file_of(dir, &[NODE_STATE_NAMES, IMPORTED_NAMES]) {
+    match first_file_of(dir, &[NODE_STATE_NAMES, IMPORTED_NAMES, &[FIRST_START_NAME]]) {
         Ok(None) => Ok(()),
         Ok(Some(name)) => Err(eyre::eyre!(
             "the node data directory {} already holds {name}; CP1 init needs an empty one",

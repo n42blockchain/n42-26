@@ -977,6 +977,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut unwritten = self.unwritten();
         if let (Some(path), Some(flag)) = (self.divergence_flag.as_deref(), unwritten.as_ref()) {
+            let noted = note_fork(path, Some(flag));
             let evidence = write_divergence_flag(&evidence_file(path), flag);
             if evidence.is_ok() {
                 crate::qualification_abort_at("fork_evidence_persisted");
@@ -986,7 +987,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
                 self.divergence_on_disk.store(true, SeqCst);
                 crate::qualification_abort_at("divergence_flag_persisted");
             }
-            match evidence.and(halt) {
+            match evidence.and(halt).and(noted) {
                 Ok(()) => *unwritten = None,
                 Err(error) if once_a_minute(&self.unwritten_logged_at) => tracing::error!(
                     target: "n42::cl::committed_head",
@@ -3251,6 +3252,18 @@ pub struct DivergenceFlag {
     pub low_qc_bincode_hex: String,
 }
 
+/// Adds a found fork to the note of the first start.
+fn note_fork(path: &std::path::Path, flag: Option<&DivergenceFlag>) -> std::io::Result<()> {
+    let what = flag.map_or("found fork: its files cannot be read".to_owned(), |flag| {
+        format!(
+            "found fork: commit {:#x} of view {} beside {:#x} of view {}",
+            flag.commit, flag.commit_view, flag.head, flag.head_view
+        )
+    });
+    path.parent()
+        .map_or(Ok(()), |dir| crate::first_start::add_halt(dir, &what))
+}
+
 fn flag_tmp(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("json.tmp")
 }
@@ -3302,6 +3315,10 @@ pub fn load_divergence_flag(
     }
     if files.is_empty() {
         return Ok(None);
+    }
+    // An earlier write of the note may have failed.
+    if let Err(error) = note_fork(path, flag.as_ref()) {
+        tracing::error!(target: "n42::cl::committed_head", %error, "the fork is not in the note of the first start");
     }
     if let Some(flag) = flag.as_ref().filter(|_| !files.contains(&evidence))
         && let Err(error) = write_divergence_flag(&evidence, flag)

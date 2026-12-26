@@ -328,6 +328,12 @@ impl Halt {
 /// it is. Returns whether anything was written.
 fn write_all(path: &Path, evidence: &HaltEvidence) -> std::io::Result<bool> {
     let mut written = false;
+    // The note keeps it also when people have ended the halt. Its failure is told after the
+    // files are written.
+    let noted = path.parent().map_or(Ok(()), |dir| {
+        let what = format!("halt at view {}: {}", evidence.view, evidence.reason.text());
+        crate::first_start::add_halt(dir, &what)
+    });
     // The second copy first: with it alone the halt is final too.
     if evidence.reason.is_final() {
         let copy = path.with_file_name(FINAL_HALT_FILE);
@@ -340,7 +346,7 @@ fn write_all(path: &Path, evidence: &HaltEvidence) -> std::io::Result<bool> {
         write_synced(path, evidence)?;
         written = true;
     }
-    Ok(written)
+    noted.map(|()| written)
 }
 
 fn write_synced(path: &Path, evidence: &HaltEvidence) -> std::io::Result<()> {
