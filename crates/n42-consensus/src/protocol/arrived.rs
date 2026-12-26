@@ -52,6 +52,9 @@ pub(crate) struct Abstention {
     /// The lock came with the record of this key: its block ends the wait too. The highest
     /// view that this record knows as signed; a higher given floor does not raise it.
     pub(super) handed: Option<ViewNumber>,
+    /// A message was lost before it was checked: the handed lock doesn't end the wait this
+    /// time, a commit above the floor may.
+    pub(super) handed_lock_held: bool,
     /// Nobody knows whether this key signed a message that came in: the given floor does not
     /// count in this process. A restart begins the checks anew.
     pub(super) own_unknown: bool,
@@ -200,6 +203,11 @@ impl ConsensusEngine {
     pub fn distrust_given_floor(&mut self) {
         self.give_up_collected_floor();
         self.abstention.own_unknown = true;
+        // A handed lock is not the highest one of this key for sure any more. That is on the
+        // disk before anything ends: after a restart only a commit ends the wait.
+        if let Some(signed_up_to) = self.abstention.handed {
+            self.note_own_signed_view(signed_up_to.saturating_add(1));
+        }
     }
 
     /// A message was lost before it was checked; `names_own` when it may be one of this
@@ -211,6 +219,7 @@ impl ConsensusEngine {
         let from_operator = given > 0 && !self.abstention.signed_elsewhere;
         let needless = from_operator && (own <= given || !names_own);
         if needless && self.given_floor().is_some() {
+            self.abstention.handed_lock_held = self.abstention.handed.is_some();
             return false;
         }
         self.give_up_collected_floor();

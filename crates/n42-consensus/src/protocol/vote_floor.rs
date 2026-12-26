@@ -232,7 +232,11 @@ impl ConsensusEngine {
             return;
         }
         self.abstention.due = None;
-        if self.handed_lock_counts() {
+        let held = end && std::mem::take(&mut self.abstention.handed_lock_held);
+        if held && self.handed_lock_counts() {
+            // Asked for again with the next messages.
+            self.abstention.due = Some(collected.saturating_add(1));
+        } else if self.handed_lock_counts() {
             let lock = self.durable_locked_qc.clone();
             if self.imported_blocks.contains(&lock.block_hash)
                 || self.vote_log.block_is_persisted(lock.block_hash)

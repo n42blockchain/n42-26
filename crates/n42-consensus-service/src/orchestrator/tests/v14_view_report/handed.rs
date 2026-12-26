@@ -167,6 +167,42 @@ fn a_higher_floor_does_not_free_the_handed_lock() {
     assert!(settle(&mut member, true));
 }
 
+/// A lost message leaves the lock to the next question. One that names this key and could
+/// not be checked leaves only a commit, after a restart too.
+#[test]
+fn a_message_that_was_not_checked_holds_the_handed_lock_back() {
+    let dir = tempfile::tempdir().unwrap();
+    taken(dir.path());
+    let mut member = plain(dir.path(), None);
+    import(&mut member, LOCK);
+    assert!(!settle(&mut member, false));
+    drop(member);
+    let mut member = plain(dir.path(), None);
+    import(&mut member, LOCK);
+    let asked = ticket(&mut member).unwrap();
+    for data in [false, true] {
+        member
+            .orch
+            .note_arrivals_handed_up(asked, data, false, true);
+    }
+    member.orch.drive_abstention_end();
+    assert!(member.orch.engine.is_abstaining());
+    assert!(member.orch.engine.abstention_end_due(), "asks again");
+    assert!(member.orch.engine.end_abstention());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = taken(dir.path());
+    let mut member = plain(dir.path(), None);
+    member.orch.engine.distrust_given_floor();
+    drop(member);
+    assert!(load_wait(&path).unwrap().unwrap().own_view > SIGNED);
+    let mut member = plain(dir.path(), None);
+    import(&mut member, LOCK);
+    assert!(!settle(&mut member, true));
+    commit(&mut member, FLOOR + 1);
+    assert!(settle(&mut member, true));
+}
+
 /// Without the lock there is no start with the floor alone.
 #[test]
 fn the_floor_never_stands_without_the_lock() {
