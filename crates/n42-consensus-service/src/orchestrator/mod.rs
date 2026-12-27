@@ -4,6 +4,7 @@ mod consensus_loop;
 mod consensus_msg;
 mod execution_bridge;
 mod journal_replay;
+pub mod own_link;
 mod publish_gate;
 pub mod frame_ref;
 pub use execution_bridge::{
@@ -554,6 +555,7 @@ fn elapsed_since_unix_ms(start_ms: u64) -> Option<u64> {
 /// The fields of a [`BlockDataBroadcast`] the leader's own feedback reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BroadcastHead {
+    pub block_hash: B256,
     pub view: u64,
     pub payload_len: usize,
     pub timestamp: u64,
@@ -561,7 +563,7 @@ pub(crate) struct BroadcastHead {
 
 impl BroadcastHead {
     pub(crate) fn of(broadcast: &BlockDataBroadcast) -> Self {
-        Self { view: broadcast.view, payload_len: broadcast.payload_json.len(), timestamp: broadcast.timestamp }
+        Self { block_hash: broadcast.block_hash, view: broadcast.view, payload_len: broadcast.payload_json.len(), timestamp: broadcast.timestamp }
     }
 
     /// Decodes the leading fields of an encoded [`BlockDataBroadcast`],
@@ -569,7 +571,6 @@ impl BroadcastHead {
     pub(crate) fn decode(encoded: &[u8]) -> Result<Self, bincode::Error> {
         #[derive(serde::Deserialize)]
         struct Leading<'a> {
-            #[allow(dead_code)]
             block_hash: B256,
             view: u64,
             #[serde(borrow)]
@@ -577,7 +578,7 @@ impl BroadcastHead {
             timestamp: u64,
         }
         let leading: Leading<'_> = bincode::deserialize(encoded)?;
-        Ok(Self { view: leading.view, payload_len: leading.payload_json.len(), timestamp: leading.timestamp })
+        Ok(Self { block_hash: leading.block_hash, view: leading.view, payload_len: leading.payload_json.len(), timestamp: leading.timestamp })
     }
 }
 
@@ -3266,6 +3267,13 @@ impl ConsensusService {
         Some(found)
     }
 
+    /// [`Self::execution_parent_and_number`] of the broadcast cached for
+    /// `hash`; not decoded when this node noted the answer as it made these
+    /// very bytes ([`own_link`]).
+    fn execution_parent_and_number_of(hash: &B256, data: &SharedBlockData) -> Option<(B256, u64)> {
+        own_link::of(data, hash).or_else(|| Self::execution_parent_and_number(data))
+    }
+
     fn execution_parent_and_number_from_payload(payload_json: &[u8]) -> Option<(B256, u64)> {
         let payload = decompress_payload(payload_json).ok()?;
         let execution = decode_execution_payload_owned(payload).ok()?;
@@ -3298,7 +3306,8 @@ impl ConsensusService {
                 match (entry.execution_parent_hash, entry.execution_block_number) {
                     (Some(parent), Some(block_number)) => (parent, block_number),
                     _ => {
-                        let Some(metadata) = Self::execution_parent_and_number(&entry.block_data)
+                        let Some(metadata) =
+                            Self::execution_parent_and_number_of(&current, &entry.block_data)
                         else {
                             return Vec::new();
                         };
@@ -3855,21 +3864,51 @@ impl ConsensusService {
     }
 
     fn drain_leader_payload_rx(&mut self, protected_hashes: &[B256]) {
+        self.drain_leader_payloads(protected_hashes, own_link::enabled());
+    }
+
+    /// `light` reads the broadcast's leading fields in place and walks the
+    /// execution lineage only for a committed block that still lacks one; the
+    /// outcome is the same.
+    fn drain_leader_payloads(&mut self, protected_hashes: &[B256], light: bool) {
         while let Ok((hash, data)) = self.leader_payload_rx.try_recv() {
-            let decoded = bincode::deserialize::<BlockDataBroadcast>(&data).ok();
+            let decoded = light
+                .then(|| BroadcastHead::decode(&data).ok())
+                .flatten()
+                .filter(|head| head.block_hash == hash)
+                .or_else(|| {
+                    bincode::deserialize::<BlockDataBroadcast>(&data)
+                        .ok()
+                        .map(|broadcast| BroadcastHead::of(&broadcast))
+                });
             if let Some(broadcast) = decoded.as_ref() {
                 self.cache_pending_block_data_with_metadata(
                     hash,
                     Arc::clone(&data),
                     protected_hashes,
                     broadcast.view,
-                    broadcast.payload_json.len(),
+                    broadcast.payload_len,
                 );
             } else {
                 self.cache_pending_block_data(hash, Arc::clone(&data), protected_hashes);
             }
-            let execution_lineage = self
-                .recent_execution_lineage(hash)
+            let wanted = !light
+                || self
+                    .committed_blocks
+                    .iter()
+                    .rev()
+                    .find(|block| block.block_hash == hash)
+                    .is_some_and(|block| block.execution_lineage.is_empty());
+            let mut lineage = if wanted {
+                self.recent_execution_lineage(hash)
+            } else {
+                Vec::new()
+            };
+            if light && lineage.len() <= 1 {
+                // A block alone is not kept as a lineage below.
+                lineage.clear();
+            }
+            let execution_lineage = lineage
                 .into_iter()
                 .map(|entry| SyncPayload {
                     view: entry.view,
@@ -3889,7 +3928,7 @@ impl ConsensusService {
                     .find(|block| block.block_hash == hash)
                 {
                     if block.block_data.is_none() {
-                        block.payload_len = broadcast.payload_json.len();
+                        block.payload_len = broadcast.payload_len;
                         block.block_data = Some(Arc::clone(&data));
                         debug!(
                             target: "n42::cl::consensus_loop",
@@ -9943,6 +9982,104 @@ mod tests {
             orch.committed_blocks[0].retained_payload(),
             expected_payload
         );
+    }
+
+    /// What a drain leaves behind, with and without the light way, for a
+    /// block alone, one on an ancestor not yet executed, one of a foreign
+    /// chain, and bytes that name another block.
+    #[test]
+    fn a_light_drain_leaves_what_a_plain_one_does() {
+        let [head, parent, block, foreign] = [0x61, 0x62, 0x63, 0x64].map(B256::repeat_byte);
+        let on = |parent, hash, number| -> SharedBlockData {
+            test_block_data_at_number(parent, hash, number, number).into()
+        };
+        let own = on(parent, block, 12);
+        for (what, blocks, lineage) in [
+            ("alone", vec![(block, on(head, block, 11))], 0),
+            ("child", vec![(parent, on(head, parent, 11)), (block, own.clone())], 2),
+            ("foreign", vec![(block, on(foreign, block, 12))], 0),
+            ("another's bytes", vec![(block, on(head, parent, 11))], 0),
+            ("no broadcast", vec![(block, b"junk".to_vec().into())], 0),
+        ] {
+            for (committed, noted) in [(false, false), (true, false), (true, true)] {
+                let run = |light: bool| {
+                    let mut orch = make_test_orchestrator_with_state(None);
+                    orch.head_block_hash = head;
+                    if committed {
+                        orch.store_committed_block(
+                            12,
+                            block,
+                            QuorumCertificate::genesis(),
+                            None,
+                            &[],
+                        );
+                    }
+                    for (hash, data) in &blocks {
+                        // The same content at a place of its own, noted or not.
+                        let data: SharedBlockData = Arc::new(data.as_ref().clone());
+                        if noted
+                            && let Some((parent, number)) = block_data_lineage(*hash, &data)
+                        {
+                            own_link::note(&data, *hash, parent, number);
+                        }
+                        orch.leader_payload_tx.try_send((*hash, data)).unwrap();
+                    }
+                    orch.drain_leader_payloads(&[block], light);
+                    let mut pending: Vec<_> = orch
+                        .pending_block_data
+                        .iter()
+                        .map(|(hash, data)| (*hash, data.as_ref().clone()))
+                        .collect();
+                    pending.sort();
+                    let recent: Vec<_> = orch
+                        .recent_block_data
+                        .iter()
+                        .map(|entry| (entry.view, entry.block_hash, entry.payload_len))
+                        .collect();
+                    let kept: Vec<_> = orch
+                        .committed_blocks
+                        .iter()
+                        .map(|kept| {
+                            let lineage: Vec<_> = kept
+                                .execution_lineage
+                                .iter()
+                                .map(|one| (one.view, one.block_hash, one.block_data.clone()))
+                                .collect();
+                            let data = kept.block_data.as_ref().map(|data| data.as_ref().clone());
+                            (kept.block_hash, kept.payload_len, data, lineage)
+                        })
+                        .collect();
+                    let walked: Vec<_> = orch
+                        .recent_execution_lineage(block)
+                        .iter()
+                        .map(|entry| {
+                            let of = (entry.execution_parent_hash, entry.execution_block_number);
+                            (entry.block_hash, of)
+                        })
+                        .collect();
+                    let stamp = orch.last_committed_timestamp;
+                    (pending, recent, kept, walked, stamp)
+                };
+                let (plain, light) = (run(false), run(true));
+                assert_eq!(plain, light, "{what}, committed {committed}, noted {noted}");
+                if committed {
+                    assert_eq!(plain.2[0].3.len(), lineage, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A note under another block's hash is not used: the bytes are decoded.
+    #[test]
+    fn a_note_for_another_hash_falls_back_to_decoding() {
+        let [parent, block, wrong] = [0x71, 0x72, 0x73].map(B256::repeat_byte);
+        let data: SharedBlockData = test_block_data_at_number(parent, block, 5, 5).into();
+        own_link::note(&data, wrong, wrong, 99);
+        let of = |hash| ConsensusService::execution_parent_and_number_of(hash, &data);
+        assert_eq!(of(&block), Some((parent, 5)));
+        assert_eq!(of(&wrong), Some((wrong, 99)));
+        own_link::note(&data, block, parent, 5);
+        assert_eq!(of(&block), Some((parent, 5)));
     }
 
     #[tokio::test(flavor = "current_thread")]

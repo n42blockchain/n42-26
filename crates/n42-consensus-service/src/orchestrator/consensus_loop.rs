@@ -718,7 +718,7 @@ impl ConsensusService {
             .or_else(|| {
                 self.pending_block_data
                     .get(&block_hash)
-                    .and_then(|data| Self::execution_parent_and_number(data))
+                    .and_then(|data| Self::execution_parent_and_number_of(&block_hash, data))
                     .map(|(_, block_number)| block_number)
             });
         match committed_execution_number {
@@ -973,7 +973,7 @@ impl ConsensusService {
                     .get(&block_hash)
                     .filter(|data| {
                         self.head_block_hash == block_hash
-                            || Self::execution_parent_and_number(data)
+                            || Self::execution_parent_and_number_of(&block_hash, data)
                                 .is_some_and(|(parent, _)| parent == self.head_block_hash)
                     })
                     .map(|_| {

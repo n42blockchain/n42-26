@@ -2870,6 +2870,8 @@ pub(super) async fn handle_built_payload(
         }
     };
     let has_staking_target = super::execution_might_contain_staking_target(&execution_data);
+    let own_link = (super::own_link::enabled() && execution_data.block_hash() == hash)
+        .then(|| (execution_data.parent_hash(), execution_data.block_number()));
     let payload_format = encoded_payload.format;
     let payload_header_bytes = encoded_payload.header_bytes;
     let payload_transaction_bytes = encoded_payload.transaction_bytes;
@@ -3102,6 +3104,7 @@ pub(super) async fn handle_built_payload(
         build_start,
         send_frame_refs,
         encoded_refs,
+        own_link,
     ));
     if let Some(validate) = pending_validation {
         let broadcast_now = broadcast.take();
@@ -3411,6 +3414,8 @@ async fn broadcast_block_data(
     build_start: Instant,
     frame_refs: bool,
     encoded_refs: EncodedRefs,
+    // The parent and number of the execution payload `payload_wire` encodes.
+    own_link: Option<(B256, u64)>,
 ) {
     if payload_wire.is_empty() {
         return;
@@ -3489,6 +3494,9 @@ async fn broadcast_block_data(
             return;
         }
     };
+    if let Some((parent, number)) = own_link {
+        super::own_link::note(&own_copy, hash, parent, number);
+    }
     if !peers_get_block {
         metrics::counter!("n42_e1_block_data_kept_local_total").increment(1);
         info!(
