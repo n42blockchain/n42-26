@@ -48,7 +48,9 @@
 //! one's transactions root from its transactions and its hash from its header.
 //! A wrong one, or fewer loaded blocks than asked for, exits 1.
 //! `N42_REEXEC_READ_BACK_FAULT=1` leaves out each block's last transaction: a
-//! control, every block must then be wrong.
+//! control, every block must then be wrong. With `N42_REEXEC_MIN_CHANGED` it
+//! also counts the accounts changed in every loaded block from the stored
+//! rows alone, as above but compared with no execution: exits 3 the same way.
 
 use alloy_consensus::BlockHeader as _;
 use alloy_genesis::Genesis;
@@ -129,7 +131,44 @@ fn main() -> eyre::Result<()> {
             drawn.len(),
             loaded.len()
         );
-        std::process::exit(i32::from(wrong > 0 || drawn.len() < count || count == 0));
+        if wrong > 0 || drawn.len() < count || count == 0 {
+            std::process::exit(1);
+        }
+        let Ok(min_changed) = std::env::var("N42_REEXEC_MIN_CHANGED") else {
+            std::process::exit(0);
+        };
+        let min_changed: f64 = min_changed.parse()?;
+        let mut changed = Changed::default();
+        for number in loaded {
+            let stored: BTreeSet<Address> = provider
+                .account_block_changeset(number)?
+                .into_iter()
+                .map(|row| row.address)
+                .collect();
+            if stored.is_empty() {
+                changed.without_rows += 1;
+                continue;
+            }
+            let missing = || eyre::eyre!("block {number} is not stored whole");
+            let header = provider.header_by_number(number)?.ok_or_else(missing)?;
+            let body = provider.block_body_indices(number)?.ok_or_else(missing)?;
+            let fee = usize::from(stored.contains(&header.beneficiary()));
+            changed.add((stored.len() - fee) as f64 / body.tx_count as f64);
+        }
+        println!(
+            "changed accounts per tx, from the stored rows alone, over {} loaded blocks: mean {:.3} lowest {:.3}; {} without rows",
+            changed.blocks,
+            changed.mean(),
+            changed.lowest,
+            changed.without_rows
+        );
+        if changed.blocks == 0 || changed.without_rows > 0 || changed.mean() < min_changed {
+            println!(
+                "NOT LINE G: the mean must be {min_changed} at least, every block with its rows"
+            );
+            std::process::exit(3);
+        }
+        std::process::exit(0);
     }
     let from: u64 = args.get(3).map(|v| v.parse()).transpose()?.unwrap_or(1);
     let to: u64 = args
