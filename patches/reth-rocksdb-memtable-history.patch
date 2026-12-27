@@ -28,7 +28,7 @@ index f40520a..65210c5 100644
  };
  pub(crate) use provider::{PendingRocksDBBatches, RocksDBWriteCtx};
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index b279363..2d9523c 100644
+index b279363..025fcb3 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
 @@ -110,6 +110,16 @@ pub struct RocksDBTableStats {
@@ -296,7 +296,7 @@ index b279363..2d9523c 100644
      /// Returns the total size of WAL (Write-Ahead Log) files in bytes.
      ///
      /// This scans the `RocksDB` directory for `.log` files and sums their sizes.
-@@ -3512,6 +3656,221 @@ mod tests {
+@@ -3512,6 +3656,222 @@ mod tests {
          type Value = Vec<u8>;
      }
  
@@ -398,10 +398,11 @@ index b279363..2d9523c 100644
 +        let (all1, cur1) = cf_memtables(&provider, TestTable::NAME);
 +        let (all2, cur2) = cf_memtables(&provider, TestTable2::NAME);
 +        assert!(all1 + all2 < 32 << 20, "memtables {} exceed the budget", all1 + all2);
-+        // At most the newest flushed memtable of each column family is still held.
++        // At most the newest flushed memtable of each column family is still held: its half of a
++        // 4 MiB batch and the bookkeeping of the entries, less than one more value.
 +        assert!(
 +            (all1 - cur1) + (all2 - cur2) <=
-+                2 * (bounded_memtable_size(32 << 20) as u64 + (1 << 20)),
++                2 * (bounded_memtable_size(32 << 20) as u64 + (1 << 20) + (64 << 10)),
 +            "flushed memtables kept: {}",
 +            (all1 - cur1) + (all2 - cur2)
 +        );
@@ -518,7 +519,7 @@ index b279363..2d9523c 100644
      #[test]
      fn test_reopens_with_unknown_column_family() {
          let temp_dir = TempDir::new().unwrap();
-@@ -3688,7 +4047,12 @@ mod tests {
+@@ -3688,7 +4048,12 @@ mod tests {
      fn test_statistics_level_skips_timers() {
          let temp_dir = TempDir::new().unwrap();
          let cache = Cache::new_lru_cache(1 << 20);

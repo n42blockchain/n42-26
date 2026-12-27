@@ -25,7 +25,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 当前基线为官方 **v2.12.1**，上游 commit
 `749867fecaafa39bdc1b176976df0cee2c8f8f37` 加二十五个 N42 补丁（按 `reth-source.lock` 顺序，
-补丁集 sha256 `91ee00d8c95ece97ce27fe3a590f062f8c34659bb859b2126382cbdcae003ef6`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
+补丁集 sha256 `a2a4403405079a58d8a6df3a2589f3dcd345bd3005e8e24b0e48072e4a665089`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
 [`reth-source.lock`](reth-source.lock) 为准；CI 检出官方源并应用 `patches/reth-*.patch`。
 
 本机原 `../reth` 是包含未提交改动的旧 checkout，不可直接作为当前构建源或覆盖修改。

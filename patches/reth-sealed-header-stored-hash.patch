@@ -18,7 +18,7 @@ index 7bd1425..5a7dfd0 100644
                  };
  
 diff --git a/crates/storage/provider/src/providers/consistent.rs b/crates/storage/provider/src/providers/consistent.rs
-index 57ae27c..ba7dda8 100644
+index 57ae27c..16a6afe 100644
 --- a/crates/storage/provider/src/providers/consistent.rs
 +++ b/crates/storage/provider/src/providers/consistent.rs
 @@ -1292,13 +1292,11 @@ impl<N: ProviderNodeTypes> BlockReaderIdExt for ConsistentProvider<N> {
@@ -39,7 +39,7 @@ index 57ae27c..ba7dda8 100644
          }
      }
  
-@@ -1718,6 +1716,80 @@ mod tests {
+@@ -1718,6 +1716,88 @@ mod tests {
          Ok(())
      }
  
@@ -51,7 +51,8 @@ index 57ae27c..ba7dda8 100644
 +        use reth_storage_api::BlockReaderIdExt;
 +
 +        let mut rng = generators::rng();
-+        let factory = create_test_provider_factory();
++        let (factory, in_memory_state_writer) =
++            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
 +
 +        // Reseal every block with a hash that differs from keccak(rlp(header)), each child
 +        // naming its parent by that hash.
@@ -81,8 +82,15 @@ index 57ae27c..ba7dda8 100644
 +        }
 +        provider_rw.commit()?;
 +
-+        let provider = BlockchainProvider::new(factory)?;
-+        provider.canonical_in_memory_state.update_chain(NewCanonicalChain::Commit {
++        let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
++            factory.chain_info_headers()?,
++            in_memory_state_writer,
++        );
++        let provider = BlockchainProvider::with_canonical_in_memory_state(
++            factory,
++            canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
++        );
++        canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
 +            new: in_memory_blocks
 +                .iter()
 +                .map(|block| ExecutedBlock {
