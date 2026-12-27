@@ -50,6 +50,9 @@ const RECENT_BLOCKS: usize = 8;
 /// Frames handed to a builder per lock.
 const WALK_FRAMES: usize = 64;
 
+/// Frames walked per hold of the queue lock when several threads walk them.
+const SPLIT_FRAMES: usize = 256;
+
 /// Transactions marked mined per hold of the queue lock.
 const MARK_CHUNK: usize = 4096;
 
@@ -636,6 +639,56 @@ impl FrameQueue {
         (transactions, next)
     }
 
+    /// [`Self::walk`] with the frames' handles copied by the threads of
+    /// `pool`, one list a frame, in the queue's order. Takes no more frames
+    /// than are needed for `wanted` transactions. `pool` must run nothing
+    /// that takes this queue's lock.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn walk_split(
+        &self,
+        cursor: QueuePosition,
+        wanted: usize,
+        pool: &rayon::ThreadPool,
+    ) -> (Vec<Vec<(QueuePosition, QueuedTx)>>, QueuePosition) {
+        use rayon::prelude::*;
+        let inner = self.lock();
+        let mut frames = Vec::new();
+        let mut next = cursor;
+        let mut held = 0;
+        for (&sequence, entry) in inner.entries.range(cursor.0..).take(SPLIT_FRAMES) {
+            if held >= wanted {
+                break;
+            }
+            let from = if sequence == cursor.0 {
+                cursor.1 as usize
+            } else {
+                0
+            };
+            held += entry
+                .left
+                .min(entry.transactions.len().saturating_sub(from));
+            frames.push((sequence, from, &entry.transactions));
+            next = (sequence + 1, 0);
+        }
+        let walked = pool.install(|| {
+            frames
+                .par_iter()
+                .map(|&(sequence, from, transactions)| {
+                    transactions
+                        .iter()
+                        .enumerate()
+                        .skip(from)
+                        .filter_map(|(position, tx)| {
+                            tx.as_ref()
+                                .map(|tx| ((sequence, position as u32), tx.clone()))
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+        (walked, next)
+    }
+
     /// Whether the unmined transactions from `start` up to `end` are those of
     /// `handed`, at the same places: nothing in between was mined or given
     /// back since they were walked. Reads the places only.
@@ -1073,7 +1126,7 @@ pub(crate) mod tests {
     }
 
     fn chain(chained: bool) -> &'static crate::prefix_ahead::Prefixes {
-        Box::leak(Box::new(crate::prefix_ahead::Prefixes::new(chained)))
+        Box::leak(Box::new(crate::prefix_ahead::Prefixes::new(chained, None)))
     }
 
     fn chain_params(max_txs: usize) -> crate::prefix_ahead::Params {
@@ -1133,6 +1186,125 @@ pub(crate) mod tests {
             // The queue is used up: one that was asked for ends empty.
             prefixes.ask(queue, start, chain_params(2));
             assert!(prefixes.take(queue, start).unwrap().candidates.is_empty());
+        }
+    }
+
+    /// Many frames with mined holes, from the middle of a frame: split over
+    /// threads, a collection is the plain one in every field, whatever ends
+    /// it (count, gas, size, a transaction that isn't a plain transfer, the
+    /// queue's end), chained or not.
+    #[test]
+    fn a_collection_split_over_threads_is_the_plain_one() {
+        let store = FrameStore::new(1024);
+        let queue = leak(FrameQueue::new(Duration::from_secs(600)));
+        let mut mined = Vec::new();
+        for frame in 0..700u64 {
+            // Frames of one to seven, some mined in part and some whole.
+            let txs: Vec<_> = (0..1 + frame % 7)
+                .map(|i| tx(1 + (frame % 200) as u8, frame * 10 + i))
+                .collect();
+            let hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+            let root = B256::from(U256::from(frame + 1));
+            store.insert(
+                root,
+                hashes
+                    .iter()
+                    .map(|h| Bytes::copy_from_slice(&h[..]))
+                    .collect(),
+                hashes.clone(),
+            );
+            queue.push(&store, root, txs);
+            for (i, hash) in hashes.into_iter().enumerate() {
+                if frame % 11 == 3 || (frame + i as u64).is_multiple_of(5) {
+                    mined.push(hash);
+                }
+            }
+        }
+        queue.mark_mined(&store, 1, &mined);
+        let (_, all) = walk_from(queue, (0, 0), usize::MAX);
+        assert!(all.len() > 1500, "{}", all.len());
+        let base = crate::prefix_ahead::Params {
+            gas_limit: u64::MAX,
+            block_size_limit: None,
+            withdrawals_rlp_length: 0,
+            beneficiary: Address::ZERO,
+            max_txs: 1000,
+        };
+        let shapes = [
+            ("count", base),
+            ("one", crate::prefix_ahead::Params { max_txs: 1, ..base }),
+            (
+                "gas",
+                crate::prefix_ahead::Params {
+                    gas_limit: 21_000 * 777,
+                    ..base
+                },
+            ),
+            (
+                "size",
+                crate::prefix_ahead::Params {
+                    block_size_limit: Some(20_000),
+                    ..base
+                },
+            ),
+            (
+                "not plain",
+                crate::prefix_ahead::Params {
+                    beneficiary: Address::repeat_byte(150),
+                    ..base
+                },
+            ),
+            (
+                "all",
+                crate::prefix_ahead::Params {
+                    max_txs: 100_000,
+                    ..base
+                },
+            ),
+        ];
+        let pool = crate::prefix_ahead::split_pool(4);
+        for (what, params) in shapes {
+            for start in [
+                (0, 0),
+                all[17].1,
+                (all[17].1.0, all[17].1.1 + 1),
+                all[900].1,
+            ] {
+                let collect = |pool, chained| {
+                    let prefixes: &'static _ =
+                        Box::leak(Box::new(crate::prefix_ahead::Prefixes::new(chained, pool)));
+                    prefixes.ask(queue, start, params);
+                    prefixes.take(queue, start).unwrap()
+                };
+                let plain = collect(None, false);
+                for split in [collect(Some(pool), false), collect(Some(pool), true)] {
+                    assert_eq!(hashes(&split), hashes(&plain), "{what} {start:?}");
+                    assert_eq!(split.handed, plain.handed);
+                    assert_eq!(split.keys, plain.keys);
+                    assert_eq!(split.lengths, plain.lengths);
+                    assert_eq!(split.reserved_gas, plain.reserved_gas);
+                    assert_eq!(split.reserved_rlp, plain.reserved_rlp);
+                    assert_eq!(
+                        split.stopped.as_ref().map(|tx| *tx.hash()),
+                        plain.stopped.as_ref().map(|tx| *tx.hash())
+                    );
+                    assert_eq!(split.end(start), plain.end(start));
+                }
+                let taken = plain.candidates.len();
+                match what {
+                    "count" if start != all[900].1 => assert_eq!(taken, 1000),
+                    "one" => assert_eq!(taken, 1),
+                    "gas" => assert!(taken <= 777 && (taken == 777 || start == all[900].1)),
+                    "size" | "not plain" => {
+                        assert!(
+                            plain.stopped.is_some() && (1..1000).contains(&taken),
+                            "{what} {start:?} {taken}"
+                        )
+                    }
+                    "all" => assert!(plain.stopped.is_none() && taken < all.len() + 1),
+                    _ => {}
+                }
+            }
         }
     }
 

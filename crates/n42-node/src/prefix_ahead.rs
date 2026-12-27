@@ -21,6 +21,10 @@
 //! build. At most two are held, those being collected included. One made
 //! early waits for transactions when the queue runs dry, until its build asks
 //! for it, and is compared with the queue when it is taken.
+//!
+//! `N42_PREFIX_AHEAD_THREADS=<n>` (off by default): the walk's handles and the
+//! transactions' checks are made by `n` threads, frame by frame. What is
+//! kept, and where the prefix ends, is still decided in the queue's order.
 
 use std::{
     cell::RefCell,
@@ -86,6 +90,52 @@ impl Collected {
         let mut all = self.candidates;
         all.extend(self.stopped);
         all
+    }
+}
+
+/// What a collection reads of a transaction.
+struct Facts {
+    hash: B256,
+    sender: Address,
+    gas: u64,
+    checked: Option<(Address, bool, usize)>,
+}
+
+impl Facts {
+    fn of(tx: &QueuedTx, beneficiary: Address, sized: bool) -> Self {
+        Self {
+            hash: *tx.hash(),
+            sender: tx.sender(),
+            gas: tx.gas_limit(),
+            checked: check(tx, beneficiary, sized),
+        }
+    }
+}
+
+impl Collected {
+    /// Takes the next transaction of the walk; whether the prefix ends here.
+    fn add(&mut self, at: QueuePosition, tx: QueuedTx, facts: Facts) -> bool {
+        self.handed.push((facts.hash, at));
+        let taken = facts.checked.filter(|(_, plain, length)| {
+            *plain
+                && fits(
+                    &self.params,
+                    self.reserved_gas,
+                    self.reserved_rlp,
+                    facts.gas,
+                    *length,
+                )
+        });
+        let Some((to, _, length)) = taken else {
+            self.stopped = Some(tx);
+            return true;
+        };
+        self.reserved_gas += facts.gas;
+        self.reserved_rlp += length;
+        self.keys.push((facts.sender, to));
+        self.lengths.push(length);
+        self.candidates.push(tx);
+        self.candidates.len() >= self.params.max_txs
     }
 }
 
@@ -172,6 +222,65 @@ fn chain_refusal_from(profile1_node: bool, var: impl Fn(&str) -> Option<String>)
     None
 }
 
+const THREADS: &str = "N42_PREFIX_AHEAD_THREADS";
+
+/// Largest pool the switch gives.
+const MAX_THREADS: usize = 32;
+
+/// The thread count a value of [`THREADS`] asks for: `None` when it is unset,
+/// an error when it is not a count of 1 to [`MAX_THREADS`].
+fn threads_of(value: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(value) = value else { return Ok(None) };
+    match value.parse::<usize>() {
+        Ok(threads) if (1..=MAX_THREADS).contains(&threads) => Ok(Some(threads)),
+        _ => Err(format!(
+            "{THREADS}={value} is not a count of 1 to {MAX_THREADS}"
+        )),
+    }
+}
+
+/// Why this node must not start with `N42_PREFIX_AHEAD_THREADS` as it is, or
+/// `None` when it may (or the switch is unset): a bench-only switch, never on
+/// a Profile-1 genesis.
+pub fn threads_refusal(profile1_node: bool) -> Option<String> {
+    threads_refusal_from(profile1_node, |name| std::env::var(name).ok())
+}
+
+fn threads_refusal_from(
+    profile1_node: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match threads_of(var(THREADS).as_deref()) {
+        Ok(None) => return None,
+        Ok(Some(_)) => {}
+        Err(error) => return Some(error),
+    }
+    let on = |name: &str| var(name).as_deref() == Some("1");
+    let refuse = |why: &str| Some(format!("{THREADS} refused: {why}"));
+    if !on("N42_BENCH_UNSAFE") {
+        return refuse("a bench-only switch; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if !on("N42_PREFIX_AHEAD") {
+        return refuse("needs N42_PREFIX_AHEAD=1");
+    }
+    None
+}
+
+/// A pool for the collections. Nothing else may run on it: a walk waits for
+/// it while it holds the queue's lock.
+pub(crate) fn split_pool(threads: usize) -> &'static rayon::ThreadPool {
+    Box::leak(Box::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("n42-prefix-{i}"))
+            .build()
+            .expect("a thread pool for the collections"),
+    ))
+}
+
 /// Most prefixes held at once, those still being collected included.
 const MAX_HELD: usize = 2;
 
@@ -204,13 +313,16 @@ struct Held {
 /// The prefixes collected ahead, in the order of the queue.
 pub(crate) struct Prefixes {
     chained: bool,
+    /// The threads a collection is split over, if it is.
+    pool: Option<&'static rayon::ThreadPool>,
     held: Mutex<VecDeque<Held>>,
 }
 
 impl Prefixes {
-    pub(crate) const fn new(chained: bool) -> Self {
+    pub(crate) const fn new(chained: bool, pool: Option<&'static rayon::ThreadPool>) -> Self {
         Self {
             chained,
+            pool,
             held: Mutex::new(VecDeque::new()),
         }
     }
@@ -282,7 +394,7 @@ impl Prefixes {
         let job = std::thread::Builder::new()
             .name("prefix-ahead".into())
             .spawn(move || {
-                let mut collected = collect(queue, start, params, &own.state);
+                let mut collected = collect(queue, start, params, &own.state, self.pool);
                 self.ended(queue, &collected, start, &own);
                 finish(&mut collected, &own.state);
                 collected
@@ -356,7 +468,10 @@ impl Prefixes {
 /// The node's prefixes.
 fn prefixes() -> &'static Prefixes {
     static PREFIXES: OnceLock<Prefixes> = OnceLock::new();
-    PREFIXES.get_or_init(|| Prefixes::new(chain_enabled()))
+    PREFIXES.get_or_init(|| {
+        let threads = threads_of(std::env::var(THREADS).ok().as_deref());
+        Prefixes::new(chain_enabled(), threads.ok().flatten().map(split_pool))
+    })
 }
 
 /// Asks for the prefix that starts at `start`, in place of any other.
@@ -376,6 +491,7 @@ fn collect(
     start: QueuePosition,
     params: Params,
     state: &AtomicU8,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Collected {
     let mut collected = Collected {
         params,
@@ -396,9 +512,17 @@ fn collect(
     };
     let sized = params.block_size_limit.is_some();
     let mut cursor = start;
-    'walk: while collected.candidates.len() < params.max_txs {
+    while collected.candidates.len() < params.max_txs {
         let asked = Instant::now();
-        let (transactions, next) = queue.walk(cursor);
+        let (frames, next) = match pool {
+            None => {
+                let (transactions, next) = queue.walk(cursor);
+                (vec![transactions], next)
+            }
+            Some(pool) => {
+                queue.walk_split(cursor, params.max_txs - collected.candidates.len(), pool)
+            }
+        };
         steps.walk += asked.elapsed();
         if next == cursor {
             if state.load(Ordering::Acquire) != EARLY {
@@ -413,35 +537,34 @@ fn collect(
         }
         cursor = next;
         let checking = Instant::now();
-        for (at, tx) in transactions {
-            collected.handed.push((*tx.hash(), at));
-            let Some((to, plain, length)) = check(&tx, params.beneficiary, sized) else {
-                collected.stopped = Some(tx);
-                break 'walk;
-            };
-            if !plain
-                || !fits(
-                    &params,
-                    collected.reserved_gas,
-                    collected.reserved_rlp,
-                    tx.gas_limit(),
-                    length,
-                )
-            {
-                collected.stopped = Some(tx);
-                break 'walk;
+        let ended = match pool {
+            None => frames.into_iter().flatten().any(|(at, tx)| {
+                let facts = Facts::of(&tx, params.beneficiary, sized);
+                collected.add(at, tx, facts)
+            }),
+            Some(pool) => {
+                use rayon::prelude::*;
+                let facts: Vec<Vec<Facts>> = pool.install(|| {
+                    frames
+                        .par_iter()
+                        .map(|frame| {
+                            let facts =
+                                |(_, tx): &(_, QueuedTx)| Facts::of(tx, params.beneficiary, sized);
+                            frame.iter().map(facts).collect()
+                        })
+                        .collect()
+                });
+                frames
+                    .into_iter()
+                    .flatten()
+                    .zip(facts.into_iter().flatten())
+                    .any(|((at, tx), facts)| collected.add(at, tx, facts))
             }
-            collected.reserved_gas += tx.gas_limit();
-            collected.reserved_rlp += length;
-            collected.keys.push((tx.sender(), to));
-            collected.lengths.push(length);
-            collected.candidates.push(tx);
-            if collected.candidates.len() >= params.max_txs {
-                steps.check += checking.elapsed();
-                break 'walk;
-            }
-        }
+        };
         steps.check += checking.elapsed();
+        if ended {
+            break;
+        }
     }
     collected.steps = steps;
     collected
@@ -556,7 +679,26 @@ pub(crate) fn last_handed() -> Option<QueuePosition> {
 
 #[cfg(test)]
 mod tests {
-    use super::chain_refusal_from;
+    use super::{chain_refusal_from, threads_refusal_from};
+
+    #[test]
+    fn the_split_is_refused_on_profile1_outside_the_bench_and_without_a_count() {
+        let refusal = |profile1: bool, threads: Option<&str>, off: &str| {
+            threads_refusal_from(profile1, |name| match name {
+                "N42_PREFIX_AHEAD_THREADS" => threads.map(str::to_owned),
+                name => (name != off).then(|| "1".to_owned()),
+            })
+        };
+        assert_eq!(refusal(false, Some("8"), ""), None);
+        assert_eq!(refusal(true, None, ""), None);
+        assert!(refusal(true, Some("8"), "").is_some());
+        for needed in ["N42_BENCH_UNSAFE", "N42_PREFIX_AHEAD"] {
+            assert!(refusal(false, Some("8"), needed).is_some(), "{needed}");
+        }
+        for wrong in ["0", "33", "-1", "many", ""] {
+            assert!(refusal(false, Some(wrong), "").is_some(), "{wrong}");
+        }
+    }
 
     #[test]
     fn the_chain_is_refused_on_profile1_and_outside_its_bench_shape() {

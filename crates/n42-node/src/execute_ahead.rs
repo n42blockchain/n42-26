@@ -60,7 +60,9 @@ pub(crate) fn enabled() -> bool {
 /// genesis, and meaningful only on the sharded output with the prefix
 /// collected ahead.
 pub fn refusal(profile1_node: bool) -> Option<String> {
-    if let Some(refusal) = crate::prefix_ahead::chain_refusal(profile1_node) {
+    if let Some(refusal) = crate::prefix_ahead::chain_refusal(profile1_node)
+        .or_else(|| crate::prefix_ahead::threads_refusal(profile1_node))
+    {
         return Some(refusal);
     }
     let var = |name: &str| std::env::var(name).ok();
