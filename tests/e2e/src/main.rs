@@ -45,6 +45,8 @@ struct Cli {
     binary: Option<String>,
 }
 
+// `ring` stays the provider: the one with post-quantum key exchange would change the handshake.
+#[allow(deprecated)]
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     // rustls 0.23 no longer auto-selects a process-wide crypto backend when

@@ -97,9 +97,9 @@ rand.workspace = true
 [target.'cfg(unix)'.dependencies]
 # geteuid for the secret-file owner check.
 libc = "0.2"
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 # Allocator counters for the `N42_MEM` line; "stats" builds jemalloc with them.
-tikv-jemalloc-sys = { version = "0.7.1", optional = true, features = ["stats"] }
+tikv-jemalloc-sys = { version = "0.8", optional = true, features = ["stats"] }
 # pprof
 pprof = { version = "0.15", default-features = false, optional = true }
 

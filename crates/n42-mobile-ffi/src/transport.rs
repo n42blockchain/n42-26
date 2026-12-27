@@ -20,6 +20,8 @@ pub(crate) fn is_v2_wire_format(data: &[u8]) -> bool {
 /// Establishes a QUIC connection to the StarHub and performs the BLS pubkey handshake.
 ///
 /// Returns the connection and an empty pending-packets queue on success.
+// `ring` stays the provider: the one with post-quantum key exchange would change the handshake.
+#[allow(deprecated)]
 pub(crate) async fn connect_quic(
     host: &str,
     port: u16,

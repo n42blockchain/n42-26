@@ -665,6 +665,8 @@ async fn handle_phone_connection(
 /// directory, enabling client-side pinning across restarts.
 ///
 /// Returns `(ServerConfig, SHA-256 hash of the DER certificate)`.
+// `ring` stays the provider: the one with post-quantum key exchange would change the handshake.
+#[allow(deprecated)]
 fn build_server_config(
     cert_dir: Option<&std::path::Path>,
     idle_timeout_secs: u64,

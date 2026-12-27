@@ -34,6 +34,8 @@ pub struct QuicMobileClient {
 }
 
 impl QuicMobileClient {
+    // `ring` stays the provider: the one with post-quantum key exchange would change the handshake.
+    #[allow(deprecated)]
     pub async fn connect(addr: SocketAddr, bls_key: BlsSecretKey) -> eyre::Result<Self> {
         let pubkey = bls_key.public_key().to_bytes();
 

@@ -8,6 +8,8 @@ pub async fn connect_to_starhub(port: u16, pubkey: &[u8; 48]) -> eyre::Result<qu
 }
 
 /// Connects to the given StarHub socket address and performs the BLS pubkey handshake.
+// `ring` stays the provider: the one with post-quantum key exchange would change the handshake.
+#[allow(deprecated)]
 pub async fn connect_to_starhub_addr(
     addr: SocketAddr,
     pubkey: &[u8; 48],

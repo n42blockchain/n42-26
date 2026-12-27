@@ -125,6 +125,6 @@ ed25519-dalek = { version = "3.0", default-features = false }
 
 # Match the production node's default allocator in its library-test benchmarks.
 [target.'cfg(unix)'.dev-dependencies]
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 # CPU profile of the execution-cost benchmark (`exec_cost_bench`).
 pprof = { version = "0.15", default-features = false }
