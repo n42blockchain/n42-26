@@ -56,6 +56,32 @@ const SPLIT_FRAMES: usize = 256;
 /// Transactions marked mined per hold of the queue lock.
 const MARK_CHUNK: usize = 4096;
 
+/// The switch that times the holds of the queue's lock.
+const LOCK_TIMES: &str = "N42_QUEUE_LOCK_TIMES";
+
+/// Why this node must not start with `N42_QUEUE_LOCK_TIMES=1`, or `None`
+/// when it may (or the switch is off): a bench-only switch, never on a
+/// Profile-1 genesis.
+pub fn lock_times_refusal(profile1_node: bool) -> Option<String> {
+    lock_times_refusal_from(profile1_node, |name| std::env::var(name).ok())
+}
+
+fn lock_times_refusal_from(
+    profile1_node: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let on = |name: &str| var(name).as_deref() == Some("1");
+    if !on(LOCK_TIMES) {
+        return None;
+    }
+    if !on("N42_BENCH_UNSAFE") {
+        return Some(format!(
+            "{LOCK_TIMES} refused: a bench-only switch; set N42_BENCH_UNSAFE=1"
+        ));
+    }
+    profile1_node.then(|| format!("{LOCK_TIMES} refused: the genesis is Profile 1"))
+}
+
 /// Built blocks whose walk frontier is kept for a child build.
 const FRONTIERS: usize = 8;
 
@@ -135,6 +161,85 @@ struct Inner {
     applied_marks: VecDeque<(u64, BlockMark)>,
 }
 
+/// Who takes the queue's lock, as [`LockTimes`] counts it.
+#[derive(Clone, Copy, Debug)]
+enum Holder {
+    Push,
+    Mark,
+    Walk,
+}
+
+/// How long the queue's lock was held, by holder, in nanoseconds since the
+/// start (`N42_QUEUE_LOCK_TIMES=1`, off by default). What reverts, frontiers
+/// and waits for a block hold is not counted.
+#[derive(Default)]
+struct LockTimes([std::sync::atomic::AtomicU64; 3]);
+
+impl LockTimes {
+    fn now(&self) -> [u64; 3] {
+        std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// What walks waited for the queue's lock and, of the time they waited, what
+/// each holder held it for. A hold that had begun before the wait counts
+/// whole, so the three can exceed the wait by one hold a wait.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LockWait {
+    pub(crate) waited: Duration,
+    pub(crate) push: Duration,
+    pub(crate) mark: Duration,
+    pub(crate) walk: Duration,
+    /// Times the lock was asked for.
+    pub(crate) walks: u32,
+}
+
+/// The queue's lock, held; its hold is counted when it is given back.
+struct Held<'a> {
+    inner: parking_lot::MutexGuard<'a, Inner>,
+    timed: Option<(&'a LockTimes, Holder, Instant)>,
+}
+
+impl Held<'_> {
+    fn count(&self) {
+        if let Some((times, holder, since)) = &self.timed {
+            times.0[*holder as usize].fetch_add(
+                since.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Hands the lock to a waiter, if there is one, and takes it again.
+    fn bump(&mut self) {
+        self.count();
+        parking_lot::MutexGuard::bump(&mut self.inner);
+        if let Some((_, _, since)) = &mut self.timed {
+            *since = Instant::now();
+        }
+    }
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
+    }
+}
+
+impl Drop for Held<'_> {
+    // Before the lock is given back, so the next holder finds it counted.
+    fn drop(&mut self) {
+        self.count();
+    }
+}
+
 /// Frames waiting to be built, in arrival order.
 pub struct FrameQueue {
     /// A fair lock (parking_lot): `mark_mined` hands it on between chunks.
@@ -149,6 +254,8 @@ pub struct FrameQueue {
     /// `Inner::pending` as of the last change, read without the lock.
     pending_now: std::sync::atomic::AtomicUsize,
     time_to_live: Duration,
+    /// Set when the holds of `inner` are timed.
+    lock_times: Option<LockTimes>,
 }
 
 impl std::fmt::Debug for FrameQueue {
@@ -166,7 +273,14 @@ impl FrameQueue {
             frontiers: parking_lot::Mutex::new(VecDeque::new()),
             pending_now: std::sync::atomic::AtomicUsize::new(0),
             time_to_live,
+            lock_times: None,
         }
+    }
+
+    /// The same queue with the holds of its lock timed.
+    fn timed(mut self) -> Self {
+        self.lock_times = Some(LockTimes::default());
+        self
     }
 
     /// The process-wide queue; `N42_FRAME_QUEUE_TTL_SECS` (default 120).
@@ -177,12 +291,51 @@ impl FrameQueue {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(120);
-            Self::new(Duration::from_secs(seconds.max(1)))
+            let queue = Self::new(Duration::from_secs(seconds.max(1)));
+            if std::env::var(LOCK_TIMES).is_ok_and(|v| v == "1") {
+                queue.timed()
+            } else {
+                queue
+            }
         })
     }
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
         self.inner.lock()
+    }
+
+    /// [`Self::lock`], its hold counted for `holder` when holds are timed.
+    fn lock_as(&self, holder: Holder) -> Held<'_> {
+        let inner = self.inner.lock();
+        let timed = self
+            .lock_times
+            .as_ref()
+            .map(|times| (times, holder, Instant::now()));
+        Held { inner, timed }
+    }
+
+    /// [`Self::lock_as`] a walk, the wait for it added to `wait` when holds
+    /// are timed.
+    fn lock_walk(&self, wait: &mut LockWait) -> Held<'_> {
+        let Some(times) = &self.lock_times else {
+            return self.lock_as(Holder::Walk);
+        };
+        let (before, asked) = (times.now(), Instant::now());
+        let held = self.lock_as(Holder::Walk);
+        wait.waited += asked.elapsed();
+        let after = times.now();
+        let of =
+            |holder: Holder| Duration::from_nanos(after[holder as usize] - before[holder as usize]);
+        wait.push += of(Holder::Push);
+        wait.mark += of(Holder::Mark);
+        wait.walk += of(Holder::Walk);
+        wait.walks += 1;
+        held
+    }
+
+    /// Whether the holds of the queue's lock are timed.
+    pub(crate) fn times_its_lock(&self) -> bool {
+        self.lock_times.is_some()
     }
 
     /// Publishes `inner.pending` for [`Self::pending`]; called under the
@@ -198,7 +351,7 @@ impl FrameQueue {
     /// number queued.
     pub fn push(&self, store: &FrameStore, root: B256, transactions: Vec<QueuedTx>) -> usize {
         let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
-        let mut inner = self.lock();
+        let mut inner = self.lock_as(Holder::Push);
         // Located under the queue lock: `mark_mined` locates under the same
         // lock, so one of the two always sees the other's effect.
         let located = store.locate_all(&hashes);
@@ -219,7 +372,7 @@ impl FrameQueue {
         located: Vec<Option<(B256, u32)>>,
     ) -> usize {
         let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
-        let mut inner = self.lock();
+        let mut inner = self.lock_as(Holder::Push);
         self.push_locked(&mut inner, root, transactions, &hashes, located)
     }
 
@@ -283,7 +436,7 @@ impl FrameQueue {
     /// as applied. Blocks must be reported in chain order.
     pub fn mark_mined(&self, store: &FrameStore, number: u64, hashes: &[B256]) {
         let mark = BlockMark::of(hashes);
-        let mut inner = self.lock();
+        let mut inner = self.lock_as(Holder::Mark);
         match inner
             .applied_marks
             .iter()
@@ -377,7 +530,7 @@ impl FrameQueue {
             if chunks.peek().is_some() {
                 // Fair hand-over: a waiting walk, push or child gets the
                 // lock before the next chunk.
-                parking_lot::MutexGuard::bump(&mut inner);
+                inner.bump();
             }
         }
         inner.tip = inner.tip.max(number);
@@ -394,7 +547,7 @@ impl FrameQueue {
     pub fn mark_walked(&self, number: u64, walked: &[(B256, QueuePosition)]) {
         let hashes: Vec<B256> = walked.iter().map(|(hash, _)| *hash).collect();
         let mark = BlockMark::of(&hashes);
-        let mut inner = self.lock();
+        let mut inner = self.lock_as(Holder::Mark);
         match inner
             .applied_marks
             .iter()
@@ -458,7 +611,7 @@ impl FrameQueue {
             }
             self.publish_pending(&inner);
             if chunks.peek().is_some() {
-                parking_lot::MutexGuard::bump(&mut inner);
+                inner.bump();
             }
         }
         inner.tip = inner.tip.max(number);
@@ -618,8 +771,9 @@ impl FrameQueue {
     pub(crate) fn walk(
         &self,
         cursor: QueuePosition,
+        wait: &mut LockWait,
     ) -> (Vec<(QueuePosition, QueuedTx)>, QueuePosition) {
-        let inner = self.lock();
+        let inner = self.lock_walk(wait);
         let mut transactions = Vec::new();
         let mut next = cursor;
         for (&sequence, entry) in inner.entries.range(cursor.0..).take(WALK_FRAMES) {
@@ -649,9 +803,10 @@ impl FrameQueue {
         cursor: QueuePosition,
         wanted: usize,
         pool: &rayon::ThreadPool,
+        wait: &mut LockWait,
     ) -> (Vec<Vec<(QueuePosition, QueuedTx)>>, QueuePosition) {
         use rayon::prelude::*;
-        let inner = self.lock();
+        let inner = self.lock_walk(wait);
         let mut frames = Vec::new();
         let mut next = cursor;
         let mut held = 0;
@@ -810,7 +965,7 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
                 }
             }
             let walk_started = std::time::Instant::now();
-            let (transactions, cursor) = self.queue.walk(self.cursor);
+            let (transactions, cursor) = self.queue.walk(self.cursor, &mut LockWait::default());
             self.walk_time += walk_started.elapsed();
             if cursor == self.cursor {
                 break;
@@ -1306,6 +1461,74 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A walk that waits for the lock counts the wait and who held it; a
+    /// queue whose holds are not timed counts nothing.
+    #[test]
+    fn a_walks_wait_for_the_lock_is_counted_for_its_holder() {
+        const HOLD: Duration = Duration::from_millis(200);
+        for (timed, holder) in [
+            (true, Holder::Push),
+            (true, Holder::Mark),
+            (false, Holder::Mark),
+        ] {
+            let queue = FrameQueue::new(Duration::from_secs(60));
+            let queue = leak(if timed { queue.timed() } else { queue });
+            assert_eq!(queue.times_its_lock(), timed);
+            let mut wait = LockWait::default();
+            queue.walk((0, 0), &mut wait);
+            assert_eq!(wait.push + wait.mark + wait.walk, Duration::ZERO);
+            let (held, taken) = std::sync::mpsc::channel();
+            let other = std::thread::spawn(move || {
+                let inner = queue.lock_as(holder);
+                held.send(()).unwrap();
+                std::thread::sleep(HOLD);
+                drop(inner);
+            });
+            taken.recv().unwrap();
+            let mut wait = LockWait::default();
+            queue.walk((0, 0), &mut wait);
+            other.join().unwrap();
+            if !timed {
+                assert_eq!((wait.waited, wait.walks), (Duration::ZERO, 0));
+                continue;
+            }
+            let (its, not) = match holder {
+                Holder::Push => (wait.push, wait.mark),
+                _ => (wait.mark, wait.push),
+            };
+            assert!(its >= HOLD, "{wait:?}");
+            assert!(wait.waited > Duration::ZERO, "{wait:?}");
+            assert_eq!((not, wait.walks), (Duration::ZERO, 1));
+        }
+    }
+
+    /// A marking counts each of its holds once, the last one too.
+    #[test]
+    fn a_marking_and_a_push_count_their_holds() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)).timed());
+        let txs = [tx(70, 0), tx(70, 1)];
+        admit(&store, queue, 70, &txs);
+        let times = || queue.lock_times.as_ref().unwrap().now();
+        let [push, mark, _] = times();
+        assert!(push > 0 && mark == 0);
+        queue.mark_mined(&store, 1, &[*txs[0].hash()]);
+        assert!(times()[Holder::Mark as usize] > 0);
+        assert_eq!(times()[Holder::Push as usize], push);
+        assert_eq!(queue.pending(), 1);
+    }
+
+    #[test]
+    fn timing_the_lock_is_refused_on_profile1_and_outside_the_bench() {
+        let refusal = |profile1: bool, off: &str| {
+            lock_times_refusal_from(profile1, |name| (name != off).then(|| "1".to_owned()))
+        };
+        assert_eq!(refusal(false, ""), None);
+        assert_eq!(refusal(true, LOCK_TIMES), None);
+        assert!(refusal(true, "").is_some());
+        assert!(refusal(false, "N42_BENCH_UNSAFE").is_some());
     }
 
     /// One made early on a dry queue waits, takes what comes, and ends short

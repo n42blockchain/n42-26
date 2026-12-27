@@ -396,7 +396,7 @@ impl Prefixes {
             .spawn(move || {
                 let mut collected = collect(queue, start, params, &own.state, self.pool);
                 self.ended(queue, &collected, start, &own);
-                finish(&mut collected, &own.state);
+                finish(&mut collected, &own.state, queue.times_its_lock());
                 collected
             });
         match job {
@@ -512,15 +512,17 @@ fn collect(
     };
     let sized = params.block_size_limit.is_some();
     let mut cursor = start;
+    let wait = &mut steps.lock;
     while collected.candidates.len() < params.max_txs {
         let asked = Instant::now();
         let (frames, next) = match pool {
             None => {
-                let (transactions, next) = queue.walk(cursor);
+                let (transactions, next) = queue.walk(cursor, &mut *wait);
                 (vec![transactions], next)
             }
             Some(pool) => {
-                queue.walk_split(cursor, params.max_txs - collected.candidates.len(), pool)
+                let wanted = params.max_txs - collected.candidates.len();
+                queue.walk_split(cursor, wanted, pool, &mut *wait)
             }
         };
         steps.walk += asked.elapsed();
@@ -580,10 +582,12 @@ pub(crate) struct Steps {
     check: Duration,
     /// Waiting for transactions, not in the others.
     dry: Duration,
+    /// Of `walk`, the wait for the queue's lock, when that is timed.
+    lock: crate::frame_queue::LockWait,
 }
 
 /// Makes what a run needs besides the candidates.
-fn finish(collected: &mut Collected, state: &AtomicU8) {
+fn finish(collected: &mut Collected, state: &AtomicU8, timed_lock: bool) {
     if state.load(Ordering::Acquire) == DROPPED {
         return;
     }
@@ -626,6 +630,20 @@ fn finish(collected: &mut Collected, state: &AtomicU8) {
             dry_ms = ms(steps.dry),
             "N42_PREFIX_AHEAD: prefix collected"
         );
+        if timed_lock {
+            let lock = steps.lock;
+            tracing::info!(
+                target: "n42::payload",
+                early = steps.early,
+                walk_ms = ms(steps.walk),
+                wait_ms = ms(lock.waited),
+                push_ms = ms(lock.push),
+                mark_ms = ms(lock.mark),
+                other_walk_ms = ms(lock.walk),
+                walks = lock.walks,
+                "N42_QUEUE_LOCK_TIMES: waits of a collection"
+            );
+        }
     }
 }
 
