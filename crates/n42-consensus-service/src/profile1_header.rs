@@ -680,11 +680,6 @@ pub enum Profile1Refusal {
     /// The parent has not been admitted yet: retryable.
     #[error("profile 1: parent {parent} of block {hash} has not been admitted")]
     ParentUnknown { hash: B256, parent: B256 },
-    /// B1 undecided: the ancestry walk to the embedded QC's block reached a
-    /// header this node does not hold ({missing}) before deciding. A gap in
-    /// local history is not a contradiction: retryable.
-    #[error("profile 1 (B1): ancestry of block {hash} unknown below {missing}")]
-    AncestryUnknown { hash: B256, missing: B256 },
     /// The void views of the chain leave no place for the header: permanent.
     #[error("profile 1: a block of view {view} is refused: void on this chain")]
     VoidView { view: u64 },
@@ -698,7 +693,6 @@ impl Profile1Refusal {
             Self::Layout(_) => "B12",
             Self::HeaderUnknown(_) => "header_unknown",
             Self::ParentUnknown { .. } => "parent_unknown",
-            Self::AncestryUnknown { .. } => "ancestry_unknown",
             Self::VoidView { .. } => "void_view",
         }
     }
@@ -757,8 +751,8 @@ pub(crate) enum B1Ancestry {
 
 /// B1: whether `target` is `parent_hash` or one of its ancestors, walking
 /// headers from `lookup`. Refuses only on a positive contradiction: a gap in
-/// local history (after a restart, the gate holds only the recent canonical
-/// headers) is undecided, not a reason to refuse the block for good.
+/// local history, or a QC's block deeper than the bound, is undecided and no
+/// reason to refuse the block: its QC is verified before the walk.
 #[cfg(test)]
 pub(crate) fn b1_ancestry<'a>(
     lookup: impl Fn(&B256) -> Option<&'a Profile1Header>,
@@ -1071,7 +1065,6 @@ impl Profile1ImportGate {
             grid: self.grid,
         };
         let admitted = &self.admitted;
-        let undecided: std::cell::Cell<Option<B256>> = std::cell::Cell::new(None);
         // The walk needs links only, and a hash vouches for its header's.
         let link = |hash: &B256| {
             let of = |known: &Profile1Header| (known.header.number, known.header.parent_hash);
@@ -1081,28 +1074,12 @@ impl Profile1ImportGate {
                 .or_else(|| (self.stored)(hash).as_ref().map(of))
                 .or_else(|| (self.executed)(hash).as_ref().map(of))
         };
-        let is_ancestor = |target: B256| {
-            match b1_ancestry_by(link, parent_hash, target) {
-                B1Ancestry::Ancestor => true,
-                B1Ancestry::NotAncestor => false,
-                B1Ancestry::Undecided(missing) => {
-                    undecided.set(Some(missing));
-                    false
-                }
-            }
-        };
+        let is_ancestor =
+            |target: B256| b1_ancestry_by(link, parent_hash, target) != B1Ancestry::NotAncestor;
         match validate_profile1_header(&header, parent, &rules, is_ancestor) {
             Ok(_) => {
                 self.remember(hash, header);
                 Ok(hash)
-            }
-            Err(Profile1HeaderInvalid::Qc(_)) if undecided.get().is_some() => {
-                // Not cached: the block is kept for a later attempt once the
-                // missing history is known.
-                Err(Profile1Refusal::AncestryUnknown {
-                    hash,
-                    missing: undecided.get().unwrap_or_default(),
-                })
             }
             Err(invalid) => {
                 let refusal = Profile1Refusal::Invalid(invalid);

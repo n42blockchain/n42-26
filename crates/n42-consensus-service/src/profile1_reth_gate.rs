@@ -494,17 +494,74 @@ pub(crate) mod tests {
         chain
     }
 
+    /// `length` linked headers above genesis, unsealed: for a gate that is seeded with them.
+    pub(crate) fn linked_chain(length: u64) -> Vec<Profile1Header> {
+        let f = fixture();
+        let mut parent = f.genesis.clone();
+        (1..=length)
+            .map(|number| {
+                let mut header = f.block2.clone();
+                header.header.parent_hash = parent.hash();
+                header.header.number = number;
+                header.header.timestamp = parent.header.timestamp + 8;
+                header.header.extra_data = n42_chainspec::profile1::profile1_extra(number, &[]);
+                parent = header.clone();
+                header
+            })
+            .collect()
+    }
+
+    /// A sealed block on `parent` with the CommitQC of `certified`; with `forged` the
+    /// certificate names that block and is signed for another one.
+    pub(crate) fn child_with_qc(
+        parent: &Profile1Header,
+        certified: &Profile1Header,
+        forged: bool,
+    ) -> Profile1Header {
+        let f = fixture();
+        let view = parent.header.number + 1;
+        let signed = if forged {
+            B256::repeat_byte(0x55)
+        } else {
+            certified.hash()
+        };
+        let qc = Some((certified.header.number, signed));
+        let mut header = child(&f, &f.gate, parent, view, qc);
+        if forged {
+            let mut qc = n42_network::h2_wire::decode_h2_qc(header.extra().unwrap().qc).unwrap();
+            qc.block_hash = certified.hash();
+            let wire = n42_network::h2_wire::encode_h2_qc(&qc).unwrap();
+            header.header.extra_data = n42_chainspec::profile1::profile1_extra(view, &wire);
+            let leader = n42_consensus::leader_index(view, 4, f.gate.schedule.tenure) as usize;
+            let key: [u8; 32] = hex::decode(
+                f.vector["validators"][leader]["blsSecretKey"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            header
+                .seal(&n42_primitives::BlsSecretKey::from_bytes(&key).unwrap())
+                .unwrap();
+        }
+        header
+    }
+
     /// The import gate's walk to a QC's block goes on through headers that
-    /// only the store has; without them it stays undecided.
+    /// only the store has: with them it refuses a QC of another branch, without
+    /// them it is undecided and the header is admitted.
     #[test]
     fn the_ancestry_walk_goes_on_through_stored_headers() {
         static STORED: std::sync::OnceLock<Vec<Profile1Header>> = std::sync::OnceLock::new();
         let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
-        let mut chain = stalled_chain(4);
-        let tip = chain.pop().unwrap();
+        let chain = stalled_chain(3);
         let parent = chain.last().unwrap().clone();
+        let f = fixture();
+        let tip = child(&f, &f.gate, &parent, 4, Some((1, chain[0].hash())));
+        let elsewhere = child(&f, &f.gate, &parent, 4, Some((1, B256::repeat_byte(0x77))));
         STORED.set(chain).unwrap();
-        let admit = |executed: fn(&B256) -> Option<Profile1Header>| {
+        let admit = |tip: &Profile1Header, executed: fn(&B256) -> Option<Profile1Header>| {
             let mut gate =
                 crate::profile1_header::Profile1ImportGate::new(&config, genesis.clone())
                     .unwrap()
@@ -515,11 +572,15 @@ pub(crate) mod tests {
         let stored: fn(&B256) -> Option<Profile1Header> = |hash| {
             STORED.get().unwrap().iter().find(|header| header.hash() == *hash).cloned()
         };
-        assert_eq!(admit(stored).unwrap(), tip.hash());
-        assert!(matches!(
-            admit(|_| None),
-            Err(Profile1Refusal::AncestryUnknown { .. })
-        ));
+        assert_eq!(admit(&tip, stored).unwrap(), tip.hash());
+        let refused = admit(&elsewhere, stored).unwrap_err();
+        assert!(
+            refused.is_permanent() && refused.to_string().contains("not an ancestor"),
+            "{refused}"
+        );
+        for header in [&tip, &elsewhere] {
+            assert_eq!(admit(header, |_| None).unwrap(), header.hash());
+        }
     }
 
     /// The hook's verdicts: a header reth holds under a hash it does not

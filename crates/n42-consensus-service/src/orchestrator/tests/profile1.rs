@@ -1728,47 +1728,15 @@ async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_hea
     assert!(!orch.profile1_admit_hash(block2, Some(&f.block2), "test"));
 }
 
-/// A block on a lock that has uncommitted ancestors: memory and the store have
-/// let two of them go, and the walk to the QC's block finds them in the journal.
+/// A leader votes on its own block while the walk to the QC's block stops at a
+/// header that is not here.
 #[tokio::test]
-async fn the_walk_to_the_qcs_block_finds_uncommitted_blocks_in_the_journal() {
-    use crate::block_journal::{BLOCK_JOURNAL_FILE, BlockJournal};
+async fn a_leader_admits_its_own_block_with_a_gap_below_the_parent() {
     let chain = crate::profile1_reth_gate::tests::stalled_chain(5);
-    let certified = chain[0].hash();
-    let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
-    journal.set_persisted_chain(Arc::new(crate::block_journal::FnPersistedChain::new(
-        || Some(1),
-        move |number| (number == 1).then_some(certified),
-    )));
-    for (block, view) in chain[1..3].iter().zip(2..) {
-        let (_, data) = block_data(&block.encode(), view);
-        journal.note_lineage(block.hash(), block.header.parent_hash, block.header.number);
-        journal.stage_data(block.hash(), view, bincode::serialize(&data).unwrap().into());
-    }
-    let (_, gate) = v1();
-    let mut orch = profile1_orchestrator(gate).with_block_journal(Arc::new(journal));
-    let journal = orch.block_journal.clone().unwrap();
     let tip = chain[4].encode();
-    let admit = |orch: &mut ConsensusService| {
-        let (_, gate) = v1();
-        let mut gate = gate.with_stored(|_| None);
-        gate.seed(chain[3].clone());
-        orch.profile1 = Some(gate);
-        orch.profile1_admit_hash(chain[4].hash(), Some(&tip), "test")
-    };
-    let durable = |at: usize| {
-        let written = journal.ensure_durable(chain[at].hash()).unwrap();
-        assert!(matches!(written, crate::block_journal::Durability::Durable(_)));
-    };
-    assert!(!admit(&mut orch), "nothing is durable yet");
-    durable(1);
-    assert!(!admit(&mut orch), "one of the two");
-    durable(2);
-    assert!(admit(&mut orch));
-
-    // The leader of the tip's view admits its own block when it votes.
     let (f, gate) = v1();
+    let mut orch = profile1_orchestrator(v1().1);
+
     let key = (0..4)
         .map(|index| {
             let bytes: [u8; 32] = raw(&f.vector["validators"][index]["blsSecretKey"])
@@ -1974,4 +1942,82 @@ async fn an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote
         let sent = matches!(cmd_rx.try_recv(), Ok(NetworkCommand::BroadcastConsensus(_)));
         assert_eq!(sent, admitted, "{name}");
     }
+}
+
+/// A header may carry a CommitQC of any block below: it is taken live and by the
+/// catch-up, and the vote checks know it. A certificate that doesn't verify is
+/// refused at any depth, one of another branch where the walk shows it.
+#[tokio::test]
+async fn a_header_with_a_commit_qc_far_below_its_parent_is_admitted() {
+    use crate::profile1_reth_gate::tests::{child_with_qc, linked_chain};
+    let below = linked_chain(5_001);
+    let parent = below.last().unwrap();
+    let at = |depth: usize| &below[below.len() - 1 - depth];
+    let mut side = at(21).clone();
+    side.header.gas_limit += 1;
+    let mut cases: Vec<_> = [1, 21, 255, 256, 257, 300, 5_000]
+        .map(|depth| {
+            (
+                format!("{depth} below"),
+                child_with_qc(parent, at(depth), false),
+                true,
+            )
+        })
+        .into();
+    cases.push((
+        "another branch".to_owned(),
+        child_with_qc(parent, &side, false),
+        false,
+    ));
+    for depth in [21, 300] {
+        cases.push((
+            format!("bad signature, {depth} below"),
+            child_with_qc(parent, at(depth), true),
+            false,
+        ));
+    }
+    // `kept`: how many of the headers below are in memory.
+    let start = |kept: usize| {
+        let (_, mut gate) = v1();
+        for header in &below[below.len() - kept..] {
+            gate.seed(header.clone());
+        }
+        gate.seed(side.clone());
+        let mut orch = profile1_orchestrator(gate);
+        let mock = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        orch.el = Some(mock.clone());
+        (orch, mock)
+    };
+    let mut wrong = Vec::new();
+    for (name, block, valid) in &cases {
+        let (hash, view) = (block.hash(), block.header.number);
+        for kept in [below.len(), 257] {
+            let (mut orch, _) = start(kept);
+            let (_, broadcast) = block_data(&block.encode(), view);
+            orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+                .await;
+            let live = orch.pending_block_data.contains_key(&hash);
+            let gate = orch.profile1.as_mut().unwrap();
+            let vote = gate.check_vote(&hash).is_ok()
+                && gate.check_vote_view(&hash, view, view - 1).is_ok();
+
+            let (mut orch, mock) = start(kept);
+            let wire = gov5_wire_block(&block.encode(), block.header.beneficiary);
+            let decoded = orch.decode_wire_block(&wire).unwrap();
+            let source = n42_network::PeerId::random();
+            let caught_up = orch
+                .import_h2_v4_catchup_block(source, decoded, view, true)
+                .await
+                && mock.new_payload_hashes() == [hash];
+            if [live, vote, caught_up] != [*valid; 3] {
+                wrong.push(format!(
+                    "{name}, {kept} headers: live {live} vote {vote} catch-up {caught_up}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
