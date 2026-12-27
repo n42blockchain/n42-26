@@ -215,6 +215,22 @@ fn early_finish_enabled() -> bool {
     *EARLY.get_or_init(|| flag("N42_EARLY_FINISH"))
 }
 
+/// An executed transfer's hash, type and fee, from its transaction, in a
+/// block with `base_fee`.
+pub(crate) fn transfer_info(
+    tx: Option<&Recovered<N42TxEnvelope>>,
+    base_fee: u64,
+    gas_used: u64,
+) -> Result<(B256, n42_tx_types::N42TxType, U256), parallel_build::Refused> {
+    let tx = tx.ok_or_else(|| {
+        parallel_build::Refused::Commit("an executed transfer was not converted".to_owned())
+    })?;
+    let fee = tx.effective_tip_per_gas(base_fee).ok_or_else(|| {
+        parallel_build::Refused::Commit("invalid executed transfer fee".to_owned())
+    })?;
+    Ok((*tx.tx_hash(), tx.tx_type(), U256::from(fee) * U256::from(gas_used)))
+}
+
 static DEFER_RECEIPTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// A sharded prefix's receipts: made, or being made on their own thread
@@ -695,6 +711,7 @@ where
                     candidates.len(),
                     shard_output && !keeps_cache && whole_prefix == Some(candidates.len()),
                     direct.as_ref(),
+                    base_fee,
                 )
             });
             // Only when no candidate was added after the collected ones.
@@ -706,7 +723,9 @@ where
             }
             let call_started = std::time::Instant::now();
             let pre_call_ms = call_started.duration_since(batch_started).as_millis() as u64;
-            let run = if let Some(adopted) = adopted {
+            let mut parts_ahead = None;
+            let run = if let Some((adopted, parts)) = adopted {
+                parts_ahead = parts;
                 Ok(adopted)
             } else if shard_output && !keeps_cache {
                 parallel_build::execute_batches_sharded(
@@ -807,19 +826,7 @@ where
                     });
                 // Each transfer's hash, type and fee, from its transaction.
                 let info = |index: usize, gas_used: u64| {
-                    let tx = consensus[index].get().ok_or_else(|| {
-                        parallel_build::Refused::Commit(
-                            "an executed transfer was not converted".to_owned(),
-                        )
-                    })?;
-                    let fee = tx.effective_tip_per_gas(base_fee).ok_or_else(|| {
-                        parallel_build::Refused::Commit("invalid executed transfer fee".to_owned())
-                    })?;
-                    Ok::<_, parallel_build::Refused>((
-                        *tx.tx_hash(),
-                        tx.tx_type(),
-                        U256::from(fee) * U256::from(gas_used),
-                    ))
+                    transfer_info(consensus[index].get(), base_fee, gas_used)
                 };
                 // `N42_COMMIT_ONE_PASS=1` (off by default): a sharded prefix's
                 // hashes, fees and receipts in one parallel pass over the
@@ -832,11 +839,10 @@ where
                     let order: Vec<usize> = executed.iter().map(|executed| executed.index).collect();
                     let touched_kept = builder.executor.keeps_touched();
                     if early_finish_enabled() {
-                        let (late, committed, fees, hashes) = parallel_build::commit_detached_late(
-                            &mut builder.executor,
-                            executed,
-                            info,
-                        )?;
+                        let (late, committed, fees, hashes) = match parts_ahead.take() {
+                            Some(parts) => parallel_build::commit_late_parts(&mut builder.executor, executed, parts)?,
+                            None => parallel_build::commit_detached_late(&mut builder.executor, executed, info)?,
+                        };
                         let detached = Detached {
                             receipts: DetachedReceipts::Late(Box::new(move || late.make())),
                             gas_used: committed.gas_used,
