@@ -998,10 +998,12 @@ fn encode_status_ssz(status: Gov5Status) -> [u8; 72] {
     for (source, target) in status
         .genesis_hash
         .as_slice()
-        .chunks_exact(8)
-        .zip(encoded[8..40].chunks_exact_mut(8))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(encoded[8..40].as_chunks_mut::<8>().0)
     {
-        target.copy_from_slice(&u64::from_be_bytes(source.try_into().unwrap()).to_le_bytes());
+        target.copy_from_slice(&u64::from_be_bytes(*source).to_le_bytes());
     }
     encoded[64..72].copy_from_slice(&status.current_height.to_le_bytes());
     encoded
@@ -1019,10 +1021,12 @@ fn decode_status_ssz(encoded: &[u8]) -> io::Result<Gov5Status> {
     }
     let mut genesis_hash = [0u8; 32];
     for (source, target) in encoded[8..40]
-        .chunks_exact(8)
-        .zip(genesis_hash.chunks_exact_mut(8))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(genesis_hash.as_chunks_mut::<8>().0)
     {
-        target.copy_from_slice(&u64::from_le_bytes(source.try_into().unwrap()).to_be_bytes());
+        target.copy_from_slice(&u64::from_le_bytes(*source).to_be_bytes());
     }
     if encoded[40..64].iter().any(|byte| *byte != 0) {
         return Err(io::Error::new(

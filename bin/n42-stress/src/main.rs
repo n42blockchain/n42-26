@@ -394,7 +394,7 @@ fn signing_pool() -> &'static rayon::ThreadPool {
 fn reserve_nonces(account: &TestAccount, count: usize) -> Result<u64> {
     account
         .nonce
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |nonce| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |nonce| {
             nonce.checked_add(count as u64)
         })
         .map_err(|_| eyre::eyre!("nonce range overflows for {}", account.address))
@@ -708,7 +708,7 @@ fn run_batch_transfer_bench(
 
             let apply_start = Instant::now();
             sender_nonces[sender_idx] = start_nonce;
-            for rec in records.chunks_exact(BATCH_TRANSFER_RECORD_BYTES) {
+            for rec in records.as_chunks::<BATCH_TRANSFER_RECORD_BYTES>().0 {
                 let recipient_index = u32::from_le_bytes(rec[..4].try_into().unwrap()) as usize;
                 let amount = u64::from_le_bytes(rec[4..12].try_into().unwrap()) as u128;
                 let recipient = recipient_index % recipient_count;

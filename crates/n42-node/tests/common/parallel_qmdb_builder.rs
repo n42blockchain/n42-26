@@ -1,5 +1,6 @@
 //! Production provider hook + actual payload builder + native QMDB root preparation.
 //! The write-once adapter registry lives in this separate test process.
+use crate::writable_chain;
 use alloy_consensus::{Header, TxLegacy};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
@@ -19,12 +20,7 @@ use reth_basic_payload_builder::{BuildArguments, PayloadBuilder, PayloadConfig};
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_ethereum_primitives::Transaction;
 use reth_evm::execute::{BasicBlockExecutor, BlockExecutionOutput, Executor};
-use reth_primitives_traits::{
-    Block as _, SignedTransaction,
-};
-use reth_provider::{
-    providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types,
-};
+use reth_primitives_traits::{Block as _, SignedTransaction};
 use reth_storage_api::{BlockWriter, StateProvider, StateProviderFactory};
 use reth_testing_utils::generators::sign_tx_with_key_pair;
 use reth_transaction_pool::{
@@ -118,13 +114,13 @@ async fn run_mode(native: bool, reuse_builder_output: bool, follower: bool) -> e
         genesis
     };
     let parent = genesis.hash();
-    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(chain.clone());
+    let (factory, state_writer) = writable_chain::factory_and_writer(chain.clone());
     let writer = factory.provider_rw()?;
     writer.insert_block(&genesis.clone().try_recover()?)?;
     writer.commit()?;
     // The node's engine tree and its provider share one overlay manager.
     let tree_overlay = factory.overlay_manager().clone();
-    let provider = BlockchainProvider::new(factory)?;
+    let (provider, state_writer) = writable_chain::provider_and_writer(&factory, state_writer)?;
     assert!(
         provider
             .state_by_block_hash(parent)?
@@ -454,6 +450,8 @@ async fn run_mode(native: bool, reuse_builder_output: bool, follower: bool) -> e
             &n42_node::engine_validator::N42EngineValidator::new(chain.clone(), profile),
             payload.clone(),
         )?
+        .as_ref()
+        .clone()
     } else {
         engine_block
     };
@@ -468,21 +466,15 @@ async fn run_mode(native: bool, reuse_builder_output: bool, follower: bool) -> e
     tokio::task::block_in_place(|| -> eyre::Result<()> {
         let runtime = reth_tasks::Runtime::test();
         let overlay = tree_overlay;
-        let tree_blocks = overlay.clone();
         let tree_config = reth_engine_tree::tree::TreeConfig::default();
         let mut state = EngineApiTreeState::new(
             10,
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
-        let canonical = reth_chain_state::CanonicalInMemoryState::with_head(
-            genesis.clone_sealed_header(),
-            None,
-            None,
-        );
+        let canonical = state_writer.borrow().canonical_in_memory_state().clone();
         let mut engine = BasicEngineValidator::new(
             provider,
             Arc::new(n42_consensus::N42Consensus::new(chain.clone()).with_header_profile(profile)),
@@ -656,7 +648,9 @@ async fn run_mode(native: bool, reuse_builder_output: bool, follower: bool) -> e
             let hash = engine_block.hash();
             assert!(follower_provider.executed_state_by_block_hash(hash)?.is_none());
             // What the tree does with a block it validated.
-            tree_blocks.insert_block(checked.executed_block.clone());
+            state_writer
+                .borrow_mut()
+                .insert_executed(checked.executed_block.clone());
             assert!(follower_provider.state_by_block_hash(hash).is_err());
             let validated = follower_provider
                 .executed_state_by_block_hash(hash)?

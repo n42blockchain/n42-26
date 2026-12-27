@@ -217,9 +217,8 @@ fn execute(
     db: CacheDB<EmptyDB>,
     block: &RecoveredBlock<Block>,
 ) -> Result<(BundleState, Vec<n42_execution::RestoredSlot>), String> {
-    let env_key = n42_execution::restored_slots_env_key(
-        &evm.evm_env(block.header()).map_err(|e| e.to_string())?.block,
-    );
+    let Ok(env) = evm.evm_env(block.header());
+    let env_key = n42_execution::restored_slots_env_key(&env.block);
     let output = BasicBlockExecutor::new(evm.clone(), db)
         .execute(block)
         .map_err(|e| e.to_string())?;

@@ -2,6 +2,7 @@
 //! `B = N + 1`; consensus has committed `N`. Every entry must answer at `N`.
 
 use super::*;
+use crate::inner_rpc::Items;
 use n42_consensus_service::committed_head::CommittedHead;
 use crate::rpc_batch::ConcurrentBatchLayer;
 use alloy_primitives::U256;
@@ -76,7 +77,7 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
     };
     for method in ["eth_getBlockByNumber", "eth_getHeaderByNumber"] {
         module
-            .register_method(method, move |params, chain, _| {
+            .register_method(method, move |params, chain| {
                 let params: Vec<Value> = params.parse()?;
                 let number = chain.resolve(&params[0]).expect("a number or latest");
                 Ok::<_, ErrorObjectOwned>(block(chain, number).unwrap_or(Value::Null))
@@ -84,7 +85,7 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
             .unwrap();
     }
     module
-        .register_method("eth_getBlockByHash", move |params, chain, _| {
+        .register_method("eth_getBlockByHash", move |params, chain| {
             let params: Vec<Value> = params.parse()?;
             let hash: B256 = serde_json::from_value(params[0].clone()).unwrap();
             let number = chain.number_of(hash);
@@ -102,7 +103,7 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
         ("eth_getStorageAt", 2),
     ] {
         module
-            .register_method(method, move |params, chain, _| {
+            .register_method(method, move |params, chain| {
                 let params: Vec<Value> = params.parse()?;
                 let number = params
                     .get(index)
@@ -116,7 +117,7 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
             .unwrap();
     }
     module
-        .register_method("eth_getLogs", |params, chain, _| {
+        .register_method("eth_getLogs", |params, chain| {
             let params: Vec<Value> = params.parse()?;
             let filter = params[0].as_object().cloned().unwrap_or_default();
             let bound = |field: &str| {
@@ -142,12 +143,12 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
         })
         .unwrap();
     module
-        .register_method("eth_blockNumber", |_, chain, _| {
+        .register_method("eth_blockNumber", |_, chain| {
             Ok::<_, ErrorObjectOwned>(quantity(chain.best()))
         })
         .unwrap();
     module
-        .register_method("eth_uninstallFilter", |_, _, _| {
+        .register_method("eth_uninstallFilter", |_, _| {
             Ok::<_, ErrorObjectOwned>(false)
         })
         .unwrap();
@@ -156,7 +157,7 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
             "eth_subscribe",
             "eth_subscription",
             "eth_unsubscribe",
-            |_, pending, _, _| async move {
+            |_, pending, _| async move {
                 let sink = pending.accept().await?;
                 let message =
                     SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &"0xabc")
@@ -711,26 +712,22 @@ async fn filters_poll_up_to_the_committed_head() {
     assert_eq!(invalid["error"]["code"], json!(INVALID_PARAMS_CODE));
 }
 
-async fn next_item(subscription: &mut jsonrpsee::core::server::Subscription) -> Option<Value> {
+async fn next_item(subscription: &mut Items) -> Option<Value> {
     item_within(subscription, Duration::from_millis(300)).await
 }
 
 /// An item that must come: the feed looks again up to a second later.
-async fn sure_item(subscription: &mut jsonrpsee::core::server::Subscription) -> Value {
+async fn sure_item(subscription: &mut Items) -> Value {
     item_within(subscription, Duration::from_secs(10))
         .await
         .unwrap()
 }
 
-async fn item_within(
-    subscription: &mut jsonrpsee::core::server::Subscription,
-    wait: Duration,
-) -> Option<Value> {
-    tokio::time::timeout(wait, subscription.next::<Value>())
+async fn item_within(subscription: &mut Items, wait: Duration) -> Option<Value> {
+    tokio::time::timeout(wait, subscription.next())
         .await
         .ok()
         .flatten()
-        .map(|item| item.unwrap().0)
 }
 
 /// (c) newHeads never emits an uncommitted block and never one twice; a
@@ -739,17 +736,17 @@ async fn item_within(
 async fn new_heads_follow_the_committed_head_only() {
     let d1 = D1::new();
     let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
-    let mut heads = module
-        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+    let mut heads = subscribe(&module, "eth_subscribe", ["newHeads"], 1024)
         .await
         .unwrap();
-    let mut logs = module
-        .subscribe_unbounded(
-            "eth_subscribe",
-            vec![json!("logs"), json!({"fromBlock": "0x0", "address": []})],
-        )
-        .await
-        .unwrap();
+    let mut logs = subscribe(
+        &module,
+        "eth_subscribe",
+        vec![json!("logs"), json!({"fromBlock": "0x0", "address": []})],
+        1024,
+    )
+    .await
+    .unwrap();
 
     // B (11) is the execution head; nothing is committed after 10.
     assert_eq!(
@@ -791,8 +788,7 @@ async fn new_heads_follow_the_committed_head_only() {
 async fn new_heads_do_not_wait_for_the_next_commit() {
     let d1 = D1::new();
     let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
-    let mut heads = module
-        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+    let mut heads = subscribe(&module, "eth_subscribe", ["newHeads"], 1024)
         .await
         .unwrap();
     d1.commit(12);
@@ -809,8 +805,7 @@ async fn new_heads_started_before_the_forkchoice_update_get_that_block() {
     let d1 = D1::new();
     let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
     d1.commit(12);
-    let mut heads = module
-        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+    let mut heads = subscribe(&module, "eth_subscribe", ["newHeads"], 1024)
         .await
         .unwrap();
     d1.el_head(12);
@@ -840,13 +835,13 @@ fn a_published_head_below_latest_is_not_waited_for() {
 async fn a_subscribed_log_without_topics_keeps_its_empty_list() {
     let d1 = D1::new();
     let mut eth = RpcModule::new(());
-    eth.register_method("eth_getLogs", |_, _, _| {
-        json!([{"blockNumber": "0xb", "topics": []}])
-    })
+    eth.register_method(
+        "eth_getLogs",
+        |_, _| json!([{"blockNumber": "0xb", "topics": []}]),
+    )
     .unwrap();
     let module = d1.tip.pubsub_module(eth.into());
-    let mut logs = module
-        .subscribe_unbounded("eth_subscribe", ["logs"])
+    let mut logs = subscribe(&module, "eth_subscribe", ["logs"], 1024)
         .await
         .unwrap();
     d1.commit(11);
@@ -860,21 +855,23 @@ async fn a_subscribed_log_without_topics_keeps_its_empty_list() {
 async fn other_subscriptions_are_reths() {
     let d1 = D1::new();
     let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
-    let mut pending = module
-        .subscribe_unbounded("eth_subscribe", ["newPendingTransactions"])
+    let mut pending = subscribe(&module, "eth_subscribe", ["newPendingTransactions"], 1024)
         .await
         .unwrap();
     assert_eq!(next_item(&mut pending).await, Some(json!("0xabc")));
     // Without a committed head newHeads is reth's too.
     let detached = CommittedTip::default().pubsub_module(mock_reth(d1.chain.clone()).into());
-    let mut heads = detached
-        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+    let mut heads = subscribe(&detached, "eth_subscribe", ["newHeads"], 1024)
         .await
         .unwrap();
     assert_eq!(next_item(&mut heads).await, Some(json!("0xabc")));
-    let invalid = module
-        .subscribe_unbounded("eth_subscribe", vec![json!("logs"), json!({"address": 5})])
-        .await;
+    let invalid = subscribe(
+        &module,
+        "eth_subscribe",
+        vec![json!("logs"), json!({"address": 5})],
+        1024,
+    )
+    .await;
     assert!(invalid.is_err());
 }
 
@@ -1019,23 +1016,24 @@ async fn subscriptions_before_the_startup_decision_are_refused() {
     let d1 = undecided();
     let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
     for params in [vec![json!("newHeads")], vec![json!("logs"), json!({})]] {
-        let refused = module.subscribe_unbounded("eth_subscribe", params).await;
+        let refused = subscribe(&module, "eth_subscribe", params, 1024).await;
         match refused {
-            Err(jsonrpsee::core::server::MethodsError::JsonRpc(error)) => {
+            Err(error) => {
                 assert_eq!(error.code(), LATEST_UNAVAILABLE_CODE);
                 assert_eq!(error.message(), LATEST_UNAVAILABLE_MESSAGE);
             }
             other => panic!("expected the retryable error, got {:?}", other.map(|_| ())),
         }
     }
-    let mut pending = module
-        .subscribe_unbounded("eth_subscribe", ["newPendingTransactions"])
+    let mut pending = subscribe(&module, "eth_subscribe", ["newPendingTransactions"], 1024)
         .await
         .unwrap();
     assert_eq!(next_item(&mut pending).await, Some(json!("0xabc")));
 
     d1.commit(10);
-    let mut heads = module.subscribe_unbounded("eth_subscribe", ["newHeads"]).await.unwrap();
+    let mut heads = subscribe(&module, "eth_subscribe", ["newHeads"], 1024)
+        .await
+        .unwrap();
     assert_eq!(next_item(&mut heads).await, None, "B is not emitted");
     d1.commit(11);
     assert_eq!(next_item(&mut heads).await.unwrap()["hash"], json!(h(11)));

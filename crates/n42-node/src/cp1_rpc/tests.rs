@@ -568,7 +568,7 @@ async fn server(bounds: SnapshotBounds) -> (String, ServerHandle) {
     let mut module = RpcModule::new(());
     for method in ["eth_getBlockByNumber", "eth_getBalance"] {
         module
-            .register_method(method, |params, _, _| params.parse::<Value>())
+            .register_method(method, |params, _| params.parse::<Value>())
             .unwrap();
     }
     let server = Server::builder()

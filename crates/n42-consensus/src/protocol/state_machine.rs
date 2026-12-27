@@ -3359,7 +3359,7 @@ impl ConsensusEngine {
 
         // Replay buffered messages for the new view; re-buffer those still in window.
         let drained: Vec<(ViewNumber, ConsensusMessage)> =
-            self.future_msg_buffer.drain(..).collect();
+            std::mem::take(&mut self.future_msg_buffer);
         let mut to_replay = Vec::new();
         for (view, msg) in drained {
             if view == new_view {

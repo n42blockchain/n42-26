@@ -310,7 +310,9 @@ fn decode_entry_certificate(kind: u8, bytes: &[u8]) -> Result<EntryCertificate, 
             }
             let (entries, signature) = rest.split_at(count * 12);
             let entries = entries
-                .chunks_exact(12)
+                .as_chunks::<12>()
+                .0
+                .iter()
                 .map(|chunk| {
                     let (signer, view) = chunk.split_at(4);
                     (

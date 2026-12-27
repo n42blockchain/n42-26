@@ -1136,7 +1136,8 @@ mod rpc {
                 .debug_trace_call(request(CALLER_CALL, forwarded(target)), latest(), opts)
                 .await
                 .expect("debug_traceCall");
-            let GethTrace::CallTracer(frame) = trace else {
+            let evm2_inspectors::tracing::DebugTrace::Geth(GethTrace::CallTracer(frame)) = trace
+            else {
                 panic!("a call frame: {trace:?}")
             };
             assert_eq!(frame.calls.len(), 1, "{target}");

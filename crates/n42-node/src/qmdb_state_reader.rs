@@ -317,9 +317,8 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
     }
     StateRootProvider {
         fn state_root(&self, state: reth_trie_common::HashedPostState) -> ProviderResult<B256>;
-        fn state_root_from_nodes(&self, input: reth_trie_common::TrieInput) -> ProviderResult<B256>;
         fn state_root_with_updates(&self, state: reth_trie_common::HashedPostState) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
-        fn state_root_from_nodes_with_updates(&self, input: reth_trie_common::TrieInput) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
+        fn state_root_from_nodes_with_updates(&self, input: reth_trie_common::TrieInputSorted) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
     }
     StorageRootProvider {
         fn storage_root(&self, address: Address, state: reth_trie_common::HashedStorage) -> ProviderResult<B256>;
@@ -327,10 +326,9 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
         fn storage_multiproof(&self, address: Address, slots: &[B256], state: reth_trie_common::HashedStorage) -> ProviderResult<reth_trie_common::StorageMultiProof>;
     }
     StateProofProvider {
-        fn proof(&self, input: reth_trie_common::TrieInput, address: Address, slots: &[B256]) -> ProviderResult<reth_trie_common::AccountProof>;
-        fn multiproof(&self, input: reth_trie_common::TrieInput, targets: reth_trie_common::MultiProofTargets) -> ProviderResult<reth_trie_common::MultiProof>;
+        fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<reth_trie_common::AccountProof>;
         fn multiproof_v2(&self, targets: reth_trie_common::MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<reth_trie_common::DecodedMultiProofV2>;
-        fn witness(&self, input: reth_trie_common::TrieInput, target: reth_trie_common::HashedPostState, mode: reth_trie_common::ExecutionWitnessMode) -> ProviderResult<Vec<alloy_primitives::Bytes>>;
+        fn witness(&self, target: reth_trie_common::HashedPostState, mode: reth_trie_common::ExecutionWitnessMode) -> ProviderResult<Vec<alloy_primitives::Bytes>>;
     }
 );
 

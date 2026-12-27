@@ -105,7 +105,7 @@ async fn blockchain_provider_reads_the_exact_qmdb_version() -> eyre::Result<()> 
         "method":"n42_stateReadStatus", "params":[hash]})
     .to_string();
     let (response, _) = rpc.into_rpc().raw_json_request(&request, 1).await?;
-    let response: serde_json::Value = serde_json::from_str(response.get())?;
+    let response: serde_json::Value = serde_json::from_str(&response)?;
     assert_eq!(response["result"]["mode"], "only");
     assert_eq!(response["result"]["backend"], "gov5_qmdb_binary");
     assert_eq!(response["result"]["validatorPublicKey"], expected_key);

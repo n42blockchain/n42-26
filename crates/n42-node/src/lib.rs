@@ -16,6 +16,7 @@ pub mod frame_queue;
 pub mod header_window;
 pub mod stored_chain;
 pub mod ingest;
+pub mod inner_rpc;
 pub mod memory_watch;
 pub mod mobile_bridge;
 pub mod mobile_evidence;

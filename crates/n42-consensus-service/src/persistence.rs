@@ -87,7 +87,7 @@ pub fn recover_execution_lineage_proof(
     bytes.truncate(complete_len);
 
     let mut recovered = None;
-    for record in bytes.chunks_exact(EXECUTION_LINEAGE_RECORD_LEN) {
+    for record in bytes.as_chunks::<EXECUTION_LINEAGE_RECORD_LEN>().0 {
         let payload = &record[..44];
         if &payload[..4] != EXECUTION_LINEAGE_MAGIC {
             return Err(io::Error::new(

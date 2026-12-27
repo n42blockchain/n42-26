@@ -779,11 +779,17 @@ where
     if block.header().block_access_list_hash.is_some() {
         return Err(refuse(Refused::Fork));
     }
-    let env = config.evm_env(block.header()).map_err(|err| refuse(Refused::Commit(err.to_string())))?;
-    let ctx = config
-        .context_for_block(block.sealed_block())
-        .map_err(|err| refuse(Refused::Commit(err.to_string())))?;
-    import_transactions(config, env, ctx, &block.body().transactions, block.senders(), main_db, open)
+    let Ok(env) = config.evm_env(block.header());
+    let Ok(ctx) = config.context_for_block(block.sealed_block());
+    import_transactions(
+        config,
+        env,
+        ctx,
+        &block.body().transactions,
+        block.senders(),
+        main_db,
+        open,
+    )
 }
 
 /// [`import_block`] for a block as the engine API carries it, with `senders`
@@ -805,8 +811,8 @@ where
     if payload.payload.block_access_list().is_some() || transactions.len() != senders.len() {
         return Err(refuse(Refused::Fork));
     }
-    let env = config.evm_env_for_payload(payload).map_err(|err| refuse(Refused::Commit(err.to_string())))?;
-    let ctx = config.context_for_payload(payload).map_err(|err| refuse(Refused::Commit(err.to_string())))?;
+    let Ok(env) = config.evm_env_for_payload(payload);
+    let Ok(ctx) = config.context_for_payload(payload);
     import_transactions(config, env, ctx, transactions, senders, main_db, open)
 }
 

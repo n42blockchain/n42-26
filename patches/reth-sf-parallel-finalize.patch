@@ -1,8 +1,8 @@
 diff --git a/crates/storage/provider/src/providers/static_file/manager.rs b/crates/storage/provider/src/providers/static_file/manager.rs
-index d5bb747f2..09758337f 100644
+index dbf018c..6c62585 100644
 --- a/crates/storage/provider/src/providers/static_file/manager.rs
 +++ b/crates/storage/provider/src/providers/static_file/manager.rs
-@@ -241,6 +241,13 @@ impl<P: AsRef<Path>> StaticFileProviderBuilder<P> {
+@@ -245,6 +245,13 @@ impl<P: AsRef<Path>> StaticFileProviderBuilder<P> {
  }
  
  impl<N: NodePrimitives> StaticFileProvider<N> {
@@ -17,7 +17,7 @@ index d5bb747f2..09758337f 100644
      fn new(path: impl AsRef<Path>, access: StaticFileAccess) -> ProviderResult<Self> {
          let provider = Self(Arc::new(StaticFileProviderInner::new(path, access)?));
 diff --git a/crates/storage/provider/src/providers/static_file/writer.rs b/crates/storage/provider/src/providers/static_file/writer.rs
-index bd88f096e..34b508a97 100644
+index 658c574..748f14f 100644
 --- a/crates/storage/provider/src/providers/static_file/writer.rs
 +++ b/crates/storage/provider/src/providers/static_file/writer.rs
 @@ -67,6 +67,16 @@ enum PruneStrategy {
@@ -94,7 +94,7 @@ index bd88f096e..34b508a97 100644
          }
  
 diff --git a/crates/storage/provider/src/providers/static_file/writer_tests.rs b/crates/storage/provider/src/providers/static_file/writer_tests.rs
-index 85d394eee..139f21a55 100644
+index 7e0dc53..c06748c 100644
 --- a/crates/storage/provider/src/providers/static_file/writer_tests.rs
 +++ b/crates/storage/provider/src/providers/static_file/writer_tests.rs
 @@ -136,6 +136,76 @@ mod tests {

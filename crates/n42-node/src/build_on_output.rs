@@ -26,8 +26,8 @@ use reth_storage_api::{
 use reth_provider::{ProviderError, ProviderResult};
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof,
-    TrieInput, bundle_state::BundleState, updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
+    bundle_state::BundleState, updates::TrieUpdates,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -316,10 +316,6 @@ impl StateRootProvider for SealedParentState {
         Err(unavailable())
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        Err(unavailable())
-    }
-
     fn state_root_with_updates(
         &self,
         _state: HashedPostState,
@@ -329,7 +325,7 @@ impl StateRootProvider for SealedParentState {
 
     fn state_root_from_nodes_with_updates(
         &self,
-        _input: TrieInput,
+        _input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Err(unavailable())
     }
@@ -360,20 +356,7 @@ impl StorageRootProvider for SealedParentState {
 }
 
 impl StateProofProvider for SealedParentState {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        Err(unavailable())
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         Err(unavailable())
     }
 
@@ -387,7 +370,6 @@ impl StateProofProvider for SealedParentState {
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<alloy_primitives::Bytes>> {

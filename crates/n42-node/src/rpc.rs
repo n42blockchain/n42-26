@@ -476,7 +476,6 @@ impl N42RpcServer {
     }
 }
 
-#[async_trait::async_trait]
 impl N42ApiServer for N42RpcServer {
     async fn native_header(&self, block_hash: B256) -> RpcResult<Option<String>> {
         // A header this node sealed but did not propose is never served.

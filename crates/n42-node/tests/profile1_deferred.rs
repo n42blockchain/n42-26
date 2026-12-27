@@ -37,6 +37,9 @@
 //!
 //! The whole story is one test: the registry is per process.
 
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 use alloy_consensus::{EMPTY_ROOT_HASH, Header};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bloom};
@@ -58,9 +61,6 @@ use reth_engine_tree::tree::{
     payload_validator::{BasicEngineValidator, BlockOrPayload, TreeCtx},
 };
 use reth_primitives_traits::SealedHeader;
-use reth_provider::{
-    providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types,
-};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
@@ -240,10 +240,10 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         })
         .collect();
 
-    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
     assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
     let overlay = factory.overlay_manager().clone();
-    let provider = BlockchainProvider::new(factory.clone())?;
+    let (provider, writer) = writable_chain::provider_and_writer(&factory, writer)?;
     let tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
     let genesis_root = B256::from(tree.root());
     let directory = tempfile::tempdir()?;
@@ -273,7 +273,6 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();
@@ -362,8 +361,8 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         // A forkchoice update to `block`: on the head, or replacing `old`.
         let make_head = |block: &ExecutedBlock<N42Primitives>,
                          old: Vec<ExecutedBlock<N42Primitives>>| {
-            overlay.insert_block(block.clone());
-            canonical.update_chain(if old.is_empty() {
+            writer.borrow_mut().insert_executed(block.clone());
+            writer.borrow_mut().update_chain(if old.is_empty() {
                 NewCanonicalChain::Commit {
                     new: vec![block.clone()],
                 }
@@ -373,7 +372,6 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                     old,
                 }
             });
-            canonical.set_canonical_head(block.recovered_block().clone_sealed_header());
         };
 
         // The check cannot judge block 1 either: it retries, never refuses.
@@ -835,11 +833,10 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         assert!(n42_consensus::require_head_result(27, head.hash()).is_ok());
 
         // The catching-up node: its own tree, QMDB store and gate.
-        let factory2 =
-            create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+        let (factory2, writer2) = writable_chain::factory_and_writer(spec.clone());
         assert_eq!(reth_db_common::init::init_genesis(&factory2)?, genesis_hash);
         let overlay2 = factory2.overlay_manager().clone();
-        let provider2 = BlockchainProvider::new(factory2.clone())?;
+        let (provider2, writer2) = writable_chain::provider_and_writer(&factory2, writer2)?;
         let directory2 = tempfile::tempdir()?;
         let store2 = Arc::new(Gov5QmdbStateRootStore::persistent(
             genesis_hash,
@@ -859,7 +856,6 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             10,
             tree_config2.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay2.clone(),
         );
         let canonical2 = provider2.canonical_in_memory_state();
@@ -932,11 +928,12 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                 Some(header.header.state_root),
                 "range block {number}: carried root = this node's root of the parent"
             );
-            overlay2.insert_block(imported.clone());
-            canonical2.update_chain(NewCanonicalChain::Commit {
-                new: vec![imported.clone()],
-            });
-            canonical2.set_canonical_head(imported.recovered_block().clone_sealed_header());
+            writer2.borrow_mut().insert_executed(imported.clone());
+            writer2
+                .borrow_mut()
+                .update_chain(NewCanonicalChain::Commit {
+                    new: vec![imported.clone()],
+                });
             if let Some(child) = range.get(index + 1)
                 && child.header.parent_hash == header.hash()
             {

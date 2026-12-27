@@ -430,7 +430,8 @@ async fn a_block_built_on_the_sealed_output_is_the_block_built_on_the_engine_sta
         .await?;
     }
     let writer = factory.provider_rw()?;
-    writer.insert_block(&first_block.clone().try_recover()?)?;
+    writer
+        .insert_block(&reth_primitives_traits::SealedBlock::clone(&first_block).try_recover()?)?;
     writer.commit()?;
     let args = BuildArguments::new(
         Default::default(),
@@ -474,7 +475,8 @@ async fn a_block_built_on_the_sealed_output_is_the_block_built_on_the_engine_sta
         2 * PER_SENDER as usize
     );
     let writer = factory.provider_rw()?;
-    writer.insert_block(&second_block.clone().try_recover()?)?;
+    writer
+        .insert_block(&reth_primitives_traits::SealedBlock::clone(&second_block).try_recover()?)?;
     writer.commit()?;
     let args = BuildArguments::new(
         Default::default(),

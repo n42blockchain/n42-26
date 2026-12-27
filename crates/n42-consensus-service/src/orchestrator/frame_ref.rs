@@ -192,8 +192,10 @@ pub fn expand_frame_ref_payload(payload: &[u8], store: &FrameStore) -> Result<Ve
     }
     let roots: Vec<B256> = reader
         .take(frame_count as usize * 32)?
-        .chunks_exact(32)
-        .map(B256::from_slice)
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(B256::from)
         .collect();
     let run_count = reader.u32()?;
     if run_count > tx_count {

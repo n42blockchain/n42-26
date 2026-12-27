@@ -20,11 +20,12 @@
 
 use alloy_consensus::TxEip1559;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use jsonrpsee::{Methods, rpc_params};
+use jsonrpsee::Methods;
 use n42_chainspec::profile1::{genesis_declares_profile, profile1_chain_spec};
 use n42_execution::N42EvmConfig;
 use n42_node::{
     N42Node,
+    inner_rpc::call,
     native_pool::N42PooledTransaction,
     native_rpc::{N42RpcTypes, n42_receipt_converter},
 };
@@ -170,18 +171,17 @@ async fn node(spec: Arc<ChainSpec>, kind: PendingBlockKind) -> eyre::Result<Meth
 /// The state reads under test, at `tag`.
 async fn reads(methods: &Methods, tag: &str) -> Vec<Value> {
     let sender = key().1;
-    let call = json!({ "from": RECIPIENT, "to": PROBE });
+    let request = json!({ "from": RECIPIENT, "to": PROBE });
     let mut answers = Vec::new();
     for (method, params) in [
-        ("eth_getBalance", rpc_params![sender, tag]),
-        ("eth_getBalance", rpc_params![RECIPIENT, tag]),
-        ("eth_call", rpc_params![call.clone(), tag]),
-        ("eth_getCode", rpc_params![PROBE, tag]),
-        ("eth_getStorageAt", rpc_params![PROBE, B256::ZERO, tag]),
-        ("eth_estimateGas", rpc_params![call.clone(), tag]),
+        ("eth_getBalance", json!([sender, tag])),
+        ("eth_getBalance", json!([RECIPIENT, tag])),
+        ("eth_call", json!([request.clone(), tag])),
+        ("eth_getCode", json!([PROBE, tag])),
+        ("eth_getStorageAt", json!([PROBE, B256::ZERO, tag])),
+        ("eth_estimateGas", json!([request.clone(), tag])),
     ] {
-        let answer: Value = methods
-            .call(method, params)
+        let answer: Value = call(methods, method, params)
             .await
             .unwrap_or_else(|error| panic!("{method} at {tag}: {error}"));
         answers.push(answer);
@@ -195,8 +195,7 @@ fn balance(answer: &Value) -> U256 {
 
 /// The hashes of the transactions in the `pending` block.
 async fn pending_block_transactions(methods: &Methods) -> Value {
-    let block: Value = methods
-        .call("eth_getBlockByNumber", rpc_params!["pending", false])
+    let block: Value = call(methods, "eth_getBlockByNumber", json!(["pending", false]))
         .await
         .expect("eth_getBlockByNumber pending");
     block["transactions"].clone()

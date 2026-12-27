@@ -341,9 +341,9 @@ impl Cluster {
                     self.check(to);
                 }
             }
-            for i in 0..N {
-                if !self.nodes[i].down && self.nodes[i].io.crashed() {
-                    self.nodes[i].down = true;
+            for node in &mut self.nodes {
+                if !node.down && node.io.crashed() {
+                    node.down = true;
                 }
             }
             if !moved {

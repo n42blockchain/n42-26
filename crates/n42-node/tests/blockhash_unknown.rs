@@ -18,6 +18,9 @@
 //! The state adapter registry is process-global and write-once, hence a test
 //! binary of its own; its tests take turns on the switch.
 
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 use alloy_consensus::{BlockBody, EMPTY_OMMER_ROOT_HASH, Header, TxEip1559, proofs};
 use alloy_eips::eip4895::{Withdrawal, Withdrawals};
 use alloy_primitives::{Address, B256, Bloom, Bytes, TxKind, U256, keccak256};
@@ -199,9 +202,8 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
     }
     StateRootProvider {
         fn state_root(&self, state: reth_trie_common::HashedPostState) -> ProviderResult<B256>;
-        fn state_root_from_nodes(&self, input: reth_trie_common::TrieInput) -> ProviderResult<B256>;
         fn state_root_with_updates(&self, state: reth_trie_common::HashedPostState) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
-        fn state_root_from_nodes_with_updates(&self, input: reth_trie_common::TrieInput) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
+        fn state_root_from_nodes_with_updates(&self, input: reth_trie_common::TrieInputSorted) -> ProviderResult<(B256, reth_trie_common::updates::TrieUpdates)>;
     }
     StorageRootProvider {
         fn storage_root(&self, address: Address, state: reth_trie_common::HashedStorage) -> ProviderResult<B256>;
@@ -209,10 +211,9 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
         fn storage_multiproof(&self, address: Address, slots: &[B256], state: reth_trie_common::HashedStorage) -> ProviderResult<reth_trie_common::StorageMultiProof>;
     }
     StateProofProvider {
-        fn proof(&self, input: reth_trie_common::TrieInput, address: Address, slots: &[B256]) -> ProviderResult<reth_trie_common::AccountProof>;
-        fn multiproof(&self, input: reth_trie_common::TrieInput, targets: reth_trie_common::MultiProofTargets) -> ProviderResult<reth_trie_common::MultiProof>;
+        fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<reth_trie_common::AccountProof>;
         fn multiproof_v2(&self, targets: reth_trie_common::MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<reth_trie_common::DecodedMultiProofV2>;
-        fn witness(&self, input: reth_trie_common::TrieInput, target: reth_trie_common::HashedPostState, mode: reth_trie_common::ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
+        fn witness(&self, target: reth_trie_common::HashedPostState, mode: reth_trie_common::ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
     }
 );
 
@@ -462,14 +463,13 @@ impl Chain {
 
     fn node(&self, tree_config: TreeConfig) -> eyre::Result<Node> {
         let spec = self.spec.clone();
-        let factory =
-            create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+        let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
         assert_eq!(
             reth_db_common::init::init_genesis(&factory)?,
             self.genesis.hash()
         );
         let overlay = factory.overlay_manager().clone();
-        let provider = BlockchainProvider::new(factory)?;
+        let (provider, writer) = writable_chain::provider_and_writer(&factory, writer)?;
         let tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Gov5QmdbStateRootStore::persistent(
@@ -512,7 +512,7 @@ impl Chain {
             validator,
             PersistenceHandle::<N42Primitives>::new(persistence_tx),
             reth_payload_builder::PayloadBuilderHandle::<N42EngineTypes>::new(payload_tx),
-            provider.canonical_in_memory_state(),
+            writer.into_inner(),
             overlay,
             tree_config,
             EngineApiKind::Ethereum,

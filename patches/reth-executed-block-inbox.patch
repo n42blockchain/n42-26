@@ -1,8 +1,8 @@
 diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
-index 632317059..b43a07dc3 100644
+index b7e8cec..e998bc9 100644
 --- a/crates/engine/tree/src/tree/payload_validator.rs
 +++ b/crates/engine/tree/src/tree/payload_validator.rs
-@@ -476,6 +476,7 @@ where
+@@ -477,6 +477,7 @@ where
          V: PayloadValidator<T, Block = N::Block> + Clone,
          Evm: ConfigureEngineEvm<T::ExecutionData, Primitives = N>,
      {
@@ -10,7 +10,7 @@ index 632317059..b43a07dc3 100644
          let parent_hash = input.parent_hash();
          let _txpool_pause = self.txpool_prewarm.as_ref().map(txpool_prewarm::Handle::pause);
          let txpool_snapshot =
-@@ -545,6 +546,8 @@ where
+@@ -548,6 +549,8 @@ where
              .into())
          };
          drop(_enter);
@@ -19,16 +19,16 @@ index 632317059..b43a07dc3 100644
  
          let evm_env = debug_span!(target: "engine::tree::payload_validator", "evm_env")
              .in_scope(|| self.evm_env_for(&input))
-@@ -607,6 +610,8 @@ where
- 
-         let parallel_bal_execution = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()));
+@@ -611,6 +614,8 @@ where
+         let sequential_reason = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()));
+         let parallel_bal_execution = sequential_reason.is_none();
  
 +        metrics::histogram!("n42_import_stage_ms", "stage" => "pre_root_prepare")
 +            .record(n42_validate_start.elapsed().as_secs_f64() * 1000.0);
          // Prepare the state-root job before execution so it can provide streaming hooks.
          let state_root_context = StateRootJobContext::new(
              &self.runtime,
-@@ -641,6 +646,8 @@ where
+@@ -645,6 +650,8 @@ where
          let hint_stream = state_root_job.take_hint_stream();
          let hashed_update_stream = state_root_job.take_hashed_update_stream();
  
@@ -37,16 +37,16 @@ index 632317059..b43a07dc3 100644
          // Spawn transaction conversion and prewarming.
          let mut handle = ensure_ok!(self.spawn_payload_processor(
              env.clone(),
-@@ -726,6 +733,8 @@ where
-         // The receipt root task is spawned before execution and receives receipts incrementally
-         // as transactions complete, allowing parallel computation during execution.
+@@ -734,6 +741,8 @@ where
+         let NumHash { number, hash } = input.num_hash();
+         debug!(target: "engine::tree::bal_execution_path", block = number, %hash, path, reason, "Executing block");
          let execute_block_start = Instant::now();
 +        metrics::histogram!("n42_import_stage_ms", "stage" => "pre_execute")
 +            .record(execute_block_start.duration_since(n42_validate_start).as_secs_f64() * 1000.0);
          let (output, senders, receipt_root_rx, executed_bal) =
              if let Some((output, senders)) = cached_execution {
                  tracing::info!(
-@@ -824,14 +833,18 @@ where
+@@ -834,14 +843,18 @@ where
              None
          };
  
@@ -67,7 +67,7 @@ index 632317059..b43a07dc3 100644
              return Err(InsertBlockError::new(block.into_sealed_block(), cached_refusal(e)).into())
          }
  
-@@ -852,6 +865,8 @@ where
+@@ -862,6 +875,8 @@ where
              )
          });
  
@@ -76,7 +76,7 @@ index 632317059..b43a07dc3 100644
          let root_start = Instant::now();
          let root_outcome = match state_root_job.finish(&block, output.clone(), &hashed_state) {
              Ok(outcome) => outcome,
-@@ -864,6 +879,10 @@ where
+@@ -874,6 +889,10 @@ where
              }
          };
          let root_elapsed = root_start.elapsed();
@@ -87,7 +87,7 @@ index 632317059..b43a07dc3 100644
  
          info!(
              target: "engine::tree::payload_validator",
-@@ -963,6 +982,8 @@ where
+@@ -973,6 +992,8 @@ where
          let executed_block = self
              .spawn_deferred_trie_task(Arc::new(block), output, hashed_state, trie_output)
              .with_bal(bal);
@@ -97,10 +97,10 @@ index 632317059..b43a07dc3 100644
      }
  
 diff --git a/crates/node/builder/src/launch/engine.rs b/crates/node/builder/src/launch/engine.rs
-index e9935c167..8faae37b4 100644
+index 4e0070a..cc3e5fe 100644
 --- a/crates/node/builder/src/launch/engine.rs
 +++ b/crates/node/builder/src/launch/engine.rs
-@@ -343,6 +343,8 @@ impl<B> EngineNodeLauncher<B> {
+@@ -361,6 +361,8 @@ impl<B> EngineNodeLauncher<B> {
              .into_built_payload_stream()
              .fuse();
  
@@ -109,7 +109,7 @@ index e9935c167..8faae37b4 100644
          let chainspec = ctx.chain_spec();
          let provider = ctx.blockchain_db().clone();
          let (exit, rx) = oneshot::channel();
-@@ -420,6 +422,21 @@ impl<B> EngineNodeLauncher<B> {
+@@ -438,6 +440,21 @@ impl<B> EngineNodeLauncher<B> {
                              orchestrator.handler_mut().handler_mut().on_event(EngineApiRequest::InsertExecutedBlock(executed_block).into());
                          }
                      }
@@ -132,7 +132,7 @@ index e9935c167..8faae37b4 100644
                          if let Ok(req) = shutdown_req {
                              debug!(target: "reth::cli", "received engine shutdown request");
 diff --git a/crates/node/builder/src/lib.rs b/crates/node/builder/src/lib.rs
-index 71d13e16c..f7112efe4 100644
+index 71d13e1..f7112ef 100644
 --- a/crates/node/builder/src/lib.rs
 +++ b/crates/node/builder/src/lib.rs
 @@ -41,6 +41,9 @@ mod txpool_prewarm;
@@ -147,7 +147,7 @@ index 71d13e16c..f7112efe4 100644
  pub mod setup;
 diff --git a/crates/node/builder/src/n42_executed.rs b/crates/node/builder/src/n42_executed.rs
 new file mode 100644
-index 000000000..83d4cec96
+index 0000000..83d4cec
 --- /dev/null
 +++ b/crates/node/builder/src/n42_executed.rs
 @@ -0,0 +1,52 @@

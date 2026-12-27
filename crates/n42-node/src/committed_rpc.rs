@@ -41,6 +41,7 @@
 //! one whose start-up decided to pass through, serves reth's answers
 //! unchanged.
 
+use crate::inner_rpc::{call, subscribe};
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use jsonrpsee::{
@@ -828,9 +829,16 @@ fn clamp_range_at(filter: &mut Map<String, Value>, tags: &Tags) -> Range {
     }
 }
 
-/// The `latest` a batch's calls share.
-#[derive(Clone, Copy, Debug)]
-struct PinnedLatest(Latest);
+tokio::task_local! {
+    /// The `latest` a batch's calls share.
+    static PINNED: Option<Latest>;
+}
+
+/// `call` with the batch's `latest` of the current task, for a call that
+/// runs on a task of its own.
+pub(crate) fn with_pinned_latest<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    PINNED.scope(PINNED.try_get().ok().flatten(), call)
+}
 
 /// Reads `latest` once per batch, for every call in it.
 #[derive(Clone, Debug, Default)]
@@ -863,43 +871,22 @@ pub struct CommittedPin<S> {
 
 impl<S> RpcServiceT for CommittedPin<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
+    S: RpcServiceT + Send + Sync + Clone + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-
-    fn call<'a>(
-        &self,
-        request: Request<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.call(request)
     }
 
-    fn batch<'a>(
-        &self,
-        mut batch: Batch<'a>,
-    ) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
-        if self.tip.is_attached() {
-            let pinned = PinnedLatest(self.tip.resolve_latest());
-            for entry in batch.iter_mut().flatten() {
-                entry.extensions_mut().insert(pinned);
-            }
-        }
-        self.inner.batch(batch)
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let pinned = self.tip.is_attached().then(|| self.tip.resolve_latest());
+        let inner = self.inner.clone();
+        PINNED.scope(pinned, async move { inner.batch(batch).await })
     }
 
     fn notification<'a>(
         &self,
         notification: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(notification)
     }
 }
@@ -1108,9 +1095,9 @@ impl<S> CommittedLatest<S> {
         if !reads_latest(&request.method) {
             return Action::Forward(None);
         }
-        let latest = match request.extensions.get::<PinnedLatest>() {
-            Some(pinned) => pinned.0,
-            None => self.tip.resolve_latest(),
+        let latest = match PINNED.try_get() {
+            Ok(Some(pinned)) => pinned,
+            _ => self.tip.resolve_latest(),
         };
         let params = request.params.as_deref();
         let head = match latest {
@@ -1159,14 +1146,7 @@ impl<S> CommittedLatest<S> {
 
 impl<S> CommittedLatest<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
+    S: RpcServiceT + Send + Sync + Clone + 'static,
 {
     /// `eth_getLogs` with `filter` at `head`, as the request `like`.
     async fn logs(
@@ -1179,12 +1159,11 @@ where
             return response(like.id.clone(), Ok(json!([])));
         }
         let params = serde_json::value::to_raw_value(&json!([filter])).ok();
-        let mut request = Request::owned(
+        let request = Request::owned(
             "eth_getLogs".to_owned(),
             params,
             like.id.clone().into_owned(),
         );
-        request.extensions = like.extensions.clone();
         self.inner.call(request).await
     }
 
@@ -1294,23 +1273,12 @@ where
 
 impl<S> RpcServiceT for CommittedLatest<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
+    S: RpcServiceT + Send + Sync + Clone + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-
     fn call<'a>(
         &self,
         mut request: Request<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         let action = self.action(&request);
         let service = self.clone();
         async move {
@@ -1339,7 +1307,7 @@ where
         }
     }
 
-    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let service = self.clone();
         async move {
             let touched = batch.iter().any(|entry| {
@@ -1365,14 +1333,14 @@ where
                         MethodResponse::error(id, error)
                     }
                 };
-                if let Err(too_large) = builder.append(response) {
+                if let Err(too_large) = builder.append(response.buffer().await) {
                     return too_large;
                 }
             }
             if builder.is_empty() && got_notification {
                 MethodResponse::notification()
             } else {
-                MethodResponse::from_batch(builder.finish())
+                builder.finish()
             }
         }
     }
@@ -1380,7 +1348,7 @@ where
     fn notification<'a>(
         &self,
         notification: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(notification)
     }
 }
@@ -1403,8 +1371,7 @@ enum Feed {
 impl Feed {
     async fn items_at(&self, eth: &Methods, number: u64) -> Result<Vec<Value>, String> {
         match self {
-            Self::Heads => eth
-                .call::<_, Option<Value>>("eth_getHeaderByNumber", [quantity(number)])
+            Self::Heads => call::<Option<Value>>(eth, "eth_getHeaderByNumber", [quantity(number)])
                 .await
                 .map_err(|error| error.to_string())?
                 .map(|header| vec![header])
@@ -1413,7 +1380,7 @@ impl Feed {
                 let mut filter = criteria.clone();
                 filter.insert("fromBlock".into(), quantity(number));
                 filter.insert("toBlock".into(), quantity(number));
-                eth.call::<_, Vec<Value>>("eth_getLogs", [Value::Object(filter)])
+                call(eth, "eth_getLogs", [filter])
                     .await
                     .map_err(|error| error.to_string())
             }
@@ -1432,7 +1399,7 @@ impl CommittedTip {
                 "eth_subscribe",
                 "eth_subscription",
                 "eth_unsubscribe",
-                move |params, pending, _, _| {
+                move |params, pending, _| {
                     let tip = tip.clone();
                     let eth = eth.clone();
                     async move {
@@ -1571,20 +1538,10 @@ async fn delegate(
     params: Vec<Value>,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionResult {
-    let mut upstream = match eth.subscribe("eth_subscribe", params, 1024).await {
+    let mut upstream = match subscribe(&eth, "eth_subscribe", params, 1024).await {
         Ok(upstream) => upstream,
-        Err(jsonrpsee::core::server::MethodsError::JsonRpc(error)) => {
-            pending.reject(error).await;
-            return Ok(());
-        }
         Err(error) => {
-            pending
-                .reject(ErrorObject::owned(
-                    jsonrpsee::types::error::INTERNAL_ERROR_CODE,
-                    error.to_string(),
-                    None::<()>,
-                ))
-                .await;
+            pending.reject(error).await;
             return Ok(());
         }
     };
@@ -1593,9 +1550,9 @@ async fn delegate(
         loop {
             let item = tokio::select! {
                 _ = sink.closed() => return,
-                item = upstream.next::<Value>() => item,
+                item = upstream.next() => item,
             };
-            let Some(Ok((item, _))) = item else {
+            let Some(item) = item else {
                 return;
             };
             let Ok(message) =

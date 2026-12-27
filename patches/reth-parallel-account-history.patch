@@ -1,5 +1,5 @@
 diff --git a/crates/storage/provider/src/providers/mod.rs b/crates/storage/provider/src/providers/mod.rs
-index 756245863..1e93bb71f 100644
+index 7562458..1e93bb7 100644
 --- a/crates/storage/provider/src/providers/mod.rs
 +++ b/crates/storage/provider/src/providers/mod.rs
 @@ -28,9 +28,9 @@ pub use consistent::ConsistentProvider;
@@ -16,7 +16,7 @@ index 756245863..1e93bb71f 100644
  
  /// Helper trait to bound [`NodeTypes`] so that combined with database they satisfy
 diff --git a/crates/storage/provider/src/providers/rocksdb/mod.rs b/crates/storage/provider/src/providers/rocksdb/mod.rs
-index 7a5c4f93e..f40520a30 100644
+index 7a5c4f9..f40520a 100644
 --- a/crates/storage/provider/src/providers/rocksdb/mod.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/mod.rs
 @@ -5,8 +5,8 @@ mod metrics;
@@ -32,7 +32,7 @@ index 7a5c4f93e..f40520a30 100644
  };
  pub(crate) use provider::{PendingRocksDBBatches, RocksDBWriteCtx};
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index 7584f15e0..b794ce357 100644
+index a9d0fef..b928c01 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
 @@ -46,6 +46,14 @@ fn synced_write_options() -> WriteOptions {
@@ -50,7 +50,7 @@ index 7584f15e0..b794ce357 100644
  /// Pending `RocksDB` batches type alias.
  pub(crate) type PendingRocksDBBatches = Arc<Mutex<Vec<WriteBatchWithTransaction<true>>>>;
  
-@@ -1572,8 +1580,12 @@ impl RocksDBProvider {
+@@ -1578,8 +1586,12 @@ impl RocksDBProvider {
          }
  
          // Write account history using proper shard append logic
@@ -65,7 +65,7 @@ index 7584f15e0..b794ce357 100644
          }
          ctx.pending_batches.lock().push(batch.into_inner());
          Ok(())
-@@ -1674,6 +1686,44 @@ impl RocksDBProvider {
+@@ -1680,6 +1692,44 @@ impl RocksDBProvider {
      }
  }
  
@@ -110,7 +110,7 @@ index 7584f15e0..b794ce357 100644
  /// A point-in-time read snapshot of the `RocksDB` database.
  ///
  /// All reads through this snapshot see a consistent view of the database at the point
-@@ -2124,6 +2174,26 @@ impl<'a> RocksDBBatch<'a> {
+@@ -2130,6 +2180,26 @@ impl<'a> RocksDBBatch<'a> {
          self.provider.get::<T>(key)
      }
  
@@ -137,7 +137,7 @@ index 7584f15e0..b794ce357 100644
      /// Appends indices to an account history shard with proper shard management.
      ///
      /// Loads the existing shard (if any), appends new indices, and rechunks into
-@@ -3954,6 +4024,46 @@ mod tests {
+@@ -4015,6 +4085,46 @@ mod tests {
          assert_eq!(sentinel_shard.len(), 1, "sentinel shard should have 1 element");
      }
  

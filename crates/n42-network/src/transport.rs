@@ -1,3 +1,6 @@
+// The code `NetworkBehaviour` derives calls on after a `!` value.
+#![allow(unreachable_code)]
+
 use alloy_primitives::B256;
 use libp2p::gossipsub::{self, PeerScoreParams, PeerScoreThresholds, TopicScoreParams};
 use libp2p::identity::Keypair;

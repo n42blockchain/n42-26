@@ -123,7 +123,6 @@ impl RealEl {
                 10,
                 config.invalid_header_hit_eviction_threshold(),
                 genesis.num_hash(),
-                reth_engine_tree::engine::EngineApiKind::Ethereum,
                 overlay.clone(),
             );
             let canonical = provider.canonical_in_memory_state();

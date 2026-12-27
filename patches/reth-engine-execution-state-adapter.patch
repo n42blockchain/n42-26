@@ -1,9 +1,9 @@
 diff --git a/crates/engine/tree/src/tree/payload_processor/prewarm.rs b/crates/engine/tree/src/tree/payload_processor/prewarm.rs
-index 14c554d8d..efc1d33f5 100644
+index 80c7772..fdf3ba7 100644
 --- a/crates/engine/tree/src/tree/payload_processor/prewarm.rs
 +++ b/crates/engine/tree/src/tree/payload_processor/prewarm.rs
-@@ -38,9 +38,8 @@ use reth_metrics::Metrics;
- use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+@@ -44,9 +44,8 @@ use reth_metrics::Metrics;
+ use reth_primitives_traits::NodePrimitives;
  use reth_provider::{
      BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
 -    DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, HistoryReader,
@@ -14,7 +14,7 @@ index 14c554d8d..efc1d33f5 100644
  };
  use reth_storage_overlay::OverlayStateProviderFactory;
  use reth_tasks::{Runtime, WorkerStatefulPool};
-@@ -618,9 +617,7 @@ where
+@@ -619,9 +618,7 @@ where
              let caches = saved_cache.cache().clone();
              let state_provider_factory = ctx.provider.clone();
              let build = Arc::new(move || {
@@ -25,7 +25,7 @@ index 14c554d8d..efc1d33f5 100644
              });
  
              pool.begin_block(build, caches, ctx.env.txpool_snapshot.clone());
-@@ -785,8 +782,8 @@ where
+@@ -786,8 +783,8 @@ where
      /// Creates a per-thread EVM for prewarming.
      #[instrument(level = "debug", target = "engine::tree::payload_processor::prewarm", skip_all)]
      fn evm_for_ctx(&self) -> PrewarmEvmState<Evm> {
@@ -36,7 +36,7 @@ index 14c554d8d..efc1d33f5 100644
              Err(err) => {
                  trace!(
                      target: "engine::tree::payload_processor::prewarm",
-@@ -907,8 +904,8 @@ where
+@@ -908,8 +905,8 @@ where
                  )
                  .entered();
  
@@ -47,7 +47,7 @@ index 14c554d8d..efc1d33f5 100644
                      Err(err) => {
                          warn!(
                              target: "engine::tree::payload_processor::prewarm",
-@@ -927,7 +924,7 @@ where
+@@ -928,7 +925,7 @@ where
                                      .with_txpool_snapshot(self.env.txpool_snapshot.clone()),
                              )
                          }
@@ -57,10 +57,10 @@ index 14c554d8d..efc1d33f5 100644
                  *provider = Some(boxed);
              }
 diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
-index b43a07dc3..89cee27cf 100644
+index e998bc9..a86d466 100644
 --- a/crates/engine/tree/src/tree/payload_validator.rs
 +++ b/crates/engine/tree/src/tree/payload_validator.rs
-@@ -155,7 +155,7 @@ use reth_primitives_traits::{
+@@ -161,7 +161,7 @@ use reth_primitives_traits::{
  use reth_provider::{
      BlockExecutionOutput, BlockReader, ChangeSetReader, DatabaseProviderFactory,
      DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, HistoryReader, ProviderError,
@@ -69,7 +69,7 @@ index b43a07dc3..89cee27cf 100644
      StorageChangeSetReader, StorageSettingsCache,
  };
  use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
-@@ -688,7 +688,7 @@ where
+@@ -692,7 +692,7 @@ where
          // The second parameter `instrument_state_provider` controls whether we should
          // instrument the state provider with metrics.
          let make_state_provider = |fill_on_miss: bool| -> ProviderResult<EvmStateProviderBox> {
@@ -79,7 +79,7 @@ index b43a07dc3..89cee27cf 100644
                  if let Some((caches, cache_metrics)) = &execution_cache {
                      let fill_mode = if fill_on_miss {
 diff --git a/crates/engine/tree/src/tree/txpool_prewarm/mod.rs b/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
-index 45c70b4ba..31a106277 100644
+index 6091730..637fc3c 100644
 --- a/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
 +++ b/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
 @@ -64,7 +64,7 @@ where
@@ -92,7 +92,7 @@ index 45c70b4ba..31a106277 100644
  {
      /// Spawns the long-lived worker, which owns its mutable read cache and starts a fresh one for
 diff --git a/crates/engine/tree/src/tree/txpool_prewarm/worker.rs b/crates/engine/tree/src/tree/txpool_prewarm/worker.rs
-index 819efa825..19410dd39 100644
+index adb45a4..0c5a197 100644
 --- a/crates/engine/tree/src/tree/txpool_prewarm/worker.rs
 +++ b/crates/engine/tree/src/tree/txpool_prewarm/worker.rs
 @@ -78,7 +78,7 @@ where
@@ -123,7 +123,7 @@ index 819efa825..19410dd39 100644
              job.evm_env.clone().with_nonce_check_disabled().with_balance_check_disabled();
          if job.results.is_none() {
 diff --git a/crates/storage/storage-api/src/n42_state.rs b/crates/storage/storage-api/src/n42_state.rs
-index e6736d5a8..9610e9e14 100644
+index e6736d5..9610e9e 100644
 --- a/crates/storage/storage-api/src/n42_state.rs
 +++ b/crates/storage/storage-api/src/n42_state.rs
 @@ -4,9 +4,10 @@
@@ -155,10 +155,10 @@ index e6736d5a8..9610e9e14 100644
 +    Ok(Box::new(wrap(hash, Box::new(inner))?.into_evm_state_provider()))
 +}
 diff --git a/crates/storage/storage-overlay/src/builder.rs b/crates/storage/storage-overlay/src/builder.rs
-index a0442dbbe..ba69409d7 100644
+index 65d439f..309f060 100644
 --- a/crates/storage/storage-overlay/src/builder.rs
 +++ b/crates/storage/storage-overlay/src/builder.rs
-@@ -219,6 +219,11 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
+@@ -233,6 +233,11 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
          }
      }
  
@@ -171,7 +171,7 @@ index a0442dbbe..ba69409d7 100644
      /// already covered by its anchor-to-parent range.
      pub(crate) const fn with_skip_overlay_for_reused_sparse_trie(
 diff --git a/crates/storage/storage-overlay/src/provider.rs b/crates/storage/storage-overlay/src/provider.rs
-index 43d6f2f6d..9978a8bfc 100644
+index c3a2b09..0205b5e 100644
 --- a/crates/storage/storage-overlay/src/provider.rs
 +++ b/crates/storage/storage-overlay/src/provider.rs
 @@ -15,7 +15,8 @@ use reth_primitives_traits::{
@@ -184,7 +184,7 @@ index 43d6f2f6d..9978a8bfc 100644
      HistoryInfo, HistoryReader, PruneCheckpointReader, StageCheckpointReader, StateProofProvider,
      StateProvider, StateRootProvider, StorageChangeSetReader, StorageRootProvider,
      StorageSettingsCache,
-@@ -114,6 +115,20 @@ impl<F, N: NodePrimitives> OverlayStateProviderFactory<F, N> {
+@@ -118,6 +119,20 @@ impl<F, N: NodePrimitives> OverlayStateProviderFactory<F, N> {
          self.known_storage_roots = Arc::new(known_storage_roots);
          self
      }

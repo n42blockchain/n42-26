@@ -298,7 +298,7 @@ struct Breaks {
 }
 
 fn breaks_off(left: &AtomicUsize) {
-    let breaks = left.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+    let breaks = left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1));
     assert!(breaks.is_err(), "the check breaks off");
 }
 

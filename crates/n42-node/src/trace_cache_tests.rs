@@ -1,7 +1,7 @@
 use super::*;
 use alloy_primitives::{Address, U256};
 use alloy_rpc_types_trace::geth::{
-    CallConfig, CallFrame, GethDebugTracerConfig, GethDefaultTracingOptions,
+    CallConfig, CallFrame, GethDebugTracerConfig, GethDefaultTracingOptions, GethTrace,
 };
 use std::sync::atomic::AtomicUsize;
 
@@ -29,21 +29,21 @@ fn block_hash(b: usize) -> B256 {
     B256::from(U256::from(b + 1))
 }
 
-fn frame(b: usize, i: usize) -> GethTrace {
-    GethTrace::CallTracer(CallFrame {
+fn frame(b: usize, i: usize) -> DebugTrace {
+    DebugTrace::Geth(GethTrace::CallTracer(CallFrame {
         from: Address::ZERO,
         // Wrapping: the fallback decodes an unknown hash into huge b and i.
         value: Some(U256::from(b.wrapping_mul(1000).wrapping_add(i))),
         typ: "CALL".into(),
         ..Default::default()
-    })
+    }))
 }
 
 fn frame_json(b: usize, i: usize) -> String {
     serde_json::to_string(&frame(b, i)).unwrap()
 }
 
-fn block_result(b: usize, n: usize) -> Vec<TraceResult> {
+fn block_result(b: usize, n: usize) -> Vec<BlockTrace> {
     (0..n)
         .map(|i| TraceResult::Success {
             result: frame(b, i),
@@ -447,7 +447,7 @@ async fn zero_bytes_turns_it_off() {
 
 #[test]
 fn cached_answers_are_the_bytes_reth_serializes() {
-    let results: Vec<TraceResult> = vec![
+    let results: Vec<BlockTrace> = vec![
         TraceResult::Success {
             result: frame(3, 0),
             tx_hash: Some(tx_hash(3, 0)),
@@ -520,7 +520,7 @@ async fn the_rpc_methods_take_optional_options() {
     );
     let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
     assert_eq!(
-        response.get(),
+        response.as_str(),
         format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#,
             frame_json(0, 3)
@@ -532,7 +532,7 @@ async fn the_rpc_methods_take_optional_options() {
         tx_hash(0, 4)
     );
     let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-    let value: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(response.as_str()).unwrap();
     assert!(value.get("result").is_some(), "{value}");
     assert_eq!(
         f.tx_calls.load(Ordering::SeqCst),
@@ -542,7 +542,7 @@ async fn the_rpc_methods_take_optional_options() {
     let request = r#"{"jsonrpc":"2.0","id":3,"method":"debug_traceBlockByNumber","params":["0x0",{"tracer":"callTracer"}]}"#;
     let (response, _) = module.raw_json_request(request, 1).await.unwrap();
     assert_eq!(
-        response.get(),
+        response.as_str(),
         format!(
             r#"{{"jsonrpc":"2.0","id":3,"result":{}}}"#,
             serde_json::to_string(&block_result(0, 10)).unwrap()

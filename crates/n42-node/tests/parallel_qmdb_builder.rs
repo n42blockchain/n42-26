@@ -1,4 +1,7 @@
 //! Ethereum profile control; isolated process for the write-once QMDB provider registry.
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 #[path = "common/parallel_qmdb_builder.rs"]
 mod fixture;
 

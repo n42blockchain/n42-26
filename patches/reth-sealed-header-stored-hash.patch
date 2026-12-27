@@ -1,8 +1,8 @@
 diff --git a/crates/rpc/rpc/src/eth/filter.rs b/crates/rpc/rpc/src/eth/filter.rs
-index 2d4e0ece1c..4f6d64f559 100644
+index 7bd1425..5a7dfd0 100644
 --- a/crates/rpc/rpc/src/eth/filter.rs
 +++ b/crates/rpc/rpc/src/eth/filter.rs
-@@ -751,8 +751,12 @@ where
+@@ -912,8 +912,12 @@ where
                          next_header.parent_hash()
                      }
                      _ => {
@@ -18,10 +18,10 @@ index 2d4e0ece1c..4f6d64f559 100644
                  };
  
 diff --git a/crates/storage/provider/src/providers/consistent.rs b/crates/storage/provider/src/providers/consistent.rs
-index d1e81044ad..1cc4fe5a62 100644
+index 57ae27c..ba7dda8 100644
 --- a/crates/storage/provider/src/providers/consistent.rs
 +++ b/crates/storage/provider/src/providers/consistent.rs
-@@ -1078,13 +1078,11 @@ impl<N: ProviderNodeTypes> BlockReaderIdExt for ConsistentProvider<N> {
+@@ -1292,13 +1292,11 @@ impl<N: ProviderNodeTypes> BlockReaderIdExt for ConsistentProvider<N> {
                  Ok(self.canonical_in_memory_state.get_finalized_header())
              }
              BlockNumberOrTag::Safe => Ok(self.canonical_in_memory_state.get_safe_header()),
@@ -39,7 +39,7 @@ index d1e81044ad..1cc4fe5a62 100644
          }
      }
  
-@@ -1628,6 +1626,80 @@ mod tests {
+@@ -1718,6 +1716,80 @@ mod tests {
          Ok(())
      }
  

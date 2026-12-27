@@ -1,8 +1,8 @@
 diff --git a/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs b/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
-index e65034954e..db9ede9ccc 100644
+index 6089ce7..e265655 100644
 --- a/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
 +++ b/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
-@@ -22,6 +22,7 @@ pub trait EthSubscriptions:
+@@ -24,6 +24,7 @@ pub trait EthSubscriptions:
          filter: Filter,
      ) -> impl futures::Stream<Item = RpcLog<Self::NetworkTypes>> + Send + Unpin {
          let converter = self.converter();
@@ -10,7 +10,7 @@ index e65034954e..db9ede9ccc 100644
          self.provider().canonical_state_stream().flat_map(move |canon_state| {
              let reverted_chains = canon_state.reverted();
              let committed_chain = canon_state.committed();
-@@ -33,8 +34,19 @@ pub trait EthSubscriptions:
+@@ -35,8 +36,19 @@ pub trait EthSubscriptions:
                  .map(|(block, receipts)| (block, receipts, false));
              let mut all_logs = Vec::new();
  
@@ -32,7 +32,7 @@ index e65034954e..db9ede9ccc 100644
                      converter,
                      &filter,
                      block.sealed_header(),
-@@ -43,6 +55,7 @@ pub trait EthSubscriptions:
+@@ -45,6 +57,7 @@ pub trait EthSubscriptions:
                          .zip(receipts.iter())
                          .map(|(tx, receipt)| (*tx.tx_hash(), receipt)),
                      removed,
@@ -41,7 +41,7 @@ index e65034954e..db9ede9ccc 100644
                  match result {
                      Ok(logs) => all_logs.extend(logs),
 diff --git a/crates/rpc/rpc-eth-types/src/logs_utils.rs b/crates/rpc/rpc-eth-types/src/logs_utils.rs
-index 062c7a0db9..083680ff23 100644
+index 0cf9acc..f7fb5bc 100644
 --- a/crates/rpc/rpc-eth-types/src/logs_utils.rs
 +++ b/crates/rpc/rpc-eth-types/src/logs_utils.rs
 @@ -4,7 +4,7 @@
@@ -95,10 +95,10 @@ index 062c7a0db9..083680ff23 100644
      }
  
 diff --git a/crates/rpc/rpc-eth-types/src/settings.rs b/crates/rpc/rpc-eth-types/src/settings.rs
-index 48cfc67408..15dba0b157 100644
+index 0b1fdd5..b9d58de 100644
 --- a/crates/rpc/rpc-eth-types/src/settings.rs
 +++ b/crates/rpc/rpc-eth-types/src/settings.rs
-@@ -41,6 +41,11 @@ pub struct EthApiSettings {
+@@ -46,6 +46,11 @@ pub struct EthApiSettings {
      pub evm_memory_limit: u64,
      /// Whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format when Osaka is active.
      pub force_blob_sidecar_upcasting: bool,
@@ -110,19 +110,19 @@ index 48cfc67408..15dba0b157 100644
  }
  
  impl Default for EthApiSettings {
-@@ -59,6 +64,7 @@ impl Default for EthApiSettings {
+@@ -66,6 +71,7 @@ impl Default for EthApiSettings {
              send_raw_transaction_sync_timeout: RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
-             evm_memory_limit: (1 << 32) - 1,
+             evm_memory_limit: 100 * 1024 * 1024,
              force_blob_sidecar_upcasting: false,
 +            deferred_logs_bloom: false,
          }
      }
  }
 diff --git a/crates/rpc/rpc/src/eth/builder.rs b/crates/rpc/rpc/src/eth/builder.rs
-index 17c7865727..7198ccdfbb 100644
+index f9b9aea..58dc4b1 100644
 --- a/crates/rpc/rpc/src/eth/builder.rs
 +++ b/crates/rpc/rpc/src/eth/builder.rs
-@@ -52,6 +52,7 @@ pub struct EthApiBuilder<N: RpcNodeCore, Rpc, NextEnv = ()> {
+@@ -55,6 +55,7 @@ pub struct EthApiBuilder<N: RpcNodeCore, Rpc, NextEnv = ()> {
      send_raw_transaction_sync_timeout: Duration,
      evm_memory_limit: u64,
      force_blob_sidecar_upcasting: bool,
@@ -130,7 +130,7 @@ index 17c7865727..7198ccdfbb 100644
  }
  
  impl<Provider, Pool, Network, EvmConfig, ChainSpec>
-@@ -107,6 +108,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
+@@ -112,6 +113,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -138,7 +138,7 @@ index 17c7865727..7198ccdfbb 100644
          } = self;
          EthApiBuilder {
              components,
-@@ -132,6 +134,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
+@@ -139,6 +141,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -146,15 +146,15 @@ index 17c7865727..7198ccdfbb 100644
          }
      }
  }
-@@ -168,6 +171,7 @@ where
+@@ -177,6 +180,7 @@ where
              send_raw_transaction_sync_timeout: Duration::from_secs(30),
-             evm_memory_limit: (1 << 32) - 1,
+             evm_memory_limit: 100 * 1024 * 1024,
              force_blob_sidecar_upcasting: false,
 +            deferred_logs_bloom: false,
          }
      }
  }
-@@ -211,6 +215,7 @@ where
+@@ -222,6 +226,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -162,7 +162,7 @@ index 17c7865727..7198ccdfbb 100644
          } = self;
          EthApiBuilder {
              components,
-@@ -236,6 +241,7 @@ where
+@@ -249,6 +254,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -170,7 +170,7 @@ index 17c7865727..7198ccdfbb 100644
          }
      }
  
-@@ -268,6 +274,7 @@ where
+@@ -283,6 +289,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -178,7 +178,7 @@ index 17c7865727..7198ccdfbb 100644
          } = self;
          EthApiBuilder {
              components,
-@@ -293,6 +300,7 @@ where
+@@ -310,6 +317,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -186,7 +186,7 @@ index 17c7865727..7198ccdfbb 100644
          }
      }
  
-@@ -548,6 +556,7 @@ where
+@@ -580,6 +588,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -194,7 +194,7 @@ index 17c7865727..7198ccdfbb 100644
          } = self;
  
          let provider = components.provider().clone();
-@@ -589,6 +598,7 @@ where
+@@ -624,6 +633,7 @@ where
              send_raw_transaction_sync_timeout,
              evm_memory_limit,
              force_blob_sidecar_upcasting,
@@ -202,7 +202,7 @@ index 17c7865727..7198ccdfbb 100644
          };
  
          EthApiInner::new(
-@@ -644,4 +654,11 @@ where
+@@ -679,4 +689,11 @@ where
          self.force_blob_sidecar_upcasting = force;
          self
      }
@@ -215,10 +215,10 @@ index 17c7865727..7198ccdfbb 100644
 +    }
  }
 diff --git a/crates/rpc/rpc/src/eth/core.rs b/crates/rpc/rpc/src/eth/core.rs
-index 2ae74440b9..b045adf6a6 100644
+index fee9eaf..5134a10 100644
 --- a/crates/rpc/rpc/src/eth/core.rs
 +++ b/crates/rpc/rpc/src/eth/core.rs
-@@ -775,6 +775,7 @@ mod tests {
+@@ -791,6 +791,7 @@ mod tests {
              );
              assert_eq!(actual.evm_memory_limit, expected.evm_memory_limit);
              assert_eq!(actual.force_blob_sidecar_upcasting, expected.force_blob_sidecar_upcasting);
@@ -226,7 +226,7 @@ index 2ae74440b9..b045adf6a6 100644
              assert_eq!(
                  actual.sender_recovery_cache.is_some(),
                  expected.sender_recovery_cache.is_some()
-@@ -798,6 +799,7 @@ mod tests {
+@@ -816,6 +817,7 @@ mod tests {
              send_raw_transaction_sync_timeout: Duration::from_secs(9),
              evm_memory_limit: 1 << 20,
              force_blob_sidecar_upcasting: true,
@@ -234,7 +234,7 @@ index 2ae74440b9..b045adf6a6 100644
          };
          let api = EthApiBuilder::new(
              MockEthProvider::default(),
-@@ -821,6 +823,7 @@ mod tests {
+@@ -841,6 +843,7 @@ mod tests {
          .send_raw_transaction_sync_timeout(expected.send_raw_transaction_sync_timeout)
          .evm_memory_limit(expected.evm_memory_limit)
          .force_blob_sidecar_upcasting(expected.force_blob_sidecar_upcasting)
@@ -243,29 +243,28 @@ index 2ae74440b9..b045adf6a6 100644
  
          assert_settings(settings(&api), &expected);
 diff --git a/crates/rpc/rpc/src/eth/filter.rs b/crates/rpc/rpc/src/eth/filter.rs
-index 4f6d64f559..7a0a0ac870 100644
+index 5a7dfd0..b365c5d 100644
 --- a/crates/rpc/rpc/src/eth/filter.rs
 +++ b/crates/rpc/rpc/src/eth/filter.rs
-@@ -527,7 +527,17 @@ where
-                     .into());
-                 }
- 
--                if !filter.matches_bloom(header.logs_bloom()) {
-+                let bloom = if self.eth_api.eth_api_settings().deferred_logs_bloom {
-+                    // N42 Profile 1: block N's bloom is in header N+1, if that is N's canonical
-+                    // child; otherwise N is read without a bloom gate.
-+                    self.provider()
-+                        .header_by_number(header.number() + 1)?
-+                        .filter(|next| next.parent_hash() == header.hash())
-+                        .map(|next| next.logs_bloom())
-+                } else {
-+                    Some(header.logs_bloom())
-+                };
-+                if bloom.is_some_and(|bloom| !filter.matches_bloom(bloom)) {
-                     return Ok(Vec::new())
-                 }
- 
-@@ -722,6 +732,8 @@ where
+@@ -639,7 +639,7 @@ where
+                 // the receipts, which the cache reads on its own blocking tasks.
+                 if let Some(block) = maybe_block {
+                     let header = block.clone_sealed_header();
+-                    if !Self::block_logs_may_match(self.provider(), &filter, &header)? {
++                    if !Self::block_logs_may_match(&self.eth_api, &filter, &header)? {
+                         return Ok(Vec::new())
+                     }
+                     let receipts = match receipts {
+@@ -673,7 +673,7 @@ where
+                     let header = provider
+                         .sealed_header_by_hash(block_hash)?
+                         .ok_or(ProviderError::HeaderNotFound(block_hash.into()))?;
+-                    if !Self::block_logs_may_match(provider, &filter, &header)? {
++                    if !Self::block_logs_may_match(&eth_api, &filter, &header)? {
+                         return Ok(Vec::new())
+                     }
+                     let receipts = match receipts {
+@@ -883,6 +883,8 @@ where
  
          // get current chain tip to determine processing mode
          let chain_tip = self.provider().best_block_number()?;
@@ -274,7 +273,7 @@ index 4f6d64f559..7a0a0ac870 100644
  
          // Scan the range window by window so that receipts are fetched while headers are still
          // being read: the log limit can end the query after the first window, memory is bounded by
-@@ -734,23 +746,38 @@ where
+@@ -895,23 +897,38 @@ where
  
              // collect the headers of this window that match the bloom filter
              let mut matching_headers = Vec::new();
@@ -320,9 +319,41 @@ index 4f6d64f559..7a0a0ac870 100644
                          // Headers not consecutive or last header: read the stored hash. On N42
                          // Profile 1 the canonical hash is not keccak(rlp(stored header)).
                          match self.provider().block_hash(current_number)? {
-@@ -2308,4 +2335,196 @@ mod tests {
-             .unwrap();
-         assert!(logs.is_empty());
+@@ -1110,10 +1127,11 @@ where
+     ///
+     /// Returns an error if the history of the block has expired (EIP-4444).
+     fn block_logs_may_match(
+-        provider: &Eth::Provider,
++        eth_api: &Eth,
+         filter: &Filter,
+         header: &SealedHeader<<Eth::Provider as HeaderProvider>::Header>,
+     ) -> Result<bool, EthFilterError> {
++        let provider = eth_api.provider();
+         let earliest_block = provider.earliest_block_number()?;
+         if header.number() < earliest_block {
+             return Err(EthApiError::PrunedHistoryUnavailable {
+@@ -1123,7 +1141,17 @@ where
+             .into());
+         }
+ 
+-        Ok(filter.matches_bloom(header.logs_bloom()))
++        let bloom = if eth_api.eth_api_settings().deferred_logs_bloom {
++            // N42 Profile 1: block N's bloom is in header N+1, if that is N's canonical
++            // child; otherwise N is read without a bloom gate.
++            provider
++                .header_by_number(header.number() + 1)?
++                .filter(|next| next.parent_hash() == header.hash())
++                .map(|next| next.logs_bloom())
++        } else {
++            Some(header.logs_bloom())
++        };
++        Ok(bloom.is_none_or(|bloom| filter.matches_bloom(bloom)))
+     }
+ 
+     /// Returns the error for a block whose receipts cannot be read although its header was found.
+@@ -4211,4 +4239,196 @@ mod tests {
+             }
+         }
      }
 +
 +    /// N42 Profile 1: header N carries block N-1's logs bloom. `logs` lists the emitters of each

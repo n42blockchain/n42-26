@@ -16,6 +16,9 @@
 //! node's result for the parent and files the block's own again, which must
 //! be the same result the leader filed.
 
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 use alloy_consensus::{BlockBody, EMPTY_OMMER_ROOT_HASH, Header, proofs};
 use alloy_eips::{
     eip2718::Decodable2718,
@@ -284,10 +287,10 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
 
     // reth's database: the genesis header under its Profile-1 hash and the
     // alloc as state.
-    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
     assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
     let overlay = factory.overlay_manager().clone();
-    let provider = BlockchainProvider::new(factory.clone())?;
+    let (provider, writer) = writable_chain::provider_and_writer(&factory, writer)?;
 
     // QMDB: the genesis tree, as the node's root store starts.
     let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
@@ -316,7 +319,6 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         // The provider's own in-memory canonical chain, which a forkchoice
@@ -475,11 +477,12 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
             );
             // What the engine tree does with a valid block, then with a
             // forkchoice update to it: the block becomes the canonical head.
-            overlay.insert_block(checked.executed_block.clone());
-            canonical.update_chain(NewCanonicalChain::Commit {
+            writer
+                .borrow_mut()
+                .insert_executed(checked.executed_block.clone());
+            writer.borrow_mut().update_chain(NewCanonicalChain::Commit {
                 new: vec![checked.executed_block.clone()],
             });
-            canonical.set_canonical_head(block.clone_sealed_header());
             assert_eq!(canonical.get_canonical_head().hash(), hash);
             assert_eq!(provider.block_hash(block.header().number)?, Some(hash));
             assert_eq!(
@@ -491,9 +494,9 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
         }
 
         // Persistence writes the canonical chain to the database.
-        let writer = factory.provider_rw()?;
-        writer.save_blocks(&SaveBlocksInput::new(executed.clone(), 0, 0, 3, 3))?;
-        writer.commit()?;
+        let database = factory.provider_rw()?;
+        database.save_blocks(&SaveBlocksInput::new(executed.clone(), 0, 0, 3, 3))?;
+        database.commit()?;
         let reader = factory.provider()?;
         assert_eq!(reader.last_block_number()?, 3);
         for block in &executed {
@@ -511,9 +514,13 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
         // Blocks 1 and 2 are served from the database, block 3 from the
         // in-memory chain; safe is block 2 and finalized block 1.
         let block = |number: usize| executed[number - 1].recovered_block();
-        canonical.remove_persisted_blocks(block(2).num_hash());
-        canonical.set_safe(block(2).clone_sealed_header());
-        canonical.set_finalized(block(1).clone_sealed_header());
+        writer
+            .borrow_mut()
+            .on_blocks_persisted(block(2).num_hash(), block(2).num_hash(), None);
+        writer.borrow_mut().set_safe(block(2).clone_sealed_header());
+        writer
+            .borrow_mut()
+            .set_finalized(block(1).clone_sealed_header());
         assert!(canonical.state_by_number(2).is_none());
         assert!(canonical.state_by_number(3).is_some());
         Ok(std::iter::once(genesis_hash)
@@ -611,14 +618,9 @@ where
             "trace_call" => vec![request.clone(), json!(["trace"]), id.clone()],
             _ => vec![request.clone(), id.clone()],
         };
-        let mut params = jsonrpsee::core::params::ArrayParams::new();
-        for value in values {
-            params.insert(value).expect("a JSON parameter");
-        }
         let module = &module;
         async move {
-            module
-                .call::<_, Value>(method, params)
+            n42_node::inner_rpc::call::<Value>(module, method, values)
                 .await
                 .unwrap_or_else(|e| panic!("{method} at {id}: {e}"))
         }
@@ -653,11 +655,8 @@ where
     // the next header's parent hash (before the fix: "pruned history
     // unavailable").
     for (from, to) in [(0, head), (1, 2)] {
-        let logs: Value = module
-            .call(
-                "eth_getLogs",
-                [json!({ "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}") })],
-            )
+        let range = json!({ "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}") });
+        let logs: Value = n42_node::inner_rpc::call(&module, "eth_getLogs", [range])
             .await
             .unwrap_or_else(|e| panic!("eth_getLogs {from}..={to}: {e}"));
         let logs = logs.as_array().expect("logs");
@@ -801,7 +800,6 @@ async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() ->
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();
@@ -946,7 +944,6 @@ async fn profile1_header_gate_runs_on_every_reth_intake_path() -> eyre::Result<(
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();
@@ -1195,7 +1192,6 @@ async fn profile1_block_import_refuses_headers_without_slot_number() -> eyre::Re
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();

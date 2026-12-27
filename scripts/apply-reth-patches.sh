@@ -5,10 +5,10 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 reth_dir=${1:-"$script_dir/../../reth"}
 patch_dir=${N42_RETH_PATCH_DIR:-"$script_dir/../patches"}
-base_revision=${N42_RETH_BASE_REVISION:-b9abbcc1b982755baa9021e6874e2e58936ca65f}
-# Historical id: 1243a618 existed only in a local git directory deleted on 2026-12-10 (devlog-281); the
-# source is now defined as upstream b9abbcc1 + the ordered patch set, checked with N42_RETH_CHECK_ONLY.
-adapted_revision=${N42_RETH_ADAPTED_REVISION:-1243a6182c7b2a8d348243ded180e44c4ffa6589}
+base_revision=${N42_RETH_BASE_REVISION:-749867fecaafa39bdc1b176976df0cee2c8f8f37}
+# The local commits the patches were made from; the source is defined as upstream + the ordered patch
+# set, checked with N42_RETH_CHECK_ONLY.
+adapted_revision=${N42_RETH_ADAPTED_REVISION:-a77ad22b6fb8f884ec053190708ce4424ec21aa1}
 current_revision=$(git -C "$reth_dir" rev-parse HEAD 2>/dev/null || true)
 if [[ "$current_revision" != "$base_revision" && "$current_revision" != "$adapted_revision" ]]; then
     echo "Reth checkout must be exactly pinned base $base_revision or adapted revision $adapted_revision." >&2

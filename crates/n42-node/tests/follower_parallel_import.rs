@@ -1,6 +1,9 @@
 //! A follower's parallel import (`N42_PARALLEL_IMPORT=1`) of a native H2
 //! block over QMDB-only state, validated by the actual Engine import, with
 //! the refusal of a wrong cached output.
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 #[path = "common/parallel_qmdb_builder.rs"]
 mod fixture;
 

@@ -3994,10 +3994,8 @@ fn main() {
                 {
                     use n42_node::trace_cache::{
                         BlockRef, BlockTraceCache, LocateBlockFn, LocateTxFn, TraceBackend,
-                        TraceBlockByNumberFn, TraceBlockFn, TraceCacheConfig, TraceTxFn,
-                        TxLocation,
+                        TraceCacheConfig, TxLocation, trace_fns,
                     };
-                    use reth_rpc_api::DebugApiServer;
                     let config = TraceCacheConfig::from_env();
                     if config.max_bytes > 0 {
                         let debug = ctx.registry.debug_api();
@@ -4044,30 +4042,8 @@ fn main() {
                                 .flatten()
                             })
                         });
-                        // The server trait's handlers: boxed `Send` futures that
-                        // take the same tracing permit reth's own methods take.
-                        let api = debug.clone();
-                        let trace_block: TraceBlockFn = Arc::new(move |hash, opts| {
-                            let api = api.clone();
-                            Box::pin(async move {
-                                DebugApiServer::debug_trace_block_by_hash(&api, hash, opts).await
-                            })
-                        });
-                        let api = debug.clone();
-                        let trace_block_by_number: TraceBlockByNumberFn =
-                            Arc::new(move |block, opts| {
-                                let api = api.clone();
-                                Box::pin(async move {
-                                    DebugApiServer::debug_trace_block_by_number(&api, block, opts)
-                                        .await
-                                })
-                            });
-                        let trace_tx: TraceTxFn = Arc::new(move |hash, opts| {
-                            let api = debug.clone();
-                            Box::pin(async move {
-                                DebugApiServer::debug_trace_transaction(&api, hash, opts).await
-                            })
-                        });
+                        let (trace_block, trace_block_by_number, trace_tx) =
+                            trace_fns(debug, ctx.config().rpc.rpc_max_tracing_requests);
                         let cache = Arc::new(BlockTraceCache::new(
                             config,
                             TraceBackend {

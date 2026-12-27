@@ -117,6 +117,10 @@ impl PoolTransaction for N42PooledTransaction {
     type Consensus = N42TxEnvelope;
     type Pooled = N42PooledTxEnvelope;
 
+    fn blob_cell_availability(&self) -> Option<&BlobCellAvailability> {
+        Self::blob_cell_availability(self)
+    }
+
     fn clone_into_consensus(&self) -> Recovered<Self::Consensus> {
         self.transaction().clone()
     }
@@ -250,10 +254,6 @@ impl EthPoolTransaction for N42PooledTransaction {
         } else {
             EthBlobTransactionSidecar::None
         }
-    }
-
-    fn blob_cell_availability(&self) -> Option<&BlobCellAvailability> {
-        Self::blob_cell_availability(self)
     }
 
     fn try_into_pooled_eip4844(

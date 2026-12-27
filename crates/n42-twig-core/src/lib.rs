@@ -558,8 +558,8 @@ impl TwigTree {
                         twig.recompute(&mut fold_scratch);
                     } else {
                         fold_locals.clear();
-                        for k in i..j {
-                            fold_locals.push((self.touched[k] % TWIG_SIZE as u64) as usize);
+                        for sn in &self.touched[i..j] {
+                            fold_locals.push((sn % TWIG_SIZE as u64) as usize);
                         }
                         twig.fold_batch(&fold_locals, &mut fold_scratch);
                     }

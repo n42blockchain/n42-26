@@ -1,5 +1,8 @@
 //! Native H2 header/wire/payload-validator path through the actual Engine import.
 //! This is execution integration, not a connected four-validator consensus test.
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 #[path = "common/parallel_qmdb_builder.rs"]
 mod fixture;
 

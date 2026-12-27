@@ -1,8 +1,8 @@
 diff --git a/crates/storage/nippy-jar/src/lib.rs b/crates/storage/nippy-jar/src/lib.rs
-index ee78a62..39a6858 100644
+index 57c7b46..d9c3274 100644
 --- a/crates/storage/nippy-jar/src/lib.rs
 +++ b/crates/storage/nippy-jar/src/lib.rs
-@@ -1265,6 +1265,108 @@ mod tests {
+@@ -1311,6 +1311,108 @@ mod tests {
          assert!(cursor.row_by_number(rows).unwrap().is_none());
      }
  
@@ -112,27 +112,18 @@ index ee78a62..39a6858 100644
      fn test_zstd_013_compatibility() {
          // These jars and the dictionary-compressed block were written with zstd 0.13.3.
 diff --git a/crates/storage/nippy-jar/src/writer.rs b/crates/storage/nippy-jar/src/writer.rs
-index 2d280e1..7ad6293 100644
+index 3c1bda8..f846154 100644
 --- a/crates/storage/nippy-jar/src/writer.rs
 +++ b/crates/storage/nippy-jar/src/writer.rs
-@@ -58,7 +58,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
-     /// It will **always** attempt to heal any inconsistent state when called.
-     pub fn new(jar: NippyJar<H>) -> Result<Self, NippyJarError> {
-         let (data_file, offsets_file, is_created) =
--            Self::create_or_open_files(jar.data_path(), &jar.offsets_path())?;
-+            Self::create_or_open_files(jar.data_path(), &jar.offsets_path(), &jar.config_path())?;
- 
-         let (jar, data_file, offsets_file) = if is_created {
-             // Makes sure we don't have dangling data and offset files when we just created the file
-@@ -134,10 +134,27 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
-     fn create_or_open_files(
-         data: &Path,
+@@ -137,11 +137,27 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
          offsets: &Path,
-+        config: &Path,
+         config: &Path,
      ) -> Result<(File, File, bool), NippyJarError> {
--        let is_created = !data.exists() || !offsets.exists();
 +        let (has_data, has_offsets) = (data.try_exists()?, offsets.try_exists()?);
-+        let is_created = !has_data || !has_offsets;
+         // The config is written last on creation, so a missing one means an interrupted
+         // initialization that has to start over.
+-        let is_created = !data.exists() || !offsets.exists() || !config.exists();
++        let is_created = !has_data || !has_offsets || !config.try_exists()?;
 +        // First byte of the offset file is the size of one offset in bytes. The last offset should
 +        // always represent the data file len, which is 0 on creation.
 +        let mut fresh = [0; 1 + OFFSET_SIZE_BYTES as usize];
@@ -154,8 +145,8 @@ index 2d280e1..7ad6293 100644
              // File::create is write-only (no reading possible)
              File::create(data)?;
          }
-@@ -145,23 +162,14 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
-         let mut data_file = OpenOptions::new().read(true).write(true).open(data)?;
+@@ -153,7 +169,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
+         }
          data_file.seek(SeekFrom::End(0))?;
  
 -        if !offsets.exists() {
@@ -163,9 +154,11 @@ index 2d280e1..7ad6293 100644
              // File::create is write-only (no reading possible)
              File::create(offsets)?;
          }
- 
-         let mut offsets_file = OpenOptions::new().read(true).write(true).open(offsets)?;
-         if is_created {
+@@ -163,20 +179,10 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
+             data_file.set_len(0)?;
+             data_file.seek(SeekFrom::Start(0))?;
+             offsets_file.set_len(0)?;
+-
 -            let mut buf = Vec::with_capacity(1 + OFFSET_SIZE_BYTES as usize);
 -
 -            // First byte of the offset file is the size of one offset in bytes
@@ -177,14 +170,18 @@ index 2d280e1..7ad6293 100644
 -
 -            offsets_file.write_all(&buf)?;
 +            offsets_file.write_all(&fresh)?;
+             // Drop stale offsets left behind by a previous jar at the same path. Truncating after
+             // the header is written never leaves the file empty.
+-            offsets_file.set_len(buf.len() as u64)?;
++            offsets_file.set_len(fresh.len() as u64)?;
              offsets_file.seek(SeekFrom::End(0))?;
          }
  
 diff --git a/crates/storage/provider/src/providers/static_file/manager.rs b/crates/storage/provider/src/providers/static_file/manager.rs
-index 0975833..d913d15 100644
+index 6c62585..9cfb85d 100644
 --- a/crates/storage/provider/src/providers/static_file/manager.rs
 +++ b/crates/storage/provider/src/providers/static_file/manager.rs
-@@ -357,6 +357,11 @@ impl<N: NodePrimitives> StaticFileProviderInner<N> {
+@@ -361,6 +361,11 @@ impl<N: NodePrimitives> StaticFileProviderInner<N> {
          } else {
              None
          };
@@ -197,7 +194,7 @@ index 0975833..d913d15 100644
          let mut blocks_per_file = StaticFileMap::default();
          for segment in StaticFileSegment::iter() {
 diff --git a/crates/storage/provider/src/providers/static_file/mod.rs b/crates/storage/provider/src/providers/static_file/mod.rs
-index 2b97a85..0992ded 100644
+index e354f87..945ef75 100644
 --- a/crates/storage/provider/src/providers/static_file/mod.rs
 +++ b/crates/storage/provider/src/providers/static_file/mod.rs
 @@ -15,6 +15,11 @@ mod metrics;
@@ -214,10 +211,10 @@ index 2b97a85..0992ded 100644
  use reth_storage_errors::provider::{ProviderError, ProviderResult};
 diff --git a/crates/storage/provider/src/providers/static_file/n42_unfinished.rs b/crates/storage/provider/src/providers/static_file/n42_unfinished.rs
 new file mode 100644
-index 0000000..8d2c3e2
+index 0000000..cba3294
 --- /dev/null
 +++ b/crates/storage/provider/src/providers/static_file/n42_unfinished.rs
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,74 @@
 +// Copyright (c) 2017-2025 N42 Contributors
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +
@@ -234,7 +231,7 @@ index 0000000..8d2c3e2
 +
 +/// Renames the last data file of a segment to `<name>.aside`, with its `.off`,
 +/// if it has no `.conf` and no row; the next block makes it anew. Any other
-+/// file without a `.conf` stays, and loading it is refused as before.
++/// file without a `.conf` is refused: loading would pass over it, and the writer would empty it.
 +///
 +/// Files over blocks without a row are empty too. For change sets the `.csoff`
 +/// still tells of the blocks, and the file stays; for the other segments the
@@ -263,13 +260,19 @@ index 0000000..8d2c3e2
 +            }
 +        }
 +        let offsets = data.with_extension("off");
++        if unfinished.is_empty() {
++            continue
++        }
 +        if unfinished != [data] ||
 +            len(data)? > 0 ||
 +            len(&offsets)? > FRESH_OFFSETS_LEN ||
 +            // Made only after the `.conf`: the file was finished once.
 +            len(&data.with_extension("csoff"))? > 0
 +        {
-+            continue
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!("static files without a .conf, which may hold rows: {unfinished:?}"),
++            ))
 +        }
 +        warn!(target: "providers::static_file", file = %data.display(), "Setting aside an empty static file without a .conf, left by a kill or a full disk");
 +        // The data file last: as long as it is there, the next start does this again.

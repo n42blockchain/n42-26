@@ -778,7 +778,7 @@ async fn a_sender_that_never_stops_does_not_delay_the_end() {
     .await;
     let (mut sender, mut peer) = (joined(&target).await, joined(&target).await);
     let sending = async {
-        for n in 0u64.. {
+        for n in 0u64..=u64::MAX {
             // A new view each time: near, far.
             let near = timeout_of(1 + (n % 3) as u8, 22 + n % 48, vote_qc(1 + n % 4));
             send_if_new(&mut sender, &wire(&near));

@@ -1,5 +1,5 @@
 diff --git a/crates/storage/provider/src/providers/mod.rs b/crates/storage/provider/src/providers/mod.rs
-index 1e93bb71f..0587f2760 100644
+index 1e93bb7..0587f27 100644
 --- a/crates/storage/provider/src/providers/mod.rs
 +++ b/crates/storage/provider/src/providers/mod.rs
 @@ -29,8 +29,8 @@ pub(crate) mod rocksdb;
@@ -14,7 +14,7 @@ index 1e93bb71f..0587f2760 100644
  
  /// Helper trait to bound [`NodeTypes`] so that combined with database they satisfy
 diff --git a/crates/storage/provider/src/providers/rocksdb/mod.rs b/crates/storage/provider/src/providers/rocksdb/mod.rs
-index f40520a30..65210c55b 100644
+index f40520a..65210c5 100644
 --- a/crates/storage/provider/src/providers/rocksdb/mod.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/mod.rs
 @@ -6,7 +6,7 @@ mod provider;
@@ -28,7 +28,7 @@ index f40520a30..65210c55b 100644
  };
  pub(crate) use provider::{PendingRocksDBBatches, RocksDBWriteCtx};
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index f0d5b50fb..f8cbbf090 100644
+index b279363..2d9523c 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
 @@ -110,6 +110,16 @@ pub struct RocksDBTableStats {
@@ -283,7 +283,7 @@ index f0d5b50fb..f8cbbf090 100644
      /// Returns database-level statistics including per-table stats and WAL size.
      fn db_stats(&self) -> RocksDBStats {
          RocksDBStats { tables: self.table_stats(), wal_size_bytes: self.wal_size_bytes() }
-@@ -1195,6 +1333,12 @@ impl RocksDBProvider {
+@@ -1201,6 +1339,12 @@ impl RocksDBProvider {
          self.0.table_stats()
      }
  
@@ -296,7 +296,7 @@ index f0d5b50fb..f8cbbf090 100644
      /// Returns the total size of WAL (Write-Ahead Log) files in bytes.
      ///
      /// This scans the `RocksDB` directory for `.log` files and sums their sizes.
-@@ -3451,6 +3595,221 @@ mod tests {
+@@ -3512,6 +3656,221 @@ mod tests {
          type Value = Vec<u8>;
      }
  
@@ -518,7 +518,7 @@ index f0d5b50fb..f8cbbf090 100644
      #[test]
      fn test_reopens_with_unknown_column_family() {
          let temp_dir = TempDir::new().unwrap();
-@@ -3627,7 +3986,12 @@ mod tests {
+@@ -3688,7 +4047,12 @@ mod tests {
      fn test_statistics_level_skips_timers() {
          let temp_dir = TempDir::new().unwrap();
          let cache = Cache::new_lru_cache(1 << 20);

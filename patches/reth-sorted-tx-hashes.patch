@@ -1,5 +1,5 @@
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index b794ce357..f0d5b50fb 100644
+index b928c01..b279363 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
 @@ -3,7 +3,7 @@ use crate::providers::{compute_history_rank, needs_prev_shard_check, HistoryInfo
@@ -51,7 +51,7 @@ index b794ce357..f0d5b50fb 100644
  /// Pending `RocksDB` batches type alias.
  pub(crate) type PendingRocksDBBatches = Arc<Mutex<Vec<WriteBatchWithTransaction<true>>>>;
  
-@@ -1491,14 +1524,22 @@ impl RocksDBProvider {
+@@ -1497,14 +1530,22 @@ impl RocksDBProvider {
              if write_tx_hash {
                  s.spawn(|_| {
                      let _guard = span.enter();
@@ -74,7 +74,7 @@ index b794ce357..f0d5b50fb 100644
                  });
              }
  
-@@ -1544,11 +1585,8 @@ impl RocksDBProvider {
+@@ -1550,11 +1591,8 @@ impl RocksDBProvider {
          ctx: &RocksDBWriteCtx,
      ) -> ProviderResult<()> {
          let mut batch = self.batch();
@@ -88,7 +88,7 @@ index b794ce357..f0d5b50fb 100644
          }
          ctx.pending_batches.lock().push(batch.into_inner());
          Ok(())
-@@ -4024,6 +4062,45 @@ mod tests {
+@@ -4085,6 +4123,45 @@ mod tests {
          assert_eq!(sentinel_shard.len(), 1, "sentinel shard should have 1 element");
      }
  

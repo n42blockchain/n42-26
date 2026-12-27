@@ -1,8 +1,8 @@
 diff --git a/crates/engine/execution-cache/src/cached_state.rs b/crates/engine/execution-cache/src/cached_state.rs
-index e913540..c07de96 100644
+index b2840a3..9e72acc 100644
 --- a/crates/engine/execution-cache/src/cached_state.rs
 +++ b/crates/engine/execution-cache/src/cached_state.rs
-@@ -919,17 +919,28 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
+@@ -914,17 +914,28 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
          }
  
          if self.should_fill_on_miss() {
@@ -35,7 +35,7 @@ index e913540..c07de96 100644
              }
          } else if let Some(code) = self.caches.0.code_cache.get(code_hash) {
              self.record_code_hit();
-@@ -1315,7 +1326,7 @@ mod tests {
+@@ -1310,7 +1321,7 @@ mod tests {
      use alloy_primitives::{map::HashMap, U256};
      use evm2::evm::AccountInfo;
      use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
@@ -44,7 +44,7 @@ index e913540..c07de96 100644
      use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, StorageSlot};
  
      #[test]
-@@ -1362,6 +1373,28 @@ mod tests {
+@@ -1357,6 +1368,28 @@ mod tests {
          assert_eq!(res.unwrap(), Some(storage_value));
      }
  

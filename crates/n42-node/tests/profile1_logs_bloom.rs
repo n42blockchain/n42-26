@@ -18,6 +18,9 @@
 //! (`EthApi` with N42's converter, `EthFilter`, `EthPubSub`) and n42's
 //! committed-head `logs` subscription run over the provider.
 
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 use alloy_consensus::{BlockBody, EMPTY_OMMER_ROOT_HASH, Header, TxEip1559, proofs};
 use alloy_eips::eip4895::{Withdrawal, Withdrawals};
 use alloy_primitives::{Address, B256, Bloom, Bytes, TxKind, U256, keccak256};
@@ -26,8 +29,11 @@ use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, Profile1He
 use n42_consensus::N42HeaderProfile;
 use n42_execution::N42EvmConfig;
 use n42_node::{
-    engine_types::N42EngineTypes, engine_validator::N42EngineValidator,
-    qmdb_state::gov5_block_operations, qmdb_state_root::Gov5QmdbStateRootStore,
+    engine_types::N42EngineTypes,
+    engine_validator::N42EngineValidator,
+    inner_rpc::{self, Items, subscribe},
+    qmdb_state::gov5_block_operations,
+    qmdb_state_root::Gov5QmdbStateRootStore,
 };
 use n42_primitives::BlsSecretKey;
 use n42_tx_types::{Block, N42TxEnvelope};
@@ -39,10 +45,7 @@ use reth_engine_tree::tree::{
 };
 use reth_evm::execute::{BasicBlockExecutor, Executor};
 use reth_primitives_traits::{RecoveredBlock, SealedHeader, SignedTransaction};
-use reth_provider::{
-    SaveBlocksInput, providers::BlockchainProvider,
-    test_utils::create_test_provider_factory_with_node_types,
-};
+use reth_provider::SaveBlocksInput;
 use reth_storage_api::StateProviderFactory;
 use secp256k1::{Keypair, SecretKey};
 use serde_json::{Value, json};
@@ -541,10 +544,10 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
     )?;
     let keys = validator_keys();
 
-    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
     assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
     let overlay = factory.overlay_manager().clone();
-    let provider = BlockchainProvider::new(factory.clone())?;
+    let (provider, writer) = writable_chain::provider_and_writer(&factory, writer)?;
     let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
     let genesis_root = B256::from(tree.root());
     assert_eq!(genesis_header.header.state_root, genesis_root);
@@ -616,12 +619,8 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
     let runtime = tokio::runtime::Handle::current();
     let http = |method: &'static str, params: Value| runtime.block_on(post(addr, method, params));
     let call = |module: &jsonrpsee::RpcModule<()>, method: &'static str, params: Value| -> Value {
-        let mut array = jsonrpsee::core::params::ArrayParams::new();
-        for param in params.as_array().expect("params").clone() {
-            array.insert(param).expect("a JSON parameter");
-        }
         runtime
-            .block_on(module.call::<_, Value>(method, array))
+            .block_on(inner_rpc::call(module, method, &params))
             .unwrap_or_else(|e| panic!("{method} {params}: {e}"))
     };
     let logs = |module: &jsonrpsee::RpcModule<()>, filter: Value| -> Vec<Value> {
@@ -632,37 +631,38 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
     };
     let range = |address: Address, from: u64, to: u64| json!({ "address": address, "fromBlock": quantity(from), "toBlock": quantity(to) });
     let numbers = |logs: Vec<Value>| logs.iter().map(number_of).collect::<Vec<_>>();
-    let next_item = |subscription: &mut jsonrpsee::core::server::Subscription| -> Option<Value> {
+    let next_item = |subscription: &mut Items| -> Option<Value> {
         runtime
             .block_on(tokio::time::timeout(
                 Duration::from_millis(500),
-                subscription.next::<Value>(),
+                subscription.next(),
             ))
             .ok()
             .flatten()
-            .map(|item| item.unwrap().0)
     };
 
-    let mut reth_subscription = module
-        .subscribe_unbounded(
-            "eth_subscribe",
-            vec![
-                json!("logs"),
-                json!({ "address": [SUBSCRIBED_PAIR, SUBSCRIBED_TIP] }),
-            ],
-        )
-        .await?;
+    let mut reth_subscription = subscribe(
+        &module,
+        "eth_subscribe",
+        vec![
+            json!("logs"),
+            json!({ "address": [SUBSCRIBED_PAIR, SUBSCRIBED_TIP] }),
+        ],
+        1024,
+    )
+    .await?;
     // The same subscription without the switch misses the block whose child
     // is in the same update.
-    let mut ungated_subscription = ungated
-        .subscribe_unbounded(
-            "eth_subscribe",
-            vec![
-                json!("logs"),
-                json!({ "address": [SUBSCRIBED_PAIR, SUBSCRIBED_TIP] }),
-            ],
-        )
-        .await?;
+    let mut ungated_subscription = subscribe(
+        &ungated,
+        "eth_subscribe",
+        vec![
+            json!("logs"),
+            json!({ "address": [SUBSCRIBED_PAIR, SUBSCRIBED_TIP] }),
+        ],
+        1024,
+    )
+    .await?;
 
     let mut checks = 0usize;
     let hashes = tokio::task::block_in_place(|| -> eyre::Result<Vec<B256>> {
@@ -672,7 +672,6 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();
@@ -711,7 +710,7 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
         let mut polled_filter = None;
         let mut committed_subscription = None;
         let mut committed_watch = None;
-        let mut raw_subscription: Option<jsonrpsee::core::server::Subscription> = None;
+        let mut raw_subscription: Option<Items> = None;
         let mut abandoned_filter: Option<Value> = None;
 
         // Validates the block, makes it canonical and returns it.
@@ -744,14 +743,15 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                 checked.executed_block.recovered_block().hash(),
                 header.hash()
             );
-            overlay.insert_block(checked.executed_block.clone());
+            writer
+                .borrow_mut()
+                .insert_executed(checked.executed_block.clone());
             Ok((header, checked.executed_block))
         };
         let make_canonical = |block: &ExecutedBlock<n42_tx_types::N42Primitives>| {
-            canonical.update_chain(NewCanonicalChain::Commit {
+            writer.borrow_mut().update_chain(NewCanonicalChain::Commit {
                 new: vec![block.clone()],
             });
-            canonical.set_canonical_head(block.recovered_block().clone_sealed_header());
         };
 
         for number in 1..=BLOCKS {
@@ -774,7 +774,7 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                     vec![sibling_signer.sign(Tx::Emit(COMMITTED_LATER, topic(7), topic(0x27)))];
                 let (_, abandoned) = import(&mut tree, &parent, number, transactions)?;
                 make_canonical(&abandoned);
-                canonical.notify_canon_state(
+                writer.borrow_mut().notify_canon_state(
                     NewCanonicalChain::Commit {
                         new: vec![abandoned.clone()],
                     }
@@ -810,9 +810,10 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                     new: vec![replacement.clone()],
                     old: vec![abandoned.clone()],
                 };
-                canonical.update_chain(reorg());
-                canonical.set_canonical_head(replacement.recovered_block().clone_sealed_header());
-                canonical.notify_canon_state(reorg().to_chain_notification());
+                writer.borrow_mut().update_chain(reorg());
+                writer
+                    .borrow_mut()
+                    .notify_canon_state(reorg().to_chain_notification());
                 // reth's own stream: removed:true for the abandoned log,
                 // then the sibling's log.
                 let reverted =
@@ -885,11 +886,10 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                 );
                 let (sibling, second) = import(&mut sibling_tree, &parent, number, sibling_tx)?;
                 // The sibling replaces N+1.
-                canonical.update_chain(NewCanonicalChain::Reorg {
+                writer.borrow_mut().update_chain(NewCanonicalChain::Reorg {
                     new: vec![second.clone()],
                     old: vec![first],
                 });
-                canonical.set_canonical_head(second.recovered_block().clone_sealed_header());
                 assert_eq!(
                     numbers(logs(&module, range(REORGED, REORGED_AT, REORGED_AT))),
                     [REORGED_AT]
@@ -931,7 +931,7 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                 } else {
                     vec![block.clone()]
                 };
-                canonical.notify_canon_state(
+                writer.borrow_mut().notify_canon_state(
                     NewCanonicalChain::Commit { new: announced }.to_chain_notification(),
                 );
             }
@@ -954,14 +954,17 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                         view: number,
                     });
                     let addresses = json!({ "address": [ABANDONED, COMMITTED_LATER] });
-                    committed_watch =
-                        Some(runtime.block_on(committed_module.subscribe_unbounded(
-                            "eth_subscribe",
-                            vec![json!("logs"), addresses.clone()],
-                        ))?);
-                    raw_subscription = Some(runtime.block_on(module.subscribe_unbounded(
+                    committed_watch = Some(runtime.block_on(subscribe(
+                        &committed_module,
                         "eth_subscribe",
                         vec![json!("logs"), addresses.clone()],
+                        1024,
+                    ))?);
+                    raw_subscription = Some(runtime.block_on(subscribe(
+                        &module,
+                        "eth_subscribe",
+                        vec![json!("logs"), addresses.clone()],
+                        1024,
                     ))?);
                     abandoned_filter = Some(http("eth_newFilter", json!([addresses])));
                     assert_eq!(http("eth_blockNumber", json!([])), quantity(number));
@@ -972,14 +975,15 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                         hash: hashes[number as usize],
                         view: number,
                     });
-                    committed_subscription =
-                        Some(runtime.block_on(committed_module.subscribe_unbounded(
-                            "eth_subscribe",
-                            vec![
-                                json!("logs"),
-                                json!({ "address": [COMMITTED, COMMITTED_TIP] }),
-                            ],
-                        ))?);
+                    committed_subscription = Some(runtime.block_on(subscribe(
+                        &committed_module,
+                        "eth_subscribe",
+                        vec![
+                            json!("logs"),
+                            json!({ "address": [COMMITTED, COMMITTED_TIP] }),
+                        ],
+                        1024,
+                    ))?);
                 }
                 POLLED_AT => {
                     // The head has no child: its receipts are read.
@@ -1003,8 +1007,8 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                             .unwrap()
                             .is_empty()
                     );
-                    // A filter installed before the block and polled once
-                    // its child is there: gated by the child's bloom.
+                    // A filter whose range holds the block, read once its
+                    // child is there: gated by the child's bloom.
                     let late = call(
                         &module,
                         "eth_newFilter",
@@ -1019,14 +1023,10 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                         ),
                         [POLLED_AT]
                     );
+                    // A poll covers the blocks since the filter was installed only.
                     assert_eq!(
-                        numbers(
-                            call(&module, "eth_getFilterChanges", json!([late]))
-                                .as_array()
-                                .unwrap()
-                                .clone()
-                        ),
-                        [POLLED_AT]
+                        call(&module, "eth_getFilterChanges", json!([late])),
+                        json!([])
                     );
                     checks += 3;
                 }
@@ -1082,20 +1082,21 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
         assert_eq!(next_item(&mut reth_subscription), None);
 
         // Persistence writes blocks 1..=PERSISTED; the rest stay in memory.
-        let writer = factory.provider_rw()?;
-        writer.save_blocks(&SaveBlocksInput::new(
+        let database = factory.provider_rw()?;
+        database.save_blocks(&SaveBlocksInput::new(
             executed[..PERSISTED as usize].to_vec(),
             0,
             0,
             PERSISTED,
             PERSISTED,
         ))?;
-        writer.commit()?;
-        canonical.remove_persisted_blocks(
-            executed[PERSISTED as usize - 1]
-                .recovered_block()
-                .num_hash(),
-        );
+        database.commit()?;
+        let persisted = executed[PERSISTED as usize - 1]
+            .recovered_block()
+            .num_hash();
+        writer
+            .borrow_mut()
+            .on_blocks_persisted(persisted, persisted, None);
         assert!(canonical.state_by_number(PERSISTED).is_none());
         assert!(canonical.state_by_number(PERSISTED + 1).is_some());
         Ok(hashes)

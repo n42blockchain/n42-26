@@ -64,7 +64,7 @@ where
     let mut module = RpcModule::new(());
     let by_hash = api.clone();
     module
-        .register_async_method("eth_getBlockByHash", move |params, _, _| {
+        .register_async_method("eth_getBlockByHash", move |params, _| {
             let api = by_hash.clone();
             async move {
                 let (hash, full) = block_params::<B256>(&params)?;
@@ -73,7 +73,7 @@ where
         })
         .expect("a fresh module has no eth_getBlockByHash");
     module
-        .register_async_method("eth_getBlockByNumber", move |params, _, _| {
+        .register_async_method("eth_getBlockByNumber", move |params, _| {
             let api = api.clone();
             async move {
                 let (number, full) = block_params::<BlockNumberOrTag>(&params)?;

@@ -15,6 +15,7 @@
 //!
 //! Ported from n42-rs (`crates/n42/engine-types/src/rpc_batch.rs`).
 
+use crate::committed_rpc::with_pinned_latest;
 use crate::committed_rpc::{
     CommittedLatest, CommittedLatestLayer, CommittedPin, CommittedPinLayer,
 };
@@ -117,7 +118,6 @@ fn into_owned(request: Request<'_>) -> Request<'static> {
         id: request.id.into_owned(),
         method: Cow::Owned(request.method.into_owned()),
         params: request.params.map(|p| Cow::Owned(p.into_owned())),
-        extensions: request.extensions,
     }
 }
 
@@ -127,13 +127,7 @@ type Answer<'a> = Pin<Box<dyn Future<Output = Option<MethodResponse>> + Send + '
 /// (which gets none). A call runs on its own task once polled.
 fn answer<'a, S>(service: S, entry: Result<BatchEntry<'a>, BatchEntryErr<'a>>) -> Answer<'a>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + 'static,
+    S: RpcServiceT + Send + Sync + 'static,
 {
     match entry {
         Ok(BatchEntry::Call(request)) => {
@@ -141,7 +135,8 @@ where
             let request = into_owned(request);
             // Spawned when the stream polls it, so at most the limit run.
             Box::pin(async move {
-                let task = tokio::spawn(async move { service.call(request).await });
+                let call = async move { service.call(request).await.buffer().await };
+                let task = tokio::spawn(with_pinned_latest(call));
                 Some(task.await.unwrap_or_else(|_| {
                     MethodResponse::error(id, ErrorObject::from(ErrorCode::InternalError))
                 }))
@@ -161,27 +156,13 @@ where
 
 impl<S> RpcServiceT for ConcurrentBatch<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Clone
-        + Send
-        + Sync
-        + 'static,
+    S: RpcServiceT + Clone + Send + Sync + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-
-    fn call<'a>(
-        &self,
-        request: Request<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.call(request)
     }
 
-    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let service = self.clone();
         async move {
             if service.limit <= 1 {
@@ -207,7 +188,7 @@ where
             if builder.is_empty() && got_notification {
                 MethodResponse::notification()
             } else {
-                MethodResponse::from_batch(builder.finish())
+                builder.finish()
             }
         }
     }
@@ -215,7 +196,7 @@ where
     fn notification<'a>(
         &self,
         n: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(n)
     }
 }
@@ -274,7 +255,7 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let mut module = RpcModule::new((in_flight, peak.clone()));
         module
-            .register_async_method("sleep", |params, ctx, _| async move {
+            .register_async_method("sleep", |params, ctx| async move {
                 let n: u64 = params.one()?;
                 let now = ctx.0.fetch_add(1, Ordering::SeqCst) + 1;
                 ctx.1.fetch_max(now, Ordering::SeqCst);
@@ -284,7 +265,7 @@ mod tests {
             })
             .unwrap();
         module
-            .register_method("big", |_, _, _| {
+            .register_method("big", |_, _| {
                 Ok::<_, jsonrpsee::types::ErrorObjectOwned>("x".repeat(1000))
             })
             .unwrap();

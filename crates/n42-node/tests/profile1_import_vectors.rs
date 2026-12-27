@@ -41,6 +41,9 @@
 //! credited balance against 2^256 - 1
 //! (`saturation_vectors_post_state_root`, and in `all_vectors_through_the_import`).
 
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, U256};
 use n42_chainspec::profile1::{N42Profile, Profile1Header};
@@ -58,9 +61,6 @@ use reth_engine_tree::tree::{
     payload_validator::{BasicEngineValidator, BlockOrPayload, TreeCtx},
 };
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
-use reth_provider::{
-    providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types,
-};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
@@ -362,10 +362,11 @@ fn import(file: &Value, vector: &Value) -> Result<Imported, String> {
         },
     );
 
-    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
     reth_db_common::init::init_genesis(&factory).map_err(|e| format!("init: {e}"))?;
     let overlay = factory.overlay_manager().clone();
-    let provider = BlockchainProvider::new(factory.clone()).map_err(|e| e.to_string())?;
+    let (provider, writer) =
+        writable_chain::provider_and_writer(&factory, writer).map_err(|e| e.to_string())?;
     let tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)
         .map_err(|e| format!("qmdb: {e}"))?;
     let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -436,7 +437,6 @@ fn import(file: &Value, vector: &Value) -> Result<Imported, String> {
             10,
             tree_config.invalid_header_hit_eviction_threshold(),
             genesis_sealed.num_hash(),
-            reth_engine_tree::engine::EngineApiKind::Ethereum,
             overlay.clone(),
         );
         let canonical = provider.canonical_in_memory_state();
@@ -455,11 +455,10 @@ fn import(file: &Value, vector: &Value) -> Result<Imported, String> {
             recovered_block: Arc::new(parent_block),
             ..Default::default()
         };
-        overlay.insert_block(parent_executed.clone());
-        canonical.update_chain(NewCanonicalChain::Commit {
+        writer.borrow_mut().insert_executed(parent_executed.clone());
+        writer.borrow_mut().update_chain(NewCanonicalChain::Commit {
             new: vec![parent_executed],
         });
-        canonical.set_canonical_head(SealedHeader::new(parent_header.clone(), parent_hash));
 
         let mut engine = BasicEngineValidator::new(
             provider.clone(),

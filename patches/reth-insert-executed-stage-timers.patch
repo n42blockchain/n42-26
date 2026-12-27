@@ -1,8 +1,8 @@
 diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
-index a4fc632b8..75a6735c9 100644
+index fe4573e..545615a 100644
 --- a/crates/engine/tree/src/tree/payload_validator.rs
 +++ b/crates/engine/tree/src/tree/payload_validator.rs
-@@ -1934,17 +1934,24 @@ where
+@@ -1952,17 +1952,24 @@ where
          &self,
          block: BuiltPayloadExecutedBlock<N>,
      ) -> ProviderResult<ExecutedBlock<N>> {

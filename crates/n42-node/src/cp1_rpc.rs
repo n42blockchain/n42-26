@@ -570,23 +570,12 @@ impl<S> Cp1SnapshotService<S> {
 
 impl<S> RpcServiceT for Cp1SnapshotService<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
+    S: RpcServiceT + Send + Sync + Clone + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-
     fn call<'a>(
         &self,
         mut request: Request<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         let action = self.action(&request);
         let inner = self.inner.clone();
         async move {
@@ -602,7 +591,7 @@ where
         }
     }
 
-    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let service = self.clone();
         async move {
             let touched = batch.iter().any(|entry| {
@@ -628,14 +617,14 @@ where
                         MethodResponse::error(id, error)
                     }
                 };
-                if let Err(too_large) = builder.append(response) {
+                if let Err(too_large) = builder.append(response.buffer().await) {
                     return too_large;
                 }
             }
             if builder.is_empty() && got_notification {
                 MethodResponse::notification()
             } else {
-                MethodResponse::from_batch(builder.finish())
+                builder.finish()
             }
         }
     }
@@ -643,7 +632,7 @@ where
     fn notification<'a>(
         &self,
         notification: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(notification)
     }
 }

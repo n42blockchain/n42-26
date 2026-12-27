@@ -60,17 +60,14 @@ impl<ChainSpec> N42EngineValidator<ChainSpec> {
     }
 }
 
-impl<ChainSpec, Types> PayloadValidator<Types> for N42EngineValidator<ChainSpec>
+impl<ChainSpec> N42EngineValidator<ChainSpec>
 where
     ChainSpec: reth_chainspec::EthChainSpec + EthereumHardforks + 'static,
-    Types: PayloadTypes<ExecutionData = ExecutionData>,
 {
-    type Block = N42Block;
-
-    fn convert_payload_to_block(
+    fn payload_block(
         &self,
         payload: ExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+    ) -> Result<SealedBlock<N42Block>, NewPayloadError> {
         if self.header_profile == N42HeaderProfile::Ethereum {
             return self
                 .payload
@@ -178,6 +175,21 @@ where
             ));
         }
         bind_gov5_h2_header(standard.into_block(), original_extra, expected_hash)
+    }
+}
+
+impl<ChainSpec, Types> PayloadValidator<Types> for N42EngineValidator<ChainSpec>
+where
+    ChainSpec: reth_chainspec::EthChainSpec + EthereumHardforks + 'static,
+    Types: PayloadTypes<ExecutionData = ExecutionData>,
+{
+    type Block = N42Block;
+
+    fn convert_payload_to_block(
+        &self,
+        payload: ExecutionData,
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
+        self.payload_block(payload).map(Arc::new)
     }
 }
 

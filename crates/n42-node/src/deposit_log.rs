@@ -47,13 +47,14 @@ pub(crate) fn refused(contract: Option<Address>, logs: &[Log]) -> bool {
         ..Default::default()
     };
     let context = BlockExecutionContext {
-        // Without them the decoder looks at nothing; their values are not read.
-        system_calls: Some(BlockSystemCalls {
+        // Not read here.
+        system_calls: BlockSystemCalls {
             parent_hash: B256::ZERO,
             parent_beacon_block_root: None,
-        }),
+        },
+        ommers: None,
+        withdrawals: None,
         deposit_contract_address: Some(contract),
-        ..Default::default()
     };
     block_requests_from_receipts(evm2::SpecId::PRAGUE, context, &[receipt]).is_err()
 }

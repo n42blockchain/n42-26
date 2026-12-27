@@ -155,10 +155,11 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
             .join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
     )
     .unwrap();
-    for number in 1..=3 {
+    for header in &fixture.headers[1..=3] {
         assert!(
-            store.contains(&fixture.headers[number].hash()),
-            "block {number}"
+            store.contains(&header.hash()),
+            "block {}",
+            header.header.number
         );
     }
 

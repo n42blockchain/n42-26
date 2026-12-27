@@ -1423,7 +1423,7 @@ pub(crate) mod tests {
     impl FailingIo {
         fn take(left: &std::sync::atomic::AtomicUsize) -> io::Result<()> {
             use std::sync::atomic::Ordering::SeqCst;
-            match left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            match left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
                 Ok(_) => Err(io::Error::other("injected sync failure")),
                 Err(_) => Ok(()),
             }

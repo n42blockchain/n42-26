@@ -50,26 +50,21 @@ pub struct Gov5RpcCompatService<S> {
 
 impl<S> RpcServiceT for Gov5RpcCompatService<S>
 where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
+    S: RpcServiceT + Send + Sync + Clone + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-
-    fn call<'a>(&self, req: Request<'a>) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    fn call<'a>(&self, req: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let rewrite = self.enabled && req.method.starts_with("eth_");
         let inner = self.inner.clone();
-        async move { normalize_response(inner.call(req).await, rewrite) }
+        async move {
+            let response = inner.call(req).await;
+            if !rewrite {
+                return response;
+            }
+            normalize_response(response.buffer().await, true)
+        }
     }
 
-    fn batch<'a>(&self, req: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+    fn batch<'a>(&self, req: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let rewrite_ids = if self.enabled {
             batch_eth_rewrite_ids(&req)
         } else {
@@ -89,7 +84,7 @@ where
     fn notification<'a>(
         &self,
         notification: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(notification)
     }
 }
@@ -157,9 +152,7 @@ fn normalize_method_response(response: MethodResponse) -> MethodResponse {
     }
 
     let id = parsed.id.into_owned();
-    let (_, _on_close, extensions) = response.into_parts();
     MethodResponse::response(id, MethodResponsePayload::success(result), usize::MAX)
-        .with_extensions(extensions)
 }
 
 fn normalize_batch_response(
@@ -191,14 +184,13 @@ fn normalize_batch_response(
         return response;
     }
 
-    let (_, _on_close, extensions) = response.into_parts();
     let mut batch = BatchResponseBuilder::new_with_limit(usize::MAX);
     for item in normalized {
         batch
             .append(item)
             .expect("unbounded compatibility response cannot exceed its limit");
     }
-    MethodResponse::from_batch(batch.finish()).with_extensions(extensions)
+    batch.finish()
 }
 
 #[cfg(test)]
@@ -313,7 +305,7 @@ mod tests {
             ))
             .unwrap();
 
-        let normalized = normalize_response(MethodResponse::from_batch(batch.finish()), true);
+        let normalized = normalize_response(batch.finish(), true);
         let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
         assert_eq!(value[0]["result"], json!({"hash": "0x01"}));
         assert_eq!(value[1]["error"]["code"], -32000);
@@ -322,18 +314,23 @@ mod tests {
 
     #[test]
     fn normalizes_only_eth_method_ids_in_mixed_batch() {
-        let mut requests = Batch::new();
-        requests.push(Request::borrowed(
-            "eth_getTransactionReceipt",
-            None,
-            Id::Number(7),
-        ));
-        requests.push(Request::borrowed(
-            "n42_getMobileReceipt",
-            None,
-            Id::Number(8),
-        ));
-        requests.push(Request::borrowed("debug_traceBlock", None, Id::Number(9)));
+        let requests = Batch::from(vec![
+            Ok(BatchEntry::Call(Request::borrowed(
+                "eth_getTransactionReceipt",
+                None,
+                Id::Number(7),
+            ))),
+            Ok(BatchEntry::Call(Request::borrowed(
+                "n42_getMobileReceipt",
+                None,
+                Id::Number(8),
+            ))),
+            Ok(BatchEntry::Call(Request::borrowed(
+                "debug_traceBlock",
+                None,
+                Id::Number(9),
+            ))),
+        ]);
         let rewrite_ids = batch_eth_rewrite_ids(&requests);
         assert_eq!(rewrite_ids, HashSet::from([Id::Number(7)]));
 
@@ -357,10 +354,7 @@ mod tests {
             ))
             .unwrap();
 
-        let normalized = normalize_batch_response(
-            MethodResponse::from_batch(batch.finish()),
-            Some(&rewrite_ids),
-        );
+        let normalized = normalize_batch_response(batch.finish(), Some(&rewrite_ids));
         let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
         assert_eq!(
             value[0]["result"],
@@ -375,13 +369,18 @@ mod tests {
 
     #[test]
     fn ambiguous_duplicate_id_is_not_rewritten() {
-        let mut requests = Batch::new();
-        requests.push(Request::borrowed("eth_getLogs", None, Id::Number(7)));
-        requests.push(Request::borrowed(
-            "n42_getMobileReceipt",
-            None,
-            Id::Number(7),
-        ));
+        let requests = Batch::from(vec![
+            Ok(BatchEntry::Call(Request::borrowed(
+                "eth_getLogs",
+                None,
+                Id::Number(7),
+            ))),
+            Ok(BatchEntry::Call(Request::borrowed(
+                "n42_getMobileReceipt",
+                None,
+                Id::Number(7),
+            ))),
+        ]);
         assert!(batch_eth_rewrite_ids(&requests).is_empty());
     }
 }

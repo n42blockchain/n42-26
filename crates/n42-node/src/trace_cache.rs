@@ -31,22 +31,29 @@
 //!
 //! Ported from n42-rs (`bin/n42/src/trace_cache.rs`, docs/EXPLORER_RPC_PERF.md).
 
-use alloy_eips::BlockNumberOrTag;
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::B256;
+use alloy_rpc_types_trace::common::TraceResult;
 use alloy_rpc_types_trace::geth::{
-    GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions, GethTrace,
-    TraceResult,
+    GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions,
 };
+use evm2_inspectors::tracing::DebugTrace;
 use futures::future::BoxFuture;
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use lru::LruCache;
+use reth_rpc::DebugApi;
+use reth_rpc_api::DebugApiServer;
+use reth_rpc_eth_api::{
+    RpcTxReq,
+    helpers::{EthTransactions, TraceExt},
+};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 /// Default bound of the cached results, in MiB.
 pub const DEFAULT_MAX_MB: usize = 512;
@@ -76,6 +83,8 @@ pub enum BlockRef {
     Number(u64),
 }
 
+/// One transaction's trace in a block's answer.
+pub type BlockTrace = TraceResult<DebugTrace, String>;
 /// Finds a transaction (None: unknown, the fallback answers).
 pub type LocateTxFn = Arc<dyn Fn(B256) -> BoxFuture<'static, Option<TxLocation>> + Send + Sync>;
 /// Finds a canonical block: its hash and transaction count (None: unknown,
@@ -87,7 +96,7 @@ pub type TraceBlockFn = Arc<
     dyn Fn(
             B256,
             Option<GethDebugTracingOptions>,
-        ) -> BoxFuture<'static, Result<Vec<TraceResult>, ErrorObjectOwned>>
+        ) -> BoxFuture<'static, Result<Vec<BlockTrace>, ErrorObjectOwned>>
         + Send
         + Sync,
 >;
@@ -96,7 +105,7 @@ pub type TraceBlockByNumberFn = Arc<
     dyn Fn(
             BlockNumberOrTag,
             Option<GethDebugTracingOptions>,
-        ) -> BoxFuture<'static, Result<Vec<TraceResult>, ErrorObjectOwned>>
+        ) -> BoxFuture<'static, Result<Vec<BlockTrace>, ErrorObjectOwned>>
         + Send
         + Sync,
 >;
@@ -105,10 +114,49 @@ pub type TraceTxFn = Arc<
     dyn Fn(
             B256,
             Option<GethDebugTracingOptions>,
-        ) -> BoxFuture<'static, Result<GethTrace, ErrorObjectOwned>>
+        ) -> BoxFuture<'static, Result<DebugTrace, ErrorObjectOwned>>
         + Send
         + Sync,
 >;
+
+/// reth's block traces and transaction trace over `debug`.
+///
+/// Its served block methods stream their answer; [`DebugApi::debug_trace_block`]
+/// is the same replay with the traces in hand. That one takes no tracing permit
+/// of reth's, so at most `max_tracing_requests` run here at a time.
+pub fn trace_fns<Eth>(
+    debug: DebugApi<Eth>,
+    max_tracing_requests: usize,
+) -> (TraceBlockFn, TraceBlockByNumberFn, TraceTxFn)
+where
+    Eth: EthTransactions + TraceExt + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_tracing_requests.max(1)));
+    let api = debug.clone();
+    let trace = move |block: BlockId, opts: Option<GethDebugTracingOptions>| {
+        let (api, permits) = (api.clone(), permits.clone());
+        async move {
+            let _permit = permits.acquire_owned().await;
+            api.debug_trace_block(block, opts.unwrap_or_default())
+                .await
+                .map_err(Into::into)
+        }
+    };
+    let by_hash = trace.clone();
+    (
+        Arc::new(move |hash, opts| Box::pin(by_hash(hash.into(), opts))),
+        Arc::new(move |block, opts| Box::pin(trace(block.into(), opts))),
+        Arc::new(move |hash, opts| {
+            let api = debug.clone();
+            Box::pin(async move {
+                DebugApiServer::<RpcTxReq<Eth::NetworkTypes>>::debug_trace_transaction(
+                    &api, hash, opts,
+                )
+                .await
+            })
+        }),
+    )
+}
 
 /// The operations the cache is built on: reth's handlers and two lookups.
 #[derive(Clone)]
@@ -189,7 +237,7 @@ struct SuccessItem<'a> {
 }
 
 impl BlockTraces {
-    fn from_results(results: &[TraceResult]) -> Result<Self, serde_json::Error> {
+    fn from_results(results: &[BlockTrace]) -> Result<Self, serde_json::Error> {
         let items = results
             .iter()
             .map(|item| match item {
@@ -476,7 +524,7 @@ impl BlockTraceCache {
         Some(traces)
     }
 
-    fn raw_block(results: &[TraceResult]) -> Result<Box<RawValue>, ErrorObjectOwned> {
+    fn raw_block(results: &[BlockTrace]) -> Result<Box<RawValue>, ErrorObjectOwned> {
         serde_json::value::to_raw_value(results).map_err(internal)
     }
 
@@ -516,7 +564,7 @@ impl BlockTraceCache {
     pub fn into_rpc(self: Arc<Self>) -> jsonrpsee::RpcModule<Arc<Self>> {
         let mut module = jsonrpsee::RpcModule::new(self);
         module
-            .register_async_method("debug_traceTransaction", |params, cache, _| async move {
+            .register_async_method("debug_traceTransaction", |params, cache| async move {
                 let mut seq = params.sequence();
                 let hash: B256 = seq.next()?;
                 let opts: Option<GethDebugTracingOptions> = seq.optional_next()?;
@@ -524,7 +572,7 @@ impl BlockTraceCache {
             })
             .expect("fresh module");
         module
-            .register_async_method("debug_traceBlockByHash", |params, cache, _| async move {
+            .register_async_method("debug_traceBlockByHash", |params, cache| async move {
                 let mut seq = params.sequence();
                 let hash: B256 = seq.next()?;
                 let opts: Option<GethDebugTracingOptions> = seq.optional_next()?;
@@ -532,7 +580,7 @@ impl BlockTraceCache {
             })
             .expect("fresh module");
         module
-            .register_async_method("debug_traceBlockByNumber", |params, cache, _| async move {
+            .register_async_method("debug_traceBlockByNumber", |params, cache| async move {
                 let mut seq = params.sequence();
                 let block: BlockNumberOrTag = seq.next()?;
                 let opts: Option<GethDebugTracingOptions> = seq.optional_next()?;

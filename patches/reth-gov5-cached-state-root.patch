@@ -1,8 +1,8 @@
 diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
-index 276238f0f..802bb957d 100644
+index 4750019..e565730 100644
 --- a/crates/engine/tree/src/tree/payload_validator.rs
 +++ b/crates/engine/tree/src/tree/payload_validator.rs
-@@ -597,21 +597,36 @@ where
+@@ -600,22 +600,37 @@ where
  
          // Get an iterator over the transactions in the payload
          let txs = self.tx_iterator_for(&input)?;
@@ -16,7 +16,8 @@ index 276238f0f..802bb957d 100644
 +        };
 +        let is_cache_hit = cached_execution.is_some();
  
-         let parallel_bal_execution = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()));
+         let sequential_reason = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()));
+         let parallel_bal_execution = sequential_reason.is_none();
  
          // Prepare the state-root job before execution so it can provide streaming hooks.
 -        let mut state_root_job =
@@ -50,9 +51,9 @@ index 276238f0f..802bb957d 100644
          let state_root_job_name = state_root_job.name();
  
          debug!(
-@@ -713,26 +728,39 @@ where
-         // The receipt root task is spawned before execution and receives receipts incrementally
-         // as transactions complete, allowing parallel computation during execution.
+@@ -721,26 +736,39 @@ where
+         let NumHash { number, hash } = input.num_hash();
+         debug!(target: "engine::tree::bal_execution_path", block = number, %hash, path, reason, "Executing block");
          let execute_block_start = Instant::now();
 -        let execution_result = if parallel_bal_execution {
 -            self.execute_block_bal(env, &input, &handle, &make_state_provider)
@@ -107,10 +108,10 @@ index 276238f0f..802bb957d 100644
              executed_bal.map(|ExecutedBal { alloy, evm }| (alloy, evm)).unzip();
  
 diff --git a/crates/engine/tree/src/tree/state_root_strategy/mod.rs b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
-index 15db386c7..9bd2ba545 100644
+index 691b85e..2150779 100644
 --- a/crates/engine/tree/src/tree/state_root_strategy/mod.rs
 +++ b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
-@@ -115,6 +115,23 @@ where
+@@ -114,6 +114,23 @@ where
          ctx: StateRootJobContext<'_, N, P, Evm>,
      ) -> ProviderResult<PreparedStateRootJob<N>>;
  
@@ -134,7 +135,7 @@ index 15db386c7..9bd2ba545 100644
      /// Prepares the optional payload-builder state-root handle used for FCU-triggered block
      /// building.
      ///
-@@ -900,6 +917,18 @@ where
+@@ -899,6 +916,18 @@ where
          + 'static,
      Evm: ConfigureEvm<Primitives = N> + 'static,
  {

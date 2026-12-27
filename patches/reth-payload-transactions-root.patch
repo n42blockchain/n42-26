@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index ff0ba1c39..0b0e06c14 100644
+index ac1c334..e8ff744 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -9168,6 +9168,7 @@ dependencies = [
+@@ -9116,6 +9116,7 @@ dependencies = [
   "alloy-primitives",
   "alloy-rlp",
   "alloy-rpc-types-engine",
@@ -11,7 +11,7 @@ index ff0ba1c39..0b0e06c14 100644
   "reth-chainspec",
   "reth-consensus-common",
 diff --git a/crates/ethereum/payload/Cargo.toml b/crates/ethereum/payload/Cargo.toml
-index 39f9145ff..cd0b6d5a2 100644
+index 39f9145..cd0b6d5 100644
 --- a/crates/ethereum/payload/Cargo.toml
 +++ b/crates/ethereum/payload/Cargo.toml
 @@ -39,4 +39,5 @@ alloy-eips.workspace = true
@@ -21,7 +21,7 @@ index 39f9145ff..cd0b6d5a2 100644
 +rayon.workspace = true
  tracing.workspace = true
 diff --git a/crates/ethereum/payload/src/lib.rs b/crates/ethereum/payload/src/lib.rs
-index 5569483d1..f347be231 100644
+index 5569483..f347be2 100644
 --- a/crates/ethereum/payload/src/lib.rs
 +++ b/crates/ethereum/payload/src/lib.rs
 @@ -23,7 +23,8 @@ use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
@@ -68,7 +68,7 @@ index 5569483d1..f347be231 100644
      debug!(
          target: "payload_builder",
 diff --git a/crates/ethereum/payload/src/validator.rs b/crates/ethereum/payload/src/validator.rs
-index 84f8ccecf..b2d1b0733 100644
+index 84f8cce..b2d1b07 100644
 --- a/crates/ethereum/payload/src/validator.rs
 +++ b/crates/ethereum/payload/src/validator.rs
 @@ -1,7 +1,8 @@

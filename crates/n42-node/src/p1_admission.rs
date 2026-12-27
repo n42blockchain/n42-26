@@ -362,7 +362,7 @@ where
 {
     let mut module = RpcModule::new(());
     module
-        .register_async_method("eth_getTransactionCount", move |params, _, _| {
+        .register_async_method("eth_getTransactionCount", move |params, _| {
             let api = api.clone();
             async move {
                 let (address, block) = transaction_count_params(&params)?;

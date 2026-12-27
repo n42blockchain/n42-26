@@ -13,9 +13,9 @@ alloy-eips = { version = "2.5.0", default-features = false, features = ["std", "
 alloy-primitives = { workspace = true, features = ["std", "serde", "rlp"] }
 alloy-rlp.workspace = true
 alloy-serde = { version = "2.5.0", default-features = false }
-reth-primitives-traits = { version = "0.8.2", default-features = false, features = ["std", "serde", "reth-codec"] }
+reth-primitives-traits = { version = "0.9.0", default-features = false, features = ["std", "serde", "reth-codec"] }
 reth-ethereum-primitives = { workspace = true, features = ["std", "serde", "reth-codec"] }
-reth-codecs = { version = "0.8.2", default-features = false, features = ["std", "alloy"] }
+reth-codecs = { version = "0.9.0", default-features = false, features = ["std", "alloy"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "batch", "zeroize"] }
 curve25519-dalek = { version = "5.0", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
 merlin = { version = "3", default-features = false }
@@ -28,7 +28,7 @@ thiserror.workspace = true
 # traits, so they can only be implemented where the envelope lives.
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-network.workspace = true
-reth-rpc-traits = "0.8.2"
+reth-rpc-traits = "0.9.0"
 # The fixed-size cache reth's sender-recovery cache is built on (`sender_cache.rs`).
 fixed-cache = "0.1.11"
 
