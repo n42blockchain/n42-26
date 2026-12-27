@@ -1417,13 +1417,15 @@ where
                         .iter()
                         .map(|(range, _)| Bytes::copy_from_slice(&batch_data[range.clone()]))
                         .collect();
-                    if n42_tx_types::FrameStore::global().insert_with_senders(
+                    let located = n42_tx_types::FrameStore::global().insert_located(
                         root,
                         transactions,
                         hashes,
                         senders,
-                    ) {
-                        accepted = direct::queue(root, pooled_txs);
+                    );
+                    if let Some(located) = located {
+                        let located = push_located_enabled().then_some(located);
+                        accepted = direct::queue(root, pooled_txs, located);
                     } else {
                         // The book has advanced past a batch that is not queued:
                         // later batches of these senders will be refused.
@@ -1834,7 +1836,12 @@ where
                 // Places from this frame's own insert: no store lookup under
                 // the queue lock.
                 Some(located) if push_located_enabled() => {
-                    queue.push_located(frame.root(), queued, located);
+                    queue.push_located(
+                        n42_tx_types::FrameStore::global(),
+                        frame.root(),
+                        queued,
+                        located,
+                    );
                 }
                 _ => {
                     queue.push(n42_tx_types::FrameStore::global(), frame.root(), queued);

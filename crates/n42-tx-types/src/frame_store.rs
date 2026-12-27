@@ -39,12 +39,26 @@ struct Inner {
     by_transaction: B256HashMap<(B256, u32)>,
 }
 
+/// Where the store files the transactions of a frame it has just taken in.
+#[derive(Debug)]
+pub struct Located {
+    /// For each transaction the frame and position it is filed under (what
+    /// [`FrameStore::locate_all`] returns right after the insert).
+    pub places: Vec<Option<(B256, u32)>>,
+    /// The frame's number in the store's order of arrival, from 0.
+    arrival: u64,
+}
+
 /// A bounded store of admitted frames; the oldest frame leaves first.
 pub struct FrameStore {
     /// Lookups share the lock; only admission and the builder's marks take it
     /// exclusively, so import threads resolving senders do not queue.
     inner: RwLock<Inner>,
     capacity: usize,
+    /// Frames that have left, the oldest first: the frame with number `n` is
+    /// held while this is at most `n`. Changed under the exclusive lock,
+    /// before the frame's records go; read without it.
+    left: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for FrameStore {
@@ -70,6 +84,7 @@ impl FrameStore {
         Self {
             inner: RwLock::new(Inner::default()),
             capacity: capacity.max(1),
+            left: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -127,17 +142,15 @@ impl FrameStore {
         self.insert_located(root, transactions, hashes, senders).is_some()
     }
 
-    /// [`Self::insert_with_senders`], returning for each transaction the
-    /// frame and position the store files it under from now on (what
-    /// [`Self::locate_all`] would return right after), or `None` when the
-    /// frame was not kept.
+    /// [`Self::insert_with_senders`], returning where the store files each
+    /// transaction from now on, or `None` when the frame was not kept.
     pub fn insert_located(
         &self,
         root: B256,
         transactions: Vec<Bytes>,
         hashes: Vec<B256>,
         senders: Vec<Address>,
-    ) -> Option<Vec<Option<(B256, u32)>>> {
+    ) -> Option<Located> {
         if transactions.len() != hashes.len() || transactions.is_empty() {
             return None;
         }
@@ -152,6 +165,7 @@ impl FrameStore {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
+            self.left.fetch_add(1, std::sync::atomic::Ordering::Release);
             // `unbuilt` keeps arrival order and `oldest` arrived first, so
             // it can only stand at the front (no scan per insert).
             if inner.unbuilt.front() == Some(&oldest) {
@@ -165,7 +179,7 @@ impl FrameStore {
                 }
             }
         }
-        let located = hashes
+        let places = hashes
             .iter()
             .enumerate()
             .map(|(position, hash)| {
@@ -177,6 +191,8 @@ impl FrameStore {
                 )
             })
             .collect();
+        let arrival =
+            self.left.load(std::sync::atomic::Ordering::Relaxed) + inner.order.len() as u64;
         inner.order.push_back(root);
         inner.unbuilt.push_back(root);
         inner.frames.insert(
@@ -188,7 +204,15 @@ impl FrameStore {
                 senders,
             }),
         );
-        Some(located)
+        Some(Located { places, arrival })
+    }
+
+    /// Whether the places are still the ones a lookup would return for the
+    /// frame's own transactions: the frame has not left since its insert. A
+    /// transaction filed under another frame at the insert is never filed
+    /// under this one while this one stays. Takes no lock.
+    pub fn still_filed(&self, located: &Located) -> bool {
+        self.left.load(std::sync::atomic::Ordering::Acquire) <= located.arrival
     }
 
     /// The sender admission authenticated for this transaction, if a held

@@ -361,19 +361,27 @@ impl FrameQueue {
     /// [`Self::push`] with the places `store` gave the transactions when the
     /// caller inserted the frame (`FrameStore::insert_located`), so the
     /// queue lock is not held for a store lookup (`N42_PUSH_LOCATED=1`, off
-    /// by default). A transaction keeps the place its first frame gave it,
-    /// so the places are the ones a lookup under the lock would return; what
-    /// `mark_mined` decides depends only on the queue, which is still read
-    /// and changed under its lock.
+    /// by default). A transaction keeps the place its first frame gave it
+    /// while that frame is held, so the places are the ones a lookup under
+    /// the lock would return; a frame that has left `store` in between is
+    /// looked up here, as [`Self::push`] does. What `mark_mined` decides
+    /// depends only on the queue, which is still read and changed under its
+    /// lock.
     pub fn push_located(
         &self,
+        store: &FrameStore,
         root: B256,
         transactions: Vec<QueuedTx>,
-        located: Vec<Option<(B256, u32)>>,
+        located: n42_tx_types::Located,
     ) -> usize {
         let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
         let mut inner = self.lock_as(Holder::Push);
-        self.push_locked(&mut inner, root, transactions, &hashes, located)
+        let places = if store.still_filed(&located) {
+            located.places
+        } else {
+            store.locate_all(&hashes)
+        };
+        self.push_locked(&mut inner, root, transactions, &hashes, places)
     }
 
     fn push_locked(
@@ -1788,8 +1796,8 @@ pub(crate) mod tests {
         let located = store
             .insert_located(root, bytes, hashes.clone(), Vec::new())
             .expect("a new frame is kept");
-        assert_eq!(located, store.locate_all(&hashes));
-        queue.push_located(root, txs.to_vec(), located);
+        assert_eq!(located.places, store.locate_all(&hashes));
+        queue.push_located(store, root, txs.to_vec(), located);
     }
 
     #[test]
@@ -1818,6 +1826,132 @@ pub(crate) mod tests {
         assert_eq!((pending, order.clone()), run(false));
         assert_eq!(pending, 3);
         assert_eq!(order.len(), 3);
+    }
+
+    /// A frame that leaves the store between its insert and its push is not
+    /// queued; one that left and came back is.
+    #[test]
+    fn a_located_push_of_a_frame_that_left_the_store_ends_as_a_plain_one() {
+        for back in [false, true] {
+            let run = |with_places: bool| {
+                let store = FrameStore::new(2);
+                let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+                let insert = |seed: u8| {
+                    let hash = *tx(seed, 0).hash();
+                    let bytes = vec![Bytes::copy_from_slice(&hash[..])];
+                    store.insert_located(B256::repeat_byte(seed), bytes, vec![hash], Vec::new())
+                };
+                let first = insert(20).unwrap();
+                assert!(store.still_filed(&first));
+                insert(21).unwrap();
+                assert!(store.still_filed(&first));
+                insert(22).unwrap();
+                assert!(!store.still_filed(&first));
+                if back {
+                    assert!(store.still_filed(&insert(20).unwrap()));
+                    assert!(!store.still_filed(&first));
+                }
+                let (root, txs) = (B256::repeat_byte(20), vec![tx(20, 0)]);
+                if with_places {
+                    queue.push_located(&store, root, txs, first)
+                } else {
+                    queue.push(&store, root, txs)
+                }
+            };
+            assert_eq!(run(true), usize::from(back));
+            assert_eq!(run(false), usize::from(back));
+        }
+    }
+
+    /// Random frames that share transactions, come twice, leave a small store
+    /// before their push and are mined or given back in between: every push
+    /// queues as many, and the queue hands out the same in the same order,
+    /// with the places of the insert as with a lookup under the lock.
+    #[test]
+    fn located_pushes_decide_as_plain_ones_on_random_frames() {
+        use rand::{Rng, RngExt, SeedableRng};
+        fn below(rng: &mut impl Rng, end: usize) -> usize {
+            rng.random_range(0..end)
+        }
+        let mut left_before_push = 0;
+        for seed in 0..200u64 {
+            let mut run = |with_places: bool| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                let store = FrameStore::new(3);
+                let queue = leak(FrameQueue::new(Duration::from_secs(600)));
+                let mut nonces = [0u64; 4];
+                let mut frames: Vec<Vec<QueuedTx>> = Vec::new();
+                let mut waiting = Vec::new();
+                let mut trace = Vec::new();
+                let mut height = 0;
+                for _ in 0..120 {
+                    match below(&mut rng, 10) {
+                        0..=3 => {
+                            let again = !frames.is_empty() && below(&mut rng, 5) == 0;
+                            let txs = if again {
+                                frames[below(&mut rng, frames.len())].clone()
+                            } else {
+                                let mut txs = Vec::new();
+                                for _ in 0..1 + below(&mut rng, 4) {
+                                    let sender = below(&mut rng, 4);
+                                    // Now and then one that an earlier frame has.
+                                    let older = below(&mut rng, 4) == 0 && nonces[sender] > 0;
+                                    let nonce = nonces[sender] - u64::from(older);
+                                    nonces[sender] += u64::from(!older);
+                                    let one = tx(1 + sender as u8, nonce);
+                                    if txs.iter().all(|tx: &QueuedTx| tx.hash() != one.hash()) {
+                                        txs.push(one);
+                                    }
+                                }
+                                frames.push(txs.clone());
+                                txs
+                            };
+                            let hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+                            let root = n42_tx_types::frame_root(&hashes);
+                            let bytes = hashes
+                                .iter()
+                                .map(|h| Bytes::copy_from_slice(&h[..]))
+                                .collect();
+                            if let Some(at) = store.insert_located(root, bytes, hashes, Vec::new())
+                            {
+                                waiting.push((root, txs, at));
+                            }
+                        }
+                        4..=7 if !waiting.is_empty() => {
+                            let one = below(&mut rng, waiting.len());
+                            let (root, txs, at) = waiting.remove(one);
+                            left_before_push += usize::from(!store.still_filed(&at));
+                            trace.push(if with_places {
+                                queue.push_located(&store, root, txs, at)
+                            } else {
+                                queue.push(&store, root, txs)
+                            });
+                        }
+                        8 if !frames.is_empty() => {
+                            height += 1;
+                            let block = &frames[below(&mut rng, frames.len())];
+                            let mined: Vec<B256> = block.iter().map(|tx| *tx.hash()).collect();
+                            queue.mark_mined(&store, height, &mined);
+                        }
+                        9 if height > 0 => {
+                            queue.revert_mined(height);
+                            height -= 1;
+                        }
+                        _ => {}
+                    }
+                    trace.push(queue.pending());
+                }
+                (trace, walk_from(queue, (0, 0), usize::MAX).1)
+            };
+            let ((plain, handed), (located, same)) = (run(false), run(true));
+            assert_eq!(plain, located, "seed {seed}");
+            assert!(
+                !handed.is_empty() || plain.last() == Some(&0),
+                "seed {seed}"
+            );
+            assert_eq!(handed, same, "seed {seed}");
+        }
+        assert!(left_before_push > 400, "{left_before_push}");
     }
 
     #[test]

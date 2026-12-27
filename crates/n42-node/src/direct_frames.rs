@@ -155,7 +155,13 @@ pub fn check_and_advance(
 }
 
 /// Queues a kept frame's transactions for the builder, as the native path does.
-pub fn queue(root: B256, pooled: Vec<N42PooledTransaction>) -> usize {
+/// `located`: the places the store's insert gave them; without them they are
+/// looked up under the queue lock.
+pub fn queue(
+    root: B256,
+    pooled: Vec<N42PooledTransaction>,
+    located: Option<n42_tx_types::Located>,
+) -> usize {
     let now = std::time::Instant::now();
     let count = pooled.len();
     let queued = pooled
@@ -181,7 +187,11 @@ pub fn queue(root: B256, pooled: Vec<N42PooledTransaction>) -> usize {
         })
         .collect();
     let queue = crate::frame_queue::FrameQueue::global();
-    let pushed = queue.push(n42_tx_types::FrameStore::global(), root, queued);
+    let store = n42_tx_types::FrameStore::global();
+    let pushed = match located {
+        Some(located) => queue.push_located(store, root, queued, located),
+        None => queue.push(store, root, queued),
+    };
     QUEUED_BATCHES.fetch_add(1, Ordering::Relaxed);
     QUEUED_TXS.fetch_add(pushed as u64, Ordering::Relaxed);
     if pushed < count {
