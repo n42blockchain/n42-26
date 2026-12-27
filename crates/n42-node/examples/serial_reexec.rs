@@ -42,6 +42,13 @@
 //! the serial execution's. A wrong answer or an error exits 1, a sample
 //! that is not full exits 4. `N42_REEXEC_QUERY_FAULT=1` asks one block too
 //! late: a control, every answer must then be wrong.
+//!
+//! `N42_REEXEC_READ_BACK=20` replays nothing: it reads that many blocks, drawn
+//! at random among the loaded ones, from the node's disk and derives each
+//! one's transactions root from its transactions and its hash from its header.
+//! A wrong one, or fewer loaded blocks than asked for, exits 1.
+//! `N42_REEXEC_READ_BACK_FAULT=1` leaves out each block's last transaction: a
+//! control, every block must then be wrong.
 
 use alloy_consensus::BlockHeader as _;
 use alloy_genesis::Genesis;
@@ -55,8 +62,8 @@ use reth_evm::{
     execute::{BasicBlockExecutor, Executor},
 };
 use reth_provider::{
-    AccountReader, BlockHashReader, BlockNumReader, BlockReader, ChangeSetReader, HeaderProvider,
-    StateProviderFactory, TransactionVariant,
+    AccountReader, BlockBodyIndicesProvider, BlockHashReader, BlockNumReader, BlockReader,
+    ChangeSetReader, HeaderProvider, StateProviderFactory, TransactionVariant,
     providers::{BlockchainProvider, ProviderFactoryBuilder, ReadOnlyConfig},
 };
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
@@ -66,7 +73,11 @@ fn main() -> eyre::Result<()> {
     if args.len() < 3 {
         eyre::bail!("usage: serial_reexec <datadir> <genesis.json> [from] [to]");
     }
-    let genesis: Genesis = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;
+    let mut genesis: Genesis = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;
+    if std::env::var_os("N42_REEXEC_READ_BACK").is_some() {
+        // Nothing is executed: the allocation is not needed to read blocks.
+        genesis.alloc.clear();
+    }
     let chain_spec = Arc::new(ChainSpec::from_genesis(genesis.clone()));
     let runtime = reth_tasks::Runtime::test();
     let factory = ProviderFactoryBuilder::<N42Node>::default().open_read_only(
@@ -76,6 +87,50 @@ fn main() -> eyre::Result<()> {
     )?;
     let provider = factory.provider()?;
     let last = provider.last_block_number()?;
+    if let Ok(count) = std::env::var("N42_REEXEC_READ_BACK") {
+        let count: usize = count.parse()?;
+        let least: u64 =
+            std::env::var("N42_REEXEC_LOADED_MIN_TXS").map_or(Ok(1000), |v| v.parse())?;
+        let fault = std::env::var("N42_REEXEC_READ_BACK_FAULT").is_ok_and(|v| v == "1");
+        let mut loaded = Vec::new();
+        for number in 1..=last {
+            let body = provider
+                .block_body_indices(number)?
+                .ok_or_else(|| eyre::eyre!("block {number} has no body indices"))?;
+            if body.tx_count >= least {
+                loaded.push(number);
+            }
+        }
+        let mut drawn: Vec<u64> =
+            rand::seq::IndexedRandom::choose_multiple(loaded.as_slice(), &mut rand::rng(), count)
+                .copied()
+                .collect();
+        drawn.sort_unstable();
+        let (mut wrong, mut txs) = (0, 0);
+        for &number in &drawn {
+            let mut block = provider
+                .block_by_number(number)?
+                .ok_or_else(|| eyre::eyre!("block {number} has no stored body"))?;
+            if fault {
+                block.body.transactions.pop();
+            }
+            txs += block.body.transactions.len();
+            let root =
+                alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
+            let hash = block.header.hash_slow();
+            if root != block.header.transactions_root()
+                || provider.block_hash(number)? != Some(hash)
+            {
+                wrong += 1;
+            }
+        }
+        println!(
+            "read back: {} of {} loaded blocks drawn, {txs} transactions, {wrong} wrong; blocks {drawn:?}",
+            drawn.len(),
+            loaded.len()
+        );
+        std::process::exit(i32::from(wrong > 0 || drawn.len() < count || count == 0));
+    }
     let from: u64 = args.get(3).map(|v| v.parse()).transpose()?.unwrap_or(1);
     let to: u64 = args
         .get(4)
