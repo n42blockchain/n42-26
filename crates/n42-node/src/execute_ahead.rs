@@ -60,6 +60,9 @@ pub(crate) fn enabled() -> bool {
 /// genesis, and meaningful only on the sharded output with the prefix
 /// collected ahead.
 pub fn refusal(profile1_node: bool) -> Option<String> {
+    if let Some(refusal) = crate::prefix_ahead::chain_refusal(profile1_node) {
+        return Some(refusal);
+    }
     let var = |name: &str| std::env::var(name).ok();
     if var("N42_EXECUTE_AHEAD").as_deref() != Some("1") {
         return None;
@@ -217,7 +220,7 @@ pub(crate) fn launch(
     let job = std::thread::Builder::new()
         .name("execute-ahead".into())
         .spawn(move || {
-            let mut collected = crate::prefix_ahead::take(start)?;
+            let mut collected = crate::prefix_ahead::take(crate::frame_queue::FrameQueue::global(), start)?;
             let started = Instant::now();
             let count = collected.candidates.len();
             let consensus = match collected

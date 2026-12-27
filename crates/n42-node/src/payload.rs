@@ -806,7 +806,7 @@ where
                             crate::execute_ahead::enabled()
                                 .then(|| crate::execute_ahead::take(start))
                                 .flatten()
-                                .or_else(|| crate::prefix_ahead::take(start))
+                                .or_else(|| crate::prefix_ahead::take(queue, start))
                         });
                     let start = walk_start.unwrap_or((0, 0));
                     let walk = match ahead {

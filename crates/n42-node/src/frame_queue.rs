@@ -635,6 +635,34 @@ impl FrameQueue {
         }
         (transactions, next)
     }
+
+    /// Whether the unmined transactions from `start` up to `end` are those of
+    /// `handed`, at the same places: nothing in between was mined or given
+    /// back since they were walked. Reads the places only.
+    pub(crate) fn holds_exactly(
+        &self,
+        start: QueuePosition,
+        end: QueuePosition,
+        handed: &[(B256, QueuePosition)],
+    ) -> bool {
+        if end < start {
+            return false;
+        }
+        let inner = self.lock();
+        let held = inner
+            .entries
+            .range(start.0..=end.0)
+            .flat_map(|(&sequence, entry)| {
+                entry
+                    .transactions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tx)| tx.is_some())
+                    .map(move |(position, _)| (sequence, position as u32))
+            })
+            .filter(|at| *at >= start && *at < end);
+        held.eq(handed.iter().map(|(_, at)| *at))
+    }
 }
 
 type Rest = Box<dyn BestTransactions<Item = QueuedTx>>;
@@ -1016,9 +1044,9 @@ pub(crate) mod tests {
             max_txs: 3,
         };
         crate::prefix_ahead::spawn(queue, start, params);
-        assert!(crate::prefix_ahead::take((sequence, position)).is_none());
+        assert!(crate::prefix_ahead::take(queue, (sequence, position)).is_none());
         crate::prefix_ahead::spawn(queue, start, params);
-        let collected = crate::prefix_ahead::take(start).expect("collected from its start");
+        let collected = crate::prefix_ahead::take(queue, start).expect("collected from its start");
         let (walked, handed) = walk_from(queue, start, 3);
         let taken: Vec<B256> = collected.candidates.iter().map(|tx| *tx.hash()).collect();
         assert_eq!(taken, walked);
@@ -1035,13 +1063,189 @@ pub(crate) mod tests {
             ..params
         };
         crate::prefix_ahead::spawn(queue, start, small);
-        let collected = crate::prefix_ahead::take(start).unwrap();
+        let collected = crate::prefix_ahead::take(queue, start).unwrap();
         assert_eq!(collected.candidates.len(), 2);
         assert_eq!(
             collected.stopped.as_ref().map(|tx| *tx.hash()),
             Some(walked[2])
         );
         assert_eq!(collected.handed.len(), 3);
+    }
+
+    fn chain(chained: bool) -> &'static crate::prefix_ahead::Prefixes {
+        Box::leak(Box::new(crate::prefix_ahead::Prefixes::new(chained)))
+    }
+
+    fn chain_params(max_txs: usize) -> crate::prefix_ahead::Params {
+        crate::prefix_ahead::Params {
+            gas_limit: 30_000_000,
+            block_size_limit: Some(1 << 20),
+            withdrawals_rlp_length: 0,
+            beneficiary: Address::ZERO,
+            max_txs,
+        }
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn hashes(collected: &crate::prefix_ahead::Collected) -> Vec<B256> {
+        collected.candidates.iter().map(|tx| *tx.hash()).collect()
+    }
+
+    /// Frames of three, prefixes of two: each prefix taken is what the walk
+    /// hands out, never more than two are held, and without the switch only
+    /// the one asked for is.
+    #[test]
+    fn a_chain_of_prefixes_is_the_walk_and_holds_two_at_most() {
+        for chained in [true, false] {
+            let store = FrameStore::new(16);
+            let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+            for frame in 40..46u8 {
+                admit(
+                    &store,
+                    queue,
+                    frame,
+                    &[tx(frame, 0), tx(frame, 1), tx(frame, 2)],
+                );
+            }
+            let (walked, _) = walk_from(queue, (0, 0), 18);
+            let prefixes = chain(chained);
+            let mut start = (0, 0);
+            for round in 0..9 {
+                prefixes.ask(queue, start, chain_params(2));
+                let held = if chained { 2 } else { 1 };
+                until("the next one was not started", || {
+                    prefixes.starts().len() == held
+                });
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(prefixes.starts().len(), held);
+                let collected = prefixes.take(queue, start).expect("asked for");
+                assert_eq!(hashes(&collected), walked[2 * round..2 * round + 2]);
+                assert!(prefixes.starts().len() < held);
+                start = collected.end(start);
+            }
+            // The queue is used up: one that was asked for ends empty.
+            prefixes.ask(queue, start, chain_params(2));
+            assert!(prefixes.take(queue, start).unwrap().candidates.is_empty());
+        }
+    }
+
+    /// One made early on a dry queue waits, takes what comes, and ends short
+    /// once it is asked for.
+    #[test]
+    fn a_prefix_made_early_waits_for_transactions_until_it_is_asked_for() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        admit(&store, queue, 50, &[tx(50, 0), tx(50, 1), tx(50, 2)]);
+        let prefixes = chain(true);
+        prefixes.ask(queue, (0, 0), chain_params(2));
+        until("no second one", || prefixes.starts().len() == 2);
+        let first = prefixes.take(queue, (0, 0)).unwrap();
+        let start = first.end((0, 0));
+        // It holds one transaction and waits; three more come.
+        std::thread::sleep(Duration::from_millis(20));
+        let more = [tx(51, 0), tx(51, 1), tx(51, 2)];
+        admit(&store, queue, 51, &more);
+        std::thread::sleep(Duration::from_millis(20));
+        prefixes.ask(queue, start, chain_params(2));
+        let second = prefixes.take(queue, start).unwrap();
+        assert_eq!(second.candidates.len(), 2);
+        assert_eq!(hashes(&second)[1], *more[0].hash());
+        // The third has two of its two; the fourth none, and is not waited for.
+        let start = second.end(start);
+        prefixes.ask(queue, start, chain_params(2));
+        until("no fourth one", || prefixes.starts().len() == 2);
+        let third = prefixes.take(queue, start).unwrap();
+        assert_eq!(hashes(&third), [*more[1].hash(), *more[2].hash()]);
+        let fourth = prefixes.take(queue, third.end(start)).unwrap();
+        assert!(fourth.candidates.is_empty());
+    }
+
+    /// Another block wins and takes a transaction out of the prefix made
+    /// early: it is refused at the take and the build walks by itself. The
+    /// same when a transaction comes back in front of those collected.
+    #[test]
+    fn a_prefix_the_queue_no_longer_holds_is_refused_at_the_take() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        let frames: Vec<[_; 3]> = (60..64u8)
+            .map(|frame| [tx(frame, 0), tx(frame, 1), tx(frame, 2)])
+            .collect();
+        for (frame, txs) in (60..64u8).zip(&frames) {
+            admit(&store, queue, frame, txs);
+        }
+        let prefixes = chain(true);
+        prefixes.ask(queue, (0, 0), chain_params(3));
+        until("no second one", || prefixes.starts().len() == 2);
+        let start = prefixes.starts()[1];
+        std::thread::sleep(Duration::from_millis(20));
+        let other: Vec<B256> = frames[0]
+            .iter()
+            .chain([&frames[1][1]])
+            .map(|tx| *tx.hash())
+            .collect();
+        queue.mark_mined(&store, 5, &other);
+        prefixes.ask(queue, start, chain_params(3));
+        assert!(prefixes.take(queue, start).is_none());
+        assert!(
+            prefixes.starts().is_empty(),
+            "what came after it is dropped too"
+        );
+        // Asked again, it is what the queue holds now.
+        prefixes.ask(queue, start, chain_params(3));
+        let again = prefixes.take(queue, start).unwrap();
+        assert_eq!(
+            hashes(&again),
+            [
+                *frames[1][0].hash(),
+                *frames[1][2].hash(),
+                *frames[2][0].hash()
+            ]
+        );
+
+        // That block is replaced: its transaction is back in the middle.
+        prefixes.ask(queue, start, chain_params(3));
+        std::thread::sleep(Duration::from_millis(20));
+        let replaced: Vec<B256> = frames[0].iter().map(|tx| *tx.hash()).collect();
+        queue.mark_mined(&store, 5, &replaced);
+        assert!(prefixes.take(queue, start).is_none());
+    }
+
+    /// A build that ends elsewhere, or with other parameters, never gets a
+    /// prefix made early for another one.
+    #[test]
+    fn a_build_that_ends_elsewhere_replaces_the_whole_chain() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        for frame in 70..74u8 {
+            admit(
+                &store,
+                queue,
+                frame,
+                &[tx(frame, 0), tx(frame, 1), tx(frame, 2)],
+            );
+        }
+        let (walked, handed) = walk_from(queue, (0, 0), 12);
+        let prefixes = chain(true);
+        prefixes.ask(queue, (0, 0), chain_params(2));
+        until("no second one", || prefixes.starts().len() == 2);
+        // Another parent took one transaction only.
+        let start = handed[1].1;
+        prefixes.ask(queue, start, chain_params(2));
+        assert_eq!(prefixes.starts()[0], start);
+        assert!(prefixes.take(queue, (0, 0)).is_none());
+        until("no follower", || prefixes.starts().len() == 2);
+        assert_eq!(hashes(&prefixes.take(queue, start).unwrap()), walked[1..3]);
+        // The next one was made for blocks of two; a build of three asks.
+        let next = prefixes.starts()[0];
+        prefixes.ask(queue, next, chain_params(3));
+        assert_eq!(hashes(&prefixes.take(queue, next).unwrap()), walked[3..6]);
     }
 
     #[test]

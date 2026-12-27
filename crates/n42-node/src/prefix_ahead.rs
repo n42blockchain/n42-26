@@ -14,8 +14,24 @@
 //! checks used. A child whose walk starts elsewhere never sees it; one whose
 //! parameters differ gets its transactions back in walk order, as if it had
 //! walked them.
+//!
+//! `N42_PREFIX_AHEAD_CHAIN=1` (off by default): a full prefix that ends at a
+//! known place starts the collection of the one after it at once, so the
+//! block after next is collected while the next one still waits for its
+//! build. At most two are held, those being collected included. One made
+//! early waits for transactions when the queue runs dry, until its build asks
+//! for it, and is compared with the queue when it is taken.
 
-use std::{cell::RefCell, sync::Mutex, thread::JoinHandle};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::{Address, B256};
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
@@ -54,6 +70,7 @@ pub(crate) struct Collected {
     /// `N42_CONVERT_AHEAD=1`: each candidate as the block carries it, in
     /// the run's slots, made here off the build's path.
     pub converted: Option<Vec<std::sync::OnceLock<alloy_consensus::transaction::Recovered<n42_tx_types::N42TxEnvelope>>>>,
+    pub steps: Steps,
 }
 
 impl Collected {
@@ -123,42 +140,243 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("N42_PREFIX_AHEAD").is_ok_and(|v| v == "1"))
 }
 
-type Pending = (QueuePosition, JoinHandle<Collected>);
+/// Whether a full prefix starts the collection of the one after it
+/// (`N42_PREFIX_AHEAD_CHAIN=1`).
+fn chain_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_PREFIX_AHEAD_CHAIN").is_ok_and(|v| v == "1"))
+}
 
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// Why this node must not start with `N42_PREFIX_AHEAD_CHAIN=1`, or `None`
+/// when it may (or the switch is off): a bench-only switch, never on a
+/// Profile-1 genesis, and meaningful only with runs made ahead.
+pub fn chain_refusal(profile1_node: bool) -> Option<String> {
+    chain_refusal_from(profile1_node, |name| std::env::var(name).ok())
+}
 
-/// Starts collecting the prefix that starts at `start`, replacing one not
-/// taken.
-pub(crate) fn spawn(queue: &'static FrameQueue, start: QueuePosition, params: Params) {
-    let job = std::thread::Builder::new()
-        .name("prefix-ahead".into())
-        .spawn(move || collect(queue, start, params));
-    match job {
-        Ok(job) => {
-            *PENDING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((start, job));
+fn chain_refusal_from(profile1_node: bool, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let on = |name: &str| var(name).as_deref() == Some("1");
+    if !on("N42_PREFIX_AHEAD_CHAIN") {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_PREFIX_AHEAD_CHAIN refused: {why}"));
+    if !on("N42_BENCH_UNSAFE") {
+        return refuse("a bench-only switch; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if !on("N42_PREFIX_AHEAD") || !on("N42_EXECUTE_AHEAD") {
+        return refuse("needs N42_PREFIX_AHEAD=1 and N42_EXECUTE_AHEAD=1");
+    }
+    None
+}
+
+/// Most prefixes held at once, those still being collected included.
+const MAX_HELD: usize = 2;
+
+/// How long a prefix collected early sleeps before it looks at a dry queue
+/// again.
+const DRY_WAIT: Duration = Duration::from_millis(1);
+
+/// Collected before any build asked: a dry queue is waited for.
+const EARLY: u8 = 0;
+/// A build asked for it: it ends with what the queue holds.
+const WANTED: u8 = 1;
+/// Nobody will take it.
+const DROPPED: u8 = 2;
+
+/// What a collection and its holder tell each other.
+#[derive(Default)]
+struct Link {
+    state: AtomicU8,
+    /// Where a full prefix ended. Set and read under the holder's lock.
+    end: OnceLock<QueuePosition>,
+}
+
+struct Held {
+    start: QueuePosition,
+    params: Params,
+    link: Arc<Link>,
+    job: JoinHandle<Collected>,
+}
+
+/// The prefixes collected ahead, in the order of the queue.
+pub(crate) struct Prefixes {
+    chained: bool,
+    held: Mutex<VecDeque<Held>>,
+}
+
+impl Prefixes {
+    pub(crate) const fn new(chained: bool) -> Self {
+        Self {
+            chained,
+            held: Mutex::new(VecDeque::new()),
         }
-        Err(error) => {
-            tracing::debug!(target: "n42::payload", %error, "prefix-ahead thread not started");
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Held>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn drop_all(held: &mut VecDeque<Held>) {
+        for one in held.drain(..) {
+            one.link.state.store(DROPPED, Ordering::Release);
         }
+    }
+
+    /// A build ended at `start` and asks for the prefix from there: the one
+    /// being collected early, or a new one in place of all that are held.
+    pub(crate) fn ask(
+        &'static self,
+        queue: &'static FrameQueue,
+        start: QueuePosition,
+        params: Params,
+    ) {
+        let mut held = self.lock();
+        if self.chained
+            && let Some(at) = held
+                .iter()
+                .position(|one| one.start == start && one.params == params)
+        {
+            for passed in held.drain(..at) {
+                passed.link.state.store(DROPPED, Ordering::Release);
+            }
+            let link = Arc::clone(&held[0].link);
+            link.state.store(WANTED, Ordering::Release);
+            if let Some(end) = link.end.get() {
+                self.follow(&mut held, queue, *end, params);
+            }
+            return;
+        }
+        Self::drop_all(&mut held);
+        self.start(&mut held, queue, start, params, WANTED);
+    }
+
+    /// Starts the prefix after one that was asked for and ended at `end`.
+    fn follow(
+        &'static self,
+        held: &mut VecDeque<Held>,
+        queue: &'static FrameQueue,
+        end: QueuePosition,
+        params: Params,
+    ) {
+        if self.chained && held.len() < MAX_HELD && held.iter().all(|one| one.start != end) {
+            self.start(held, queue, end, params, EARLY);
+        }
+    }
+
+    fn start(
+        &'static self,
+        held: &mut VecDeque<Held>,
+        queue: &'static FrameQueue,
+        start: QueuePosition,
+        params: Params,
+        state: u8,
+    ) {
+        let link = Arc::new(Link {
+            state: AtomicU8::new(state),
+            end: OnceLock::new(),
+        });
+        let own = Arc::clone(&link);
+        let job = std::thread::Builder::new()
+            .name("prefix-ahead".into())
+            .spawn(move || {
+                let mut collected = collect(queue, start, params, &own.state);
+                self.ended(queue, &collected, start, &own);
+                finish(&mut collected, &own.state);
+                collected
+            });
+        match job {
+            Ok(job) => held.push_back(Held {
+                start,
+                params,
+                link,
+                job,
+            }),
+            Err(error) => {
+                tracing::debug!(target: "n42::payload", %error, "prefix-ahead thread not started");
+            }
+        }
+    }
+
+    /// The walk of a prefix is over: the next one may start at its end.
+    fn ended(
+        &'static self,
+        queue: &'static FrameQueue,
+        collected: &Collected,
+        start: QueuePosition,
+        link: &Link,
+    ) {
+        if !self.chained
+            || collected.stopped.is_some()
+            || collected.candidates.len() < collected.params.max_txs
+        {
+            return;
+        }
+        let mut held = self.lock();
+        let end = collected.end(start);
+        let _ = link.end.set(end);
+        if link.state.load(Ordering::Acquire) == WANTED {
+            self.follow(&mut held, queue, end, collected.params);
+        }
+    }
+
+    /// The prefix collected from `start`, if one was started there and still
+    /// is what the queue holds.
+    pub(crate) fn take(&self, queue: &FrameQueue, start: QueuePosition) -> Option<Collected> {
+        let one = {
+            let mut held = self.lock();
+            let at = held.iter().position(|one| one.start == start)?;
+            let one = held.remove(at)?;
+            // It must not go on waiting for transactions.
+            one.link.state.store(WANTED, Ordering::Release);
+            one
+        };
+        let waited = Instant::now();
+        let collected = one.job.join().ok()?;
+        metrics::histogram!("n42_prefix_ahead_join_ms")
+            .record(waited.elapsed().as_secs_f64() * 1000.0);
+        if self.chained && !queue.holds_exactly(start, collected.end(start), &collected.handed) {
+            // Another block took some of it, or gave some back.
+            Self::drop_all(&mut self.lock());
+            metrics::counter!("n42_prefix_ahead_stale_total").increment(1);
+            tracing::info!(target: "n42::payload", "N42_PREFIX_AHEAD: the queue changed under a prefix, dropped");
+            return None;
+        }
+        Some(collected)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn starts(&self) -> Vec<QueuePosition> {
+        self.lock().iter().map(|one| one.start).collect()
     }
 }
 
-/// The prefix collected from `start`, if one was started there.
-pub(crate) fn take(start: QueuePosition) -> Option<Collected> {
-    let pending = PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take_if(|(at, _)| *at == start)?;
-    let waited = std::time::Instant::now();
-    let collected = pending.1.join().ok()?;
-    metrics::histogram!("n42_prefix_ahead_join_ms").record(waited.elapsed().as_secs_f64() * 1000.0);
-    Some(collected)
+/// The node's prefixes.
+fn prefixes() -> &'static Prefixes {
+    static PREFIXES: OnceLock<Prefixes> = OnceLock::new();
+    PREFIXES.get_or_init(|| Prefixes::new(chain_enabled()))
 }
 
-fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> Collected {
-    let started = std::time::Instant::now();
+/// Asks for the prefix that starts at `start`, in place of any other.
+pub(crate) fn spawn(queue: &'static FrameQueue, start: QueuePosition, params: Params) {
+    prefixes().ask(queue, start, params);
+}
+
+/// The prefix collected from `start`, if one was started there.
+pub(crate) fn take(queue: &FrameQueue, start: QueuePosition) -> Option<Collected> {
+    prefixes().take(queue, start)
+}
+
+/// Walks the queue from `start` until the prefix is full or ends. A dry queue
+/// ends it too, unless it is collected early.
+fn collect(
+    queue: &'static FrameQueue,
+    start: QueuePosition,
+    params: Params,
+    state: &AtomicU8,
+) -> Collected {
     let mut collected = Collected {
         params,
         candidates: Vec::with_capacity(params.max_txs),
@@ -170,15 +388,31 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
         handed: Vec::with_capacity(params.max_txs),
         groups: None,
         converted: None,
+        steps: Steps::default(),
+    };
+    let mut steps = Steps {
+        early: state.load(Ordering::Acquire) == EARLY,
+        ..Default::default()
     };
     let sized = params.block_size_limit.is_some();
     let mut cursor = start;
     'walk: while collected.candidates.len() < params.max_txs {
+        let asked = Instant::now();
         let (transactions, next) = queue.walk(cursor);
+        steps.walk += asked.elapsed();
         if next == cursor {
+            if state.load(Ordering::Acquire) != EARLY {
+                break;
+            }
+            std::thread::sleep(DRY_WAIT);
+            steps.dry += asked.elapsed();
+            continue;
+        }
+        if state.load(Ordering::Acquire) == DROPPED {
             break;
         }
         cursor = next;
+        let checking = Instant::now();
         for (at, tx) in transactions {
             collected.handed.push((*tx.hash(), at));
             let Some((to, plain, length)) = check(&tx, params.beneficiary, sized) else {
@@ -203,14 +437,42 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
             collected.lengths.push(length);
             collected.candidates.push(tx);
             if collected.candidates.len() >= params.max_txs {
+                steps.check += checking.elapsed();
                 break 'walk;
             }
         }
+        steps.check += checking.elapsed();
     }
+    collected.steps = steps;
+    collected
+}
+
+/// How long the steps of a collection took.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Steps {
+    early: bool,
+    /// The queue's lock and the handles copied under it.
+    walk: Duration,
+    /// Each transaction's fields read, checked and noted.
+    check: Duration,
+    /// Waiting for transactions, not in the others.
+    dry: Duration,
+}
+
+/// Makes what a run needs besides the candidates.
+fn finish(collected: &mut Collected, state: &AtomicU8) {
+    if state.load(Ordering::Acquire) == DROPPED {
+        return;
+    }
+    let started = Instant::now();
     if partition_ahead_enabled() {
-        collected.groups =
-            n42_execution::parallel_common::partition_by_sender(&collected.keys, params.beneficiary).ok();
+        collected.groups = n42_execution::parallel_common::partition_by_sender(
+            &collected.keys,
+            collected.params.beneficiary,
+        )
+        .ok();
     }
+    let partition = started.elapsed();
     if convert_ahead_enabled() {
         use rayon::prelude::*;
         collected.converted = Some(
@@ -222,9 +484,26 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
                 .collect(),
         );
     }
-    metrics::histogram!("n42_prefix_ahead_collect_ms")
-        .record(started.elapsed().as_secs_f64() * 1000.0);
-    collected
+    let convert = started.elapsed() - partition;
+    let steps = collected.steps;
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    let total = steps.walk + steps.check + partition + convert;
+    metrics::histogram!("n42_prefix_ahead_collect_ms").record(ms(total));
+    if collected.candidates.len() >= 10_000 {
+        tracing::info!(
+            target: "n42::payload",
+            candidates = collected.candidates.len(),
+            groups = collected.groups.as_ref().map_or(0, Vec::len),
+            early = steps.early,
+            total_ms = ms(total),
+            walk_ms = ms(steps.walk),
+            check_ms = ms(steps.check),
+            partition_ms = ms(partition),
+            convert_ms = ms(convert),
+            dry_ms = ms(steps.dry),
+            "N42_PREFIX_AHEAD: prefix collected"
+        );
+    }
 }
 
 /// Whether a prefix collected ahead also converts its candidates to the
@@ -273,4 +552,30 @@ pub(crate) fn reset_handed() {
 /// The place after the last transaction a walk on this thread handed out.
 pub(crate) fn last_handed() -> Option<QueuePosition> {
     LAST_HANDED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chain_refusal_from;
+
+    #[test]
+    fn the_chain_is_refused_on_profile1_and_outside_its_bench_shape() {
+        let shape = [
+            "N42_PREFIX_AHEAD_CHAIN",
+            "N42_BENCH_UNSAFE",
+            "N42_PREFIX_AHEAD",
+            "N42_EXECUTE_AHEAD",
+        ];
+        let refusal = |profile1: bool, off: &str| {
+            chain_refusal_from(profile1, |name| {
+                (name != off && shape.contains(&name)).then(|| "1".to_owned())
+            })
+        };
+        assert_eq!(refusal(false, ""), None);
+        assert_eq!(refusal(true, "N42_PREFIX_AHEAD_CHAIN"), None);
+        assert!(refusal(true, "").is_some());
+        for needed in &shape[1..] {
+            assert!(refusal(false, needed).is_some(), "{needed}");
+        }
+    }
 }
