@@ -2678,6 +2678,29 @@ mod tests {
     /// Profile 1: the observer's native import checks the header before
     /// `new_payload`; every V1 import refusal is refused.
     #[tokio::test]
+    async fn profile1_observer_takes_a_commit_qc_300_blocks_down() {
+        use crate::profile1_reth_gate::tests::{child_with_qc, linked_chain};
+        use n42_chainspec::profile1::profile1_chain_spec;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
+        let genesis = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let (_, config, genesis) = profile1_chain_spec(&genesis).unwrap();
+        let below = linked_chain(301);
+        for forged in [false, true] {
+            let mut gate =
+                crate::profile1_header::Profile1ImportGate::new(&config, genesis.clone()).unwrap();
+            for header in &below {
+                gate.seed(header.clone());
+            }
+            let (observer, _command_rx, _priority_rx) = test_observer();
+            let mut observer = observer.with_profile1_gate(gate);
+            let block = child_with_qc(&below[300], &below[0], forged);
+            n42_consensus::remember_gov5_native_header(&block.encode());
+            assert_eq!(observer.profile1_admit(block.hash(), None, "test"), !forged);
+        }
+    }
+
+    #[tokio::test]
     async fn profile1_observer_import_refuses_every_v1_header_refusal() {
         use alloy_primitives::hex;
         use n42_chainspec::profile1::{Profile1Header, profile1_chain_spec};
