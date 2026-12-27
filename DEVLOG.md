@@ -338,3 +338,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-321-first-start-note-20261226](docs/devlog-321-first-start-note-20261226.md) — `first_start.json`: how a member's directory was first started, and every halt since
 - [devlog-323-handover-of-a-vote-record-20261226](docs/devlog-323-handover-of-a-vote-record-20261226.md) — a validator moves to a new directory with its lock and vote floor: `export-handover`, `--consensus.handover`
 - [devlog-324-deposit-log-in-a-build-20261226](docs/devlog-324-deposit-log-in-a-build-20261226.md) — a transaction with a malformed deposit log is left out of a build; the start names genesis accounts with only storage
+- [devlog-326-deps-update-20261227](docs/devlog-326-deps-update-20261227.md) — 164 packages, jemalloc 5.4, libp2p from git to the release 0.57.1; what stays and why
