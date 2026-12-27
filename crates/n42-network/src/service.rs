@@ -4860,6 +4860,11 @@ impl NetworkService {
                     return;
                 }
                 match decode_gov5_gossip_message(&request.data) {
+                    // A connection that ends reads as the end of its streams:
+                    // nothing came, and the sender counts nothing as delivered.
+                    Err(_) if request.data.is_empty() => {
+                        tracing::debug!(%peer, "Gov5 direct consensus stream ended empty");
+                    }
                     // AM36 rule 1 / item 5 on Profile 1, as on the gossip
                     // topics: a message with a field out of range (a
                     // proposal whose justify QC is not for an earlier view
