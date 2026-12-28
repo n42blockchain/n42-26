@@ -5288,6 +5288,10 @@ fn main() {
                         "n42-frame-queue-canonical",
                         Box::pin(async move {
                             use tokio::sync::broadcast::error::RecvError;
+                            // Who drops a block's last reference frees all
+                            // of it: done here and beside, so that no other
+                            // reader spends its time on it.
+                            let mut held = std::collections::VecDeque::new();
                             loop {
                                 let notification = match canonical.recv().await {
                                     Ok(notification) => notification,
@@ -5299,6 +5303,7 @@ fn main() {
                                         continue;
                                     }
                                 };
+                                let started = std::time::Instant::now();
                                 // A reorg takes blocks off the chain: their
                                 // transactions are offered again.
                                 if let Some(reverted) = notification.reverted() {
@@ -5319,6 +5324,20 @@ fn main() {
                                         block.header().number,
                                         &hashes,
                                     );
+                                }
+                                info!(
+                                    target: "n42::pool",
+                                    block = committed.tip().header().number,
+                                    ms = started.elapsed().as_millis() as u64,
+                                    unread = canonical.len(),
+                                    live = held.len() + 1,
+                                    "N42_CANON_READ: frame queue done with a block"
+                                );
+                                drop(notification);
+                                held.push_back(committed);
+                                while held.front().is_some_and(|block| std::sync::Arc::strong_count(block) == 1) {
+                                    let block = held.pop_front();
+                                    tokio::task::spawn_blocking(move || drop(block));
                                 }
                             }
                         }),
