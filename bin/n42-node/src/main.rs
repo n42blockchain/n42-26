@@ -2504,6 +2504,10 @@ fn main() {
         let dirs = [datadir.data_dir(), Path::new(&node_dir)];
         if let Err(error) = cp1_import::refuse_unfinished_import(&dirs)
             .and_then(|()| Ok(n42_consensus_service::persistence::refuse_retired(&dirs)?))
+            .and_then(|()| {
+                let native = n42_chainspec::native::is_n42_native(&node.chain.genesis);
+                Ok(n42_consensus_service::persistence::check_chain_mode(dirs[0], native)?)
+            })
         {
             eprintln!("Error: {error}");
             std::process::exit(1);

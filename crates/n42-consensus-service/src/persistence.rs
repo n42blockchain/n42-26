@@ -690,6 +690,34 @@ pub fn refuse_retired(dirs: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
+/// In a node's datadir: `n42` or `ethereum`, the mode its database was made in.
+pub const CHAIN_MODE_FILE: &str = "n42_chain_mode";
+
+/// Refuses the datadir of the other mode: an N42 mark in the genesis changes
+/// the rules but not always the genesis hash, which is all reth compares. A
+/// datadir without the file gets it. Call before the database is opened.
+pub fn check_chain_mode(datadir: &Path, native: bool) -> io::Result<()> {
+    let mode = if native { "n42" } else { "ethereum" };
+    let path = datadir.join(CHAIN_MODE_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(stored) if stored == mode => Ok(()),
+        Ok(stored) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} holds a database made in mode {stored:?} ({CHAIN_MODE_FILE}), and this genesis means mode {mode:?}",
+                datadir.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(datadir)?;
+            let written = path.with_extension("tmp");
+            std::fs::write(&written, mode)?;
+            std::fs::rename(written, path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Profile-1 nodes have written 32 bytes since 81e5dfaf (pin 675a9448 has it), so a
 /// log of 8, 16 or 24 bytes is taken for a file that was cut off, not for an older
 /// format. Only development builds before that wrote less.
@@ -6033,6 +6061,19 @@ mod tests {
             assert_eq!(std::fs::read_dir(retired.path()).unwrap().count(), 1);
         }
         refuse_retired(&[Path::new("/nonexistent/n42")]).unwrap();
+    }
+
+    #[test]
+    fn each_chain_mode_refuses_the_datadir_of_the_other() {
+        for native in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let datadir = dir.path().join("new");
+            check_chain_mode(&datadir, native).unwrap();
+            check_chain_mode(&datadir, native).unwrap();
+            let error = check_chain_mode(&datadir, !native).unwrap_err().to_string();
+            assert!(error.contains("made in mode"), "{error}");
+            check_chain_mode(&datadir, native).unwrap();
+        }
     }
 
 }
