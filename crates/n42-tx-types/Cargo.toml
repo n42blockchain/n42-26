@@ -31,6 +31,8 @@ alloy-network.workspace = true
 reth-rpc-traits = "0.9.0"
 # The fixed-size cache reth's sender-recovery cache is built on (`sender_cache.rs`).
 fixed-cache = "0.1.11"
+pqcrypto-falcon = "0.4.1"
+pqcrypto-traits = "0.3.5"
 
 [dev-dependencies]
 serde_json.workspace = true

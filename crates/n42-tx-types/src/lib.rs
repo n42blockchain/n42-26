@@ -8,6 +8,7 @@ pub mod alt_sig;
 mod compact;
 pub mod envelope;
 pub mod execution;
+pub mod falcon;
 pub mod frame;
 pub mod frame_store;
 pub mod primitives;
@@ -18,6 +19,7 @@ pub use alt_sig::{
     ED25519_SIGNATURE_LEN, TxAltSig, verify_batch,
 };
 pub use envelope::{N42PooledTxEnvelope, N42PooledTxType, N42TxEnvelope, N42TxType};
+pub use falcon::{ALG_FALCON512, FALCON_TX_TYPE_ID, FalconError, FalconTx, TxFalcon};
 pub use frame::{
     AttestVerdict, FRAME_ATTESTATION_LEN, FrameAttestation, FrameGateways, MAX_FRAME_ATTESTATIONS,
     binary_merkle_root, frame_attest_message, frame_blocks_requested, frame_root, frame_tree_root,
