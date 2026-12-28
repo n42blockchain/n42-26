@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(tx_batch_verdict(std::slice::from_ref(&blob)), Ignore);
         assert_eq!(tx_batch_verdict(&[eip1559, blob]), Ignore);
         assert_eq!(
-            tx_batch_verdict(&[legacy, Bytes::from_static(&[0x05, 0xc0])]),
+            tx_batch_verdict(&[legacy.clone(), Bytes::from_static(&[0x05, 0xc0])]),
             Ignore
         );
         assert_eq!(tx_batch_verdict(&[]), Ignore);
@@ -501,6 +501,8 @@ mod tests {
         let broken = Bytes::from_static(&[0x05, 0xc0]);
         assert_eq!(batch_verdict(std::slice::from_ref(&falcon), false), Ignore);
         assert_eq!(batch_verdict(std::slice::from_ref(&broken), false), Ignore);
+        // One batch with ordinary transactions beside it passes whole.
+        assert_eq!(batch_verdict(&[legacy, falcon.clone()], true), Accept);
         assert_eq!(batch_verdict(&[falcon], true), Accept);
         assert_eq!(batch_verdict(&[broken], true), Reject);
     }

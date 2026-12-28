@@ -355,6 +355,25 @@ mod tests {
         large.remove(2);
         assert_eq!(back, large);
         assert!(encode_gossip_messages(&[]).is_empty());
+
+        // 210 transactions of type 0x05 are under the first cap and over the
+        // second one: every one leaves.
+        let falcon = |nonce| {
+            let tx = n42_tx_types::TxFalcon {
+                nonce,
+                pubkey: vec![9; 897].into(),
+                ..Default::default()
+            };
+            Bytes::from(n42_tx_types::FalconTx::new(tx, vec![0x39; 666].into()).encoded_2718())
+        };
+        let falcons: Vec<Bytes> = (0..210).map(falcon).collect();
+        let messages = encode_gossip_messages(&falcons);
+        assert!(messages.len() > 1);
+        let back: Vec<Bytes> = messages
+            .iter()
+            .flat_map(|m| decode_gossip_message(m).unwrap())
+            .collect();
+        assert_eq!(back, falcons);
     }
 
     #[test]
