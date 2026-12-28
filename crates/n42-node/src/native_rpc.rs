@@ -136,3 +136,27 @@ where
 pub fn deferred_logs_bloom(genesis: &alloy_genesis::Genesis) -> bool {
     n42_chainspec::profile1::genesis_declares_profile(genesis)
 }
+
+/// `n42_getPQCapabilities` (`docs/spec/N42_TX_0x05.md`): what a wallet needs
+/// to know before it signs a 0x05 transaction. `valid`: whether the next block
+/// may carry the type; `None` where the genesis names no height.
+pub fn pq_capabilities_module(
+    chain_id: u64,
+    valid: Option<crate::p1_admission::PqTxValidFn>,
+) -> jsonrpsee::RpcModule<()> {
+    let mut module = jsonrpsee::RpcModule::new(());
+    module
+        .register_method("n42_getPQCapabilities", move |_, _| {
+            serde_json::json!({
+                "protocol": "n42-pq-v1",
+                "transactionType": "0x05",
+                "algorithm": "Falcon-512",
+                "signatureEncoding": "padded-666",
+                "publicKeyMode": 0,
+                "chainId": format!("{chain_id:#x}"),
+                "enabled": valid.as_ref().is_some_and(|valid| valid()),
+            })
+        })
+        .expect("a fresh module has no n42_getPQCapabilities");
+    module
+}

@@ -3960,6 +3960,18 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+                let genesis = &ctx.config().chain.genesis;
+                let pq_tx_valid = n42_chainspec::native::pq_tx_block(genesis)
+                    .map_err(|error| eyre::eyre!(error))?
+                    .map(|first| {
+                        n42_node::p1_admission::pq_tx_valid_from(ctx.provider().clone(), first)
+                    });
+                let chain_id = genesis.config.chain_id;
+                ctx.modules
+                    .merge_configured(n42_node::native_rpc::pq_capabilities_module(
+                        chain_id,
+                        pq_tx_valid,
+                    ))?;
                 // `eth_getTransactionCount(.., "pending")` from the latest
                 // state plus the sender's own pooled transactions, never the
                 // locally built pending block (which counts the nonce bumps
