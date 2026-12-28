@@ -529,6 +529,11 @@ pub struct Gov5QmdbStateRootStore {
     frame_overlap: AtomicBool,
     /// [`CommitParts`] that exist now.
     commit_parts: Arc<AtomicUsize>,
+    /// Whether a commit's displaced records are freed off its path
+    /// (`N42_ROOT_EARLIER=1`, off by default).
+    frees_apart: bool,
+    /// The thread freeing the last commit's displaced records.
+    freeing: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// Read views [`Gov5QmdbStateRootStore::enable_read_views`] keeps whatever
@@ -806,6 +811,8 @@ impl Gov5QmdbStateRootStore {
             #[cfg(test)]
             frame_overlap: AtomicBool::new(false),
             commit_parts: Arc::default(),
+            frees_apart: crate::execute_ahead::root_earlier(),
+            freeing: Mutex::new(None),
         })
     }
 
@@ -1796,8 +1803,16 @@ impl Gov5QmdbStateRootStore {
             };
             Self::push_applied(&mut state, block_hash, parent_hash, undo)
         };
+        // Freeing them takes about as long as the rest of the commit, and a
+        // child's root job waits for the state lock: off this path they are
+        // freed once the block is committed.
+        let mut held = (Vec::new(), Vec::new());
         let free_started = std::time::Instant::now();
-        drop(displaced);
+        if self.frees_apart {
+            held.0 = displaced;
+        } else {
+            drop(displaced);
+        }
         let undo_free = free_started.elapsed();
         let stored = IndexedQmdbBlock::resident(stored);
         let resident_bytes = stored.resident_bytes();
@@ -1862,7 +1877,11 @@ impl Gov5QmdbStateRootStore {
             .wal = location;
         let displaced = Self::trim_operations(&mut state);
         let free_started = std::time::Instant::now();
-        drop(displaced);
+        if self.frees_apart {
+            held.1 = displaced;
+        } else {
+            drop(displaced);
+        }
         let operations_free = free_started.elapsed();
         let trim_done = std::time::Instant::now();
         if let Some(view) = read_view
@@ -1876,6 +1895,11 @@ impl Gov5QmdbStateRootStore {
         }
         lock_hold += publish_started.elapsed();
         drop(state);
+        let handed = std::time::Instant::now();
+        if !held.0.is_empty() || !held.1.is_empty() {
+            self.free_apart(held);
+        }
+        let free_wait = handed.elapsed();
         qualification_abort_at("qmdb_committed");
         metrics::counter!("n42_qmdb_commit_outcomes_total", "outcome" => "committed").increment(1);
         metrics::histogram!("n42_qmdb_lock_hold_ms", "operation" => "commit")
@@ -1904,12 +1928,30 @@ impl Gov5QmdbStateRootStore {
                 undo_free_ms = undo_free.as_secs_f64() * 1_000.0,
                 publish_lock_wait_ms = publish_lock_wait.as_secs_f64() * 1_000.0,
                 operations_free_ms = operations_free.as_secs_f64() * 1_000.0,
+                free_wait_ms = free_wait.as_secs_f64() * 1_000.0,
                 publish_ms = ms(trim_done, done),
                 "N42_QMDB_COMMIT_STAGES: loaded block committed"
             );
         }
         self.maybe_rebase_in_background();
         Ok(root)
+    }
+
+    /// Frees `displaced` on a thread of its own, after the records handed
+    /// over before it are gone: at most one commit's wait to be freed.
+    fn free_apart<T: Send + 'static>(&self, displaced: T) {
+        let mut freeing = self
+            .freeing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = freeing.take() {
+            let _ = job.join();
+        }
+        // A thread that does not start drops the closure, and them, here.
+        *freeing = std::thread::Builder::new()
+            .name("qmdb-free".into())
+            .spawn(move || drop(displaced))
+            .ok();
     }
 
     fn wal_location(&self, offset: u64, frame: &[u8]) -> QmdbWalLocation {
@@ -4516,11 +4558,45 @@ mod tests {
     }
 
     #[test]
+    fn a_commits_records_wait_for_those_before_them_to_be_freed() {
+        struct Slow(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        let (store, _) = store();
+        let store = Arc::new(store);
+        let (release, held) = std::sync::mpsc::channel();
+        let freed = Arc::new(AtomicBool::new(false));
+        store.free_apart(Slow(held, Arc::clone(&freed)));
+        let next = {
+            let (store, freed) = (Arc::clone(&store), Arc::clone(&freed));
+            std::thread::spawn(move || {
+                store.free_apart(());
+                freed.load(Ordering::SeqCst)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!next.is_finished());
+        release.send(()).unwrap();
+        assert!(next.join().unwrap());
+    }
+
+    #[test]
     fn cold_operation_budget_preserves_versions_and_failed_append_retry() {
+        for frees_apart in [false, true] {
+            cold_operation_budget(frees_apart);
+        }
+    }
+
+    fn cold_operation_budget(frees_apart: bool) {
         let (base, snapshot) = store();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cold.bin");
-        let store = persistent_store(&base, &snapshot, &path);
+        let mut store = persistent_store(&base, &snapshot, &path);
+        store.frees_apart = frees_apart;
         {
             let mut state = store.state.lock().unwrap();
             state.operations_budget = 1;

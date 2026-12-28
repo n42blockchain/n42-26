@@ -104,7 +104,9 @@ const ROOT_SWITCH: &str = "N42_ROOT_EARLIER";
 
 /// Whether a block's root job starts earlier (`N42_ROOT_EARLIER=1`, off by
 /// default): a run made ahead also makes and sorts the QMDB operations of
-/// its own shards. They live in the run and are dropped with it.
+/// its own shards, which live in the run and are dropped with it, and the
+/// parent's QMDB commit frees what it displaced after it is done, on a
+/// thread of its own.
 pub(crate) fn root_earlier() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var(ROOT_SWITCH).is_ok_and(|v| v == "1"))
