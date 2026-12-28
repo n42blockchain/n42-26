@@ -2265,6 +2265,11 @@ fn main() {
         // SAFETY: Called from main() before any threads are spawned.
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+    // The node's threads run with 8 MiB of stack unless the operator sets it.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        // SAFETY: as above, no other thread runs yet.
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
 
     // Reads one directory and starts no node.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == handover_export::COMMAND) {
