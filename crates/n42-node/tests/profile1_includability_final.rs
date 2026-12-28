@@ -189,6 +189,12 @@ fn chain_with(edit: impl FnOnce(&mut Value)) -> Chain {
     }
 }
 
+/// The base fee of block 1: an eighth under the empty genesis block's.
+fn base_fee(chain: &Chain) -> u64 {
+    let genesis = chain.spec.genesis_header().base_fee_per_gas.unwrap();
+    genesis - genesis / 8
+}
+
 fn genesis_model(spec: &ChainSpec) -> Model {
     spec.genesis
         .alloc
@@ -386,7 +392,7 @@ fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
         parent_hash: chain.spec.genesis_hash(),
         beneficiary: chain.coinbase,
         gas_limit: chain.config.gas_limit,
-        base_fee_per_gas: Some(BASE_FEE),
+        base_fee_per_gas: Some(base_fee(chain)),
         parent_beacon_block_root: Some(B256::ZERO),
         withdrawals_root: Some(EMPTY_ROOT_HASH),
         blob_gas_used: Some(0),
@@ -432,7 +438,7 @@ fn proposal(chain: &Chain, raw: &[Bytes], shape: Shape) -> ExecutionData {
     let genesis_hash = chain.genesis_header.hash();
     let fields = ExecutedFields::carried_by(&chain.genesis_header.header);
     let timestamp = chain.spec.genesis.timestamp + 1 + salt();
-    let base_fee = shape.base_fee.unwrap_or(BASE_FEE);
+    let base_fee = shape.base_fee.unwrap_or(base_fee(chain));
     let mut transactions_root =
         alloy_consensus::proofs::ordered_trie_root_with_encoder(raw, |tx, buf| {
             buf.extend_from_slice(tx)
@@ -1821,6 +1827,7 @@ async fn falcon_0x05_from_its_height_up_to_the_number() {
             .iter()
             .all(|tx| *tx == other)
     );
+    assert_eq!(pool.pool_size().total, waiting.len() + 1, "all stay");
     // One more than the number.
     included.push(waiting[limit].clone());
     assert_eq!(refused(&verdict(&chain, &included)), Some(CheckId::TxType));
@@ -1832,6 +1839,61 @@ async fn falcon_0x05_from_its_height_up_to_the_number() {
     signature[100] ^= 1;
     let bad = n42_tx_types::FalconTx::new(signed.tx().clone(), signature.into()).into();
     assert_eq!(refused(&verdict(&chain, &[bad])), Some(CheckId::Signature));
+}
+
+/// The shared vector of amendment 8: one 0x05 transaction a block, each
+/// refused for the reason in its name.
+#[test]
+fn falcon_0x05_single_faults_get_the_shared_verdict() {
+    use alloy_eips::eip2718::Decodable2718 as _;
+    let vector: Value =
+        serde_json::from_str(include_str!("../testdata/profile1/falcon512_gaps.json")).unwrap();
+    let chain = chain_with(|genesis| {
+        genesis["config"]["chainId"] = 1.into();
+        genesis["config"]["pqTxBlock"] = 1.into();
+        genesis["baseFeePerGas"] = "0x8".into(); // block 1: 7
+        for who in [
+            "0x7926ef8762a509d12e13a271d40781a08d0ea47e",
+            "0xc94e7ef1d61d8267f0a5c854f7e0447c008084c0",
+        ] {
+            genesis["alloc"][who] = serde_json::json!({ "balance": "0xde0b6b3a7640000" });
+        }
+    });
+    let wanted = [
+        None,
+        Some(CheckId::TxDecode),
+        Some(CheckId::TxDecode),
+        None,
+        Some(CheckId::Signature),
+        Some(CheckId::Signature),
+        Some(CheckId::IntrinsicGas),
+        Some(CheckId::FeeCapBelowBaseFee),
+    ];
+    let cases = vector["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), wanted.len());
+    for (case, wanted) in cases.iter().zip(wanted) {
+        let name = case["name"].as_str().unwrap();
+        assert_eq!(case["valid"], wanted.is_none(), "{name}");
+        let raw: Vec<_> = case["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(hex_bytes)
+            .collect();
+        let check = checker(&chain, &genesis_model(&chain.spec)).check(&proposal(
+            &chain,
+            &raw,
+            Shape::default(),
+        ));
+        assert_eq!(refused(&check), wanted, "{name}: {check:?}");
+        // What decodes and has a sender goes through the stock import too.
+        match N42TxEnvelope::decode_2718_exact(&raw[0]) {
+            Ok(tx) if tx.try_recover().is_ok() => {
+                assert_eq!(import(&chain, &[tx]).is_ok(), wanted.is_none(), "{name}");
+            }
+            _ => assert!(wanted.is_some(), "{name}"),
+        }
+    }
 }
 
 // --------------------------------------------------- vectors, r3 to r5
