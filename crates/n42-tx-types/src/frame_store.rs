@@ -12,8 +12,23 @@
 use alloy_primitives::{Address, B256, Bytes, map::{B256HashMap, B256HashSet}};
 use std::{
     collections::VecDeque,
-    sync::{Arc, RwLock, OnceLock, PoisonError},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// The bench-only switch that splits the transaction index (`=1`).
+pub const STORE_PARTS: &str = "N42_STORE_PARTS";
+const INDEX_PARTS: usize = 64;
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One admitted frame: its root and its transactions in frame order.
 #[derive(Debug)]
@@ -35,9 +50,14 @@ struct Inner {
     order: VecDeque<B256>,
     /// Frames a block builder has not yet found used up, in arrival order.
     unbuilt: VecDeque<B256>,
-    /// Transaction hash to (frame root, position in the frame).
-    by_transaction: B256HashMap<(B256, u32)>,
 }
+
+/// Where a transaction is filed: its frame's root, its position in the frame,
+/// and the frame's number in the store's order of arrival.
+type Filed = (B256, u32, u64);
+
+/// A part of the transaction index.
+type Index = B256HashMap<Filed>;
 
 /// Where the store files the transactions of a frame it has just taken in.
 #[derive(Debug)]
@@ -53,15 +73,33 @@ pub struct Located {
 }
 
 /// A bounded store of admitted frames; the oldest frame leaves first.
+///
+/// Locks: `inner` before a part of the index, never the other way round; an
+/// insert holds at most one part at a time and waits for nothing while it
+/// holds it, so a reader may hold several.
+///
+/// With one part (the default) an insert keeps `inner` until the index is
+/// done, so a reader sees all of it or nothing. With several, it lets go of
+/// `inner` once the frame is in and the oldest is out, and then changes the
+/// index part by part. In between a reader may find
+/// - a held frame whose transactions are not filed yet: they are not located,
+///   as before the frame came;
+/// - a transaction filed under a frame that has left: the frame is not found,
+///   as when it leaves between two calls of a reader.
+///
+/// Neither gives a wrong transaction: a place names a frame by the root over
+/// its transactions' hashes, and a frame never changes.
 pub struct FrameStore {
     /// Lookups share the lock; only admission and the builder's marks take it
     /// exclusively, so import threads resolving senders do not queue.
     inner: RwLock<Inner>,
+    /// Transaction hash to its place, split by the hash.
+    index: Vec<RwLock<Index>>,
     capacity: usize,
     /// Frames that have left, the oldest first: the frame with number `n` is
     /// held while this is at most `n`. Changed under the exclusive lock,
     /// before the frame's records go; read without it.
-    left: std::sync::atomic::AtomicU64,
+    left: AtomicU64,
 }
 
 impl std::fmt::Debug for FrameStore {
@@ -84,10 +122,16 @@ pub fn frame_ref_blocks_enabled() -> bool {
 impl FrameStore {
     /// A store of at most `capacity` frames (at least one).
     pub fn new(capacity: usize) -> Self {
+        Self::with_parts(capacity, 1)
+    }
+
+    /// [`Self::new`] with the transaction index in `parts` parts.
+    fn with_parts(capacity: usize, parts: usize) -> Self {
         Self {
             inner: RwLock::new(Inner::default()),
+            index: (0..parts).map(|_| RwLock::default()).collect(),
             capacity: capacity.max(1),
-            left: std::sync::atomic::AtomicU64::new(0),
+            left: AtomicU64::new(0),
         }
     }
 
@@ -100,7 +144,8 @@ impl FrameStore {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(4_096);
-            let store = Self::new(capacity);
+            let split = std::env::var(STORE_PARTS).is_ok_and(|v| v == "1");
+            let store = Self::with_parts(capacity, if split { INDEX_PARTS } else { 1 });
             // `N42_FRAME_STORE_RESERVE_TXS` (default 0: grown as filled): room
             // made up front in the transaction index. Growing it doubles the
             // table under the write lock, which stops the ingest for as long
@@ -110,20 +155,59 @@ impl FrameStore {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
             if reserve > 0 {
-                let mut inner = store.lock();
-                inner.by_transaction.reserve(reserve);
-                inner.frames.reserve(capacity);
+                for part in &store.index {
+                    write(part).reserve(reserve.div_ceil(store.index.len()));
+                }
+                store.lock().frames.reserve(capacity);
             }
             store
         })
     }
 
-    fn lock(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
-        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        write(&self.inner)
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
-        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Inner> {
+        read(&self.inner)
+    }
+
+    fn part_of(&self, hash: &B256) -> usize {
+        hash[31] as usize % self.index.len()
+    }
+
+    /// Every part of the index, for a reader of many transactions.
+    fn index(&self) -> Vec<RwLockReadGuard<'_, Index>> {
+        self.index.iter().map(read).collect()
+    }
+
+    /// Calls `change` for each hash with its position and the part of the
+    /// index it belongs to, one part locked at a time.
+    fn change_index(&self, hashes: &[B256], mut change: impl FnMut(&mut Index, usize, &B256)) {
+        let mut order: Vec<(usize, usize)> =
+            hashes.iter().enumerate().map(|(at, hash)| (self.part_of(hash), at)).collect();
+        order.sort_unstable();
+        for run in order.chunk_by(|a, b| a.0 == b.0) {
+            let mut part = write(&self.index[run[0].0]);
+            for (_, at) in run {
+                change(&mut part, *at, &hashes[*at]);
+            }
+        }
+    }
+
+    /// Takes the transactions filed under frame number `arrival` out of the
+    /// index.
+    fn unfile(&self, hashes: &[B256], arrival: u64) {
+        self.change_index(hashes, |part, _, hash| {
+            if part.get(hash).is_some_and(|filed| filed.2 == arrival) {
+                part.remove(hash);
+            }
+        });
+    }
+
+    /// Whether frame number `arrival` is no longer held.
+    fn has_left(&self, arrival: u64) -> bool {
+        self.left.load(Ordering::Acquire) > arrival
     }
 
     /// Keeps a frame. `transactions` and `hashes` must be the same length and
@@ -166,50 +250,52 @@ impl FrameStore {
         if inner.frames.contains_key(&root) {
             return None;
         }
+        let mut gone = Vec::new();
         while inner.order.len() >= self.capacity {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            self.left.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let number = self.left.fetch_add(1, Ordering::Release);
             // `unbuilt` keeps arrival order and `oldest` arrived first, so
             // it can only stand at the front (no scan per insert).
             if inner.unbuilt.front() == Some(&oldest) {
                 inner.unbuilt.pop_front();
             }
             if let Some(frame) = inner.frames.remove(&oldest) {
-                for hash in &frame.hashes {
-                    if inner.by_transaction.get(hash).is_some_and(|(r, _)| *r == oldest) {
-                        inner.by_transaction.remove(hash);
-                    }
-                }
+                gone.push((frame, number));
             }
         }
-        let places = hashes
-            .iter()
-            .enumerate()
-            .map(|(position, hash)| {
-                Some(
-                    *inner
-                        .by_transaction
-                        .entry(*hash)
-                        .or_insert((root, position as u32)),
-                )
-            })
-            .collect();
-        let arrival =
-            self.left.load(std::sync::atomic::Ordering::Relaxed) + inner.order.len() as u64;
+        let arrival = self.left.load(Ordering::Relaxed) + inner.order.len() as u64;
+        let frame = Arc::new(StoredFrame { root, transactions, hashes, senders });
         inner.order.push_back(root);
         inner.unbuilt.push_back(root);
-        inner.frames.insert(
-            root,
-            Arc::new(StoredFrame {
-                root,
-                transactions,
-                hashes,
-                senders,
-            }),
-        );
-        drop(inner);
+        inner.frames.insert(root, frame.clone());
+        let whole = if self.index.len() == 1 {
+            Some(inner)
+        } else {
+            drop(inner);
+            None
+        };
+        for (frame, number) in &gone {
+            self.unfile(&frame.hashes, *number);
+        }
+        let mut places = vec![None; frame.hashes.len()];
+        self.change_index(&frame.hashes, |part, at, hash| {
+            let here = (root, at as u32, arrival);
+            let filed = part.entry(*hash).or_insert(here);
+            // Its frame has left and another insert has yet to take it out.
+            if self.has_left(filed.2) {
+                *filed = here;
+            }
+            places[at] = Some((filed.0, filed.1));
+        });
+        // This frame may have been pushed out before it was all filed. The
+        // insert that did so counts it as left before it takes a part, so
+        // either it finds an entry made above or this sees the count.
+        if self.has_left(arrival) {
+            self.unfile(&frame.hashes, arrival);
+        }
+        drop(whole);
         Some(Located { places, arrival, waited: locked - asked, held: locked.elapsed() })
     }
 
@@ -218,20 +304,15 @@ impl FrameStore {
     /// transaction filed under another frame at the insert is never filed
     /// under this one while this one stays. Takes no lock.
     pub fn still_filed(&self, located: &Located) -> bool {
-        self.left.load(std::sync::atomic::Ordering::Acquire) <= located.arrival
+        !self.has_left(located.arrival)
     }
 
     /// The sender admission authenticated for this transaction, if a held
     /// frame carries it.
     pub fn sender_of(&self, hash: &B256) -> Option<Address> {
         let inner = self.read();
-        let (root, position) = inner.by_transaction.get(hash)?;
-        inner
-            .frames
-            .get(root)?
-            .senders
-            .get(*position as usize)
-            .copied()
+        let (root, position, _) = *read(&self.index[self.part_of(hash)]).get(hash)?;
+        inner.frames.get(&root)?.senders.get(position as usize).copied()
     }
 
     /// [`Self::sender_of`] for a whole block under one read lock: one
@@ -242,8 +323,10 @@ impl FrameStore {
         const SPLIT_AT: usize = 8_192;
         let inner = self.read();
         let inner = &*inner;
+        let index = self.index();
+        let index: Vec<&Index> = index.iter().map(|part| &**part).collect();
         let one = |hash: &B256| {
-            let (root, position) = inner.by_transaction.get(hash)?;
+            let (root, position, _) = index[self.part_of(hash)].get(hash)?;
             inner
                 .frames
                 .get(root)?
@@ -281,25 +364,20 @@ impl FrameStore {
         /// Threads for a large lookup (a full block: 95k-200k hashes, each
         /// one a cache miss in a map of millions, ~20 ms on one thread).
         const THREADS: usize = 8;
-        let inner = self.read();
-        let by_transaction = &inner.by_transaction;
+        let _inner = self.read();
+        let index = self.index();
+        let index: Vec<&Index> = index.iter().map(|part| &**part).collect();
+        let one = |hash: &B256| {
+            index[self.part_of(hash)].get(hash).map(|&(root, position, _)| (root, position))
+        };
         if hashes.len() < SPLIT_AT {
-            return hashes
-                .iter()
-                .map(|hash| by_transaction.get(hash).copied())
-                .collect();
+            return hashes.iter().map(one).collect();
         }
         let chunk = hashes.len().div_ceil(THREADS);
         std::thread::scope(|scope| {
             let parts: Vec<_> = hashes
                 .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(move || {
-                        part.iter()
-                            .map(|hash| by_transaction.get(hash).copied())
-                            .collect::<Vec<_>>()
-                    })
-                })
+                .map(|part| scope.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
                 .collect();
             let mut located = Vec::with_capacity(hashes.len());
             for part in parts {
@@ -513,5 +591,171 @@ mod tests {
         assert_eq!(walk(&store), vec![roots[2], roots[3]]);
         store.retire(&[]);
         assert_eq!(walk(&store), vec![roots[2], roots[3]]);
+    }
+
+    /// Frames of transactions `ids`; the bytes and the sender follow from the hash.
+    fn of_ids(ids: &[u32]) -> (B256, Vec<Bytes>, Vec<B256>, Vec<Address>) {
+        let hashes: Vec<B256> =
+            ids.iter().map(|id| alloy_primitives::keccak256(id.to_be_bytes())).collect();
+        let bytes = hashes.iter().map(|h| Bytes::copy_from_slice(&h[..])).collect();
+        let senders = hashes.iter().map(|h| Address::from_slice(&h[12..])).collect();
+        (crate::frame_root(&hashes), bytes, hashes, senders)
+    }
+
+    /// Every entry of the index is of a held frame, at that place.
+    fn assert_index_is_of_held_frames(store: &FrameStore) {
+        let inner = store.read();
+        for (hash, (root, position, arrival)) in store.index().iter().flat_map(|part| part.iter()) {
+            assert!(!store.has_left(*arrival));
+            assert_eq!(inner.frames[root].hashes[*position as usize], *hash);
+        }
+    }
+
+    /// Both forms of the index answer as a plain model, whatever comes: frames
+    /// that share transactions, come twice, come back after they left.
+    #[test]
+    fn a_split_index_and_a_whole_one_answer_as_a_model() {
+        let mut x = 7u32;
+        let mut below = |n: u32| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) % n
+        };
+        let (whole, split) = (FrameStore::with_parts(5, 1), FrameStore::with_parts(5, 64));
+        let all = of_ids(&(0..60).collect::<Vec<_>>()).2;
+        // The held frames, oldest first, and the first of them to name each hash
+        // while no other held frame had it.
+        let mut held = VecDeque::<B256>::new();
+        let mut filed = std::collections::HashMap::<B256, (B256, u32)>::new();
+        for _ in 0..3_000 {
+            let (start, count) = (below(50), 1 + below(10));
+            let (root, bytes, hashes, senders) = of_ids(&(start..start + count).collect::<Vec<_>>());
+            let insert = |store: &FrameStore| {
+                store
+                    .insert_located(root, bytes.clone(), hashes.clone(), senders.clone())
+                    .map(|located| (located.places, located.arrival))
+            };
+            let answer = insert(&whole);
+            assert_eq!(answer, insert(&split));
+            assert_eq!(answer.is_none(), held.contains(&root));
+            if let Some((places, _)) = answer {
+                if held.len() == 5 {
+                    let oldest = held.pop_front().unwrap();
+                    filed.retain(|_, (root, _)| *root != oldest);
+                }
+                for (at, hash) in hashes.iter().enumerate() {
+                    let place = *filed.entry(*hash).or_insert((root, at as u32));
+                    assert_eq!(places[at], Some(place));
+                }
+                held.push_back(root);
+            }
+            let located: Vec<_> = all.iter().map(|hash| filed.get(hash).copied()).collect();
+            for store in [&whole, &split] {
+                assert_eq!(store.locate_all(&all), located);
+                for (hash, sender) in all.iter().zip(store.senders_of_all(&all, 1)) {
+                    let own = Address::from_slice(&hash[12..]);
+                    assert_eq!(sender, filed.contains_key(hash).then_some(own));
+                }
+            }
+        }
+        assert_index_is_of_held_frames(&split);
+    }
+
+    /// A frame has been counted as left, its transactions are still in the
+    /// index: one of them that comes with a new frame is filed there, and
+    /// stays there once the old entries are taken out.
+    #[test]
+    fn a_transaction_of_a_frame_just_leaving_is_filed_under_the_new_one() {
+        let store = FrameStore::with_parts(4, 64);
+        let (old, bytes, hashes, senders) = of_ids(&[1, 2]);
+        assert!(store.insert_with_senders(old, bytes, hashes.clone(), senders));
+        {
+            let mut inner = store.lock();
+            inner.order.pop_front();
+            inner.unbuilt.pop_front();
+            inner.frames.remove(&old);
+            store.left.fetch_add(1, Ordering::Release);
+        }
+        let (new, bytes, both, senders) = of_ids(&[2, 3]);
+        let places = store.insert_located(new, bytes, both.clone(), senders).unwrap().places;
+        assert_eq!(places, vec![Some((new, 0)), Some((new, 1))]);
+        assert_eq!(store.sender_of(&hashes[0]), None);
+        store.unfile(&hashes, 0);
+        assert_eq!(store.locate_all(&both), places);
+        assert_index_is_of_held_frames(&store);
+    }
+
+    /// Many writers on a full store of a few frames, with transactions two
+    /// writers name at once, and readers beside them: a hash is never
+    /// answered with another transaction, and nothing stays filed under a
+    /// frame that has left.
+    #[test]
+    fn a_hash_never_gives_another_transaction_while_frames_come_and_go() {
+        for (parts, capacity) in [(1, 3), (64, 3), (64, 40), (2, 1)] {
+            let store = FrameStore::with_parts(capacity, parts);
+            let done = AtomicU64::new(0);
+            let found = AtomicU64::new(0);
+            const WRITERS: u32 = 8;
+            const ROUNDS: u32 = 400;
+            std::thread::scope(|scope| {
+                for writer in 0..WRITERS {
+                    let (store, done) = (&store, &done);
+                    scope.spawn(move || {
+                        for round in 0..ROUNDS {
+                            // 20 of its own, 5 every writer names in this round, and the
+                            // whole frame of the round before once more.
+                            let own = |round: u32| {
+                                let first = (writer * ROUNDS + round) * 100;
+                                let shared = 100_000_000 + round * 100;
+                                (first..first + 20).chain(shared..shared + 5).collect::<Vec<_>>()
+                            };
+                            for ids in [own(round), own(round.saturating_sub(1))] {
+                                let (root, bytes, hashes, senders) = of_ids(&ids);
+                                let of = hashes.clone();
+                                if let Some(at) = store.insert_located(root, bytes, hashes, senders) {
+                                    for (hash, place) in of.iter().zip(at.places) {
+                                        let (root, position) = place.expect("filed");
+                                        if let Some(frame) = store.get(&root) {
+                                            assert_eq!(frame.hashes[position as usize], *hash);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        done.fetch_add(1, Ordering::Release);
+                    });
+                }
+                for reader in 0..4u32 {
+                    let (store, done, found) = (&store, &done, &found);
+                    scope.spawn(move || {
+                        let mut round = reader;
+                        while done.load(Ordering::Acquire) < u64::from(WRITERS) {
+                            round += 1;
+                            let mut asked = Vec::new();
+                            for frame in store.unbuilt(capacity) {
+                                asked.extend(frame.hashes.iter().copied());
+                            }
+                            let shared = 100_000_000 + round % ROUNDS * 100;
+                            asked.extend(of_ids(&(shared..shared + 5).collect::<Vec<_>>()).2);
+                            for (hash, place) in asked.iter().zip(store.locate_all(&asked)) {
+                                let frame = place.and_then(|(root, at)| Some((store.get(&root)?, at)));
+                                if let Some((frame, at)) = frame {
+                                    assert_eq!(frame.hashes[at as usize], *hash);
+                                    assert_eq!(frame.transactions[at as usize][..], hash[..]);
+                                    found.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            for (hash, sender) in asked.iter().zip(store.senders_of_all(&asked, 1)) {
+                                let own = Address::from_slice(&hash[12..]);
+                                assert!(sender.is_none_or(|sender| sender == own));
+                                assert!(store.sender_of(hash).is_none_or(|sender| sender == own));
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(found.into_inner() > 0);
+            assert_eq!(store.len(), capacity);
+            assert_index_is_of_held_frames(&store);
+        }
     }
 }

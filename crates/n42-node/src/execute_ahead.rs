@@ -63,7 +63,7 @@ pub(crate) fn enabled() -> bool {
 pub fn refusal(profile1_node: bool) -> Option<String> {
     if let Some(refusal) = crate::prefix_ahead::chain_refusal(profile1_node)
         .or_else(|| crate::prefix_ahead::threads_refusal(profile1_node))
-        .or_else(|| crate::frame_queue::lock_times_refusal(profile1_node))
+        .or_else(|| crate::frame_queue::lock_refusal(profile1_node))
         .or_else(|| n42_consensus_service::orchestrator::own_link::refusal(profile1_node))
         .or_else(|| parts_refusal_from(profile1_node, |name| std::env::var(name).ok()))
         .or_else(|| root_refusal_from(profile1_node, |name| std::env::var(name).ok()))

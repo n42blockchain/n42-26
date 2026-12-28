@@ -59,27 +59,27 @@ const MARK_CHUNK: usize = 4096;
 /// The switch that times the holds of the queue's lock.
 const LOCK_TIMES: &str = "N42_QUEUE_LOCK_TIMES";
 
-/// Why this node must not start with `N42_QUEUE_LOCK_TIMES=1`, or `None`
-/// when it may (or the switch is off): a bench-only switch, never on a
-/// Profile-1 genesis.
-pub fn lock_times_refusal(profile1_node: bool) -> Option<String> {
-    lock_times_refusal_from(profile1_node, |name| std::env::var(name).ok())
+/// Why this node must not start with `N42_QUEUE_LOCK_TIMES=1` or
+/// `N42_STORE_PARTS=1`, or `None` when it may (or both are off): bench-only
+/// switches, never on a Profile-1 genesis.
+pub fn lock_refusal(profile1_node: bool) -> Option<String> {
+    lock_refusal_from(profile1_node, |name| std::env::var(name).ok())
 }
 
-fn lock_times_refusal_from(
+fn lock_refusal_from(
     profile1_node: bool,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let on = |name: &str| var(name).as_deref() == Some("1");
-    if !on(LOCK_TIMES) {
-        return None;
-    }
+    let switch = [LOCK_TIMES, n42_tx_types::frame_store::STORE_PARTS]
+        .into_iter()
+        .find(|switch| on(switch))?;
     if !on("N42_BENCH_UNSAFE") {
         return Some(format!(
-            "{LOCK_TIMES} refused: a bench-only switch; set N42_BENCH_UNSAFE=1"
+            "{switch} refused: a bench-only switch; set N42_BENCH_UNSAFE=1"
         ));
     }
-    profile1_node.then(|| format!("{LOCK_TIMES} refused: the genesis is Profile 1"))
+    profile1_node.then(|| format!("{switch} refused: the genesis is Profile 1"))
 }
 
 /// Built blocks whose walk frontier is kept for a child build.
@@ -1531,14 +1531,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn timing_the_lock_is_refused_on_profile1_and_outside_the_bench() {
-        let refusal = |profile1: bool, off: &str| {
-            lock_times_refusal_from(profile1, |name| (name != off).then(|| "1".to_owned()))
-        };
-        assert_eq!(refusal(false, ""), None);
-        assert_eq!(refusal(true, LOCK_TIMES), None);
-        assert!(refusal(true, "").is_some());
-        assert!(refusal(false, "N42_BENCH_UNSAFE").is_some());
+    fn the_lock_switches_are_refused_on_profile1_and_outside_the_bench() {
+        for switch in [LOCK_TIMES, n42_tx_types::frame_store::STORE_PARTS] {
+            let refusal = |profile1: bool, on: &[&str]| {
+                lock_refusal_from(profile1, |name| on.contains(&name).then(|| "1".to_owned()))
+            };
+            assert_eq!(refusal(false, &[switch, "N42_BENCH_UNSAFE"]), None);
+            assert_eq!(refusal(true, &["N42_BENCH_UNSAFE"]), None);
+            assert!(refusal(true, &[switch, "N42_BENCH_UNSAFE"]).is_some());
+            assert!(refusal(false, &[switch]).is_some());
+        }
     }
 
     /// One made early on a dry queue waits, takes what comes, and ends short
