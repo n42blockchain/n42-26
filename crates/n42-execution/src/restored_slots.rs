@@ -518,7 +518,7 @@ impl<E: BlockExecutor> TrackingExecutor<E> {
             let account = self.inner.evm_mut().account_info(address)?;
             if account.is_none_or(|info| info.is_empty_code_hash()) {
                 return Err(BlockExecutionError::Validation(BlockValidationError::msg(
-                    format!("request contract {address} has no code"),
+                    format!("system contract {address} has no code"),
                 )));
             }
         }
