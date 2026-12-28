@@ -87,10 +87,7 @@ fn move_executed<T: Send>(
 ) {
     use rayon::prelude::*;
     transactions.reserve(order.len());
-    let every_candidate = order.len() == candidates.len()
-        && order.iter().enumerate().all(|(at, &index)| at == index)
-        && candidates.iter().all(|candidate| candidate.get().is_some());
-    if every_candidate && order.len() >= 4_096 {
+    if order.len() >= 4_096 && every_candidate(&candidates, order) {
         transactions.par_extend(candidates.into_par_iter().map(|candidate| {
             candidate.into_inner().expect("every candidate was converted: checked above")
         }));
@@ -101,6 +98,42 @@ fn move_executed<T: Send>(
             transactions.push(tx);
         }
     }
+}
+
+/// Whether the block holds every candidate, in the candidates' order.
+fn every_candidate<T>(candidates: &[std::sync::OnceLock<T>], order: &[usize]) -> bool {
+    order.len() == candidates.len()
+        && order.iter().enumerate().all(|(at, &index)| at == index)
+        && candidates.iter().all(|candidate| candidate.get().is_some())
+}
+
+/// The executed candidates in block order, split into the body and its
+/// senders: one move of a full block's tens of MB, on the build pool.
+fn split_executed(
+    mut candidates: Vec<std::sync::OnceLock<Recovered<N42TxEnvelope>>>,
+    order: &[usize],
+) -> (Vec<N42TxEnvelope>, Vec<Address>) {
+    if order.len() >= 4_096 && every_candidate(&candidates, order) {
+        use rayon::prelude::*;
+        let mut split = (Vec::new(), Vec::new());
+        n42_execution::parallel_common::build_pool().install(|| {
+            candidates
+                .into_par_iter()
+                .map(|candidate| {
+                    candidate
+                        .into_inner()
+                        .expect("every candidate was converted: checked above")
+                        .into_parts()
+                })
+                .unzip_into_vecs(&mut split.0, &mut split.1);
+        });
+        return split;
+    }
+    order
+        .iter()
+        .filter_map(|&index| candidates[index].take())
+        .map(|tx| tx.into_parts())
+        .unzip()
 }
 
 /// The late body of a detached prefix, when it has one.
@@ -1313,7 +1346,7 @@ where
         // `BasicBlockBuilder::finish_with_state_root` without those two steps;
         // Amsterdam (block access lists) is excluded above and takes the
         // upstream path.
-        let (executor, evm_env, mut transactions, ctx, parent, assembler) = into_parts(builder);
+        let (executor, evm_env, transactions, ctx, parent, assembler) = into_parts(builder);
         let BlockExecutionOutput {
             state: execution_state,
             result: mut execution_result,
@@ -1476,14 +1509,36 @@ where
             };
             let late = late_receipts.take();
             let pending = pending_receipts.take();
-            let (receipts_joined, receipts_root, move_us) = if beside {
+            // `N42_ASSEMBLE_PARALLEL=1` (off by default): a full block's
+            // transactions (tens of MB moved into fresh vectors) are split
+            // into the body and its senders on the build pool, in order. A
+            // late body is all the block has, and is split in the same move.
+            static PARALLEL_UNZIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let late_body = late_body.take();
+            let split_body = move || -> (Vec<_>, Vec<Address>) {
+                if let Some(LateBody { candidates, order, .. }) = late_body {
+                    assert!(transactions.is_empty(), "a late body is all the block has");
+                    split_executed(candidates, &order)
+                } else if transactions.len() >= 16_384
+                    && *PARALLEL_UNZIP.get_or_init(|| flag("N42_ASSEMBLE_PARALLEL"))
+                {
+                    n42_execution::parallel_common::build_pool().install(|| {
+                        use rayon::prelude::*;
+                        transactions
+                            .into_par_iter()
+                            .map(|tx| tx.into_parts())
+                            .unzip()
+                    })
+                } else {
+                    transactions.into_iter().map(|tx| tx.into_parts()).unzip()
+                }
+            };
+            let ((transactions, senders), receipts_joined, receipts_root, move_us) = if beside {
                 std::thread::scope(|inner| {
                     let receipts = &mut execution_result.receipts;
                     let job = inner.spawn(move || receipts_part(receipts, late, pending));
                     let moving = std::time::Instant::now();
-                    if let Some(LateBody { candidates, order, .. }) = late_body.take() {
-                        move_executed(candidates, &order, &mut transactions);
-                    }
+                    let body = split_body();
                     let move_us = moving.elapsed().as_micros() as u64;
                     let (joined, root) = job.join().unwrap_or_else(|_| {
                         (
@@ -1493,16 +1548,14 @@ where
                             B256::ZERO,
                         )
                     });
-                    (joined, root, move_us)
+                    (body, joined, root, move_us)
                 })
             } else {
                 let moving = std::time::Instant::now();
-                if let Some(LateBody { candidates, order, .. }) = late_body.take() {
-                    move_executed(candidates, &order, &mut transactions);
-                }
+                let body = split_body();
                 let move_us = moving.elapsed().as_micros() as u64;
                 let (joined, root) = receipts_part(&mut execution_result.receipts, late, pending);
-                (joined, root, move_us)
+                (body, joined, root, move_us)
             };
             let receipts_root_ms = receipts_started.elapsed().as_millis() as u64;
             let assemble_started = std::time::Instant::now();
@@ -1517,23 +1570,6 @@ where
             for log in execution_result.receipts.iter().flat_map(|r| &r.logs) {
                 logs_bloom.accrue_log(log);
             }
-            // `N42_ASSEMBLE_PARALLEL=1` (off by default): a full block's
-            // transactions (tens of MB moved into fresh vectors) are split
-            // into the body and its senders on the build pool, in order.
-            static PARALLEL_UNZIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let (transactions, senders): (Vec<_>, Vec<Address>) = if transactions.len() >= 16_384
-                && *PARALLEL_UNZIP.get_or_init(|| flag("N42_ASSEMBLE_PARALLEL"))
-            {
-                n42_execution::parallel_common::build_pool().install(|| {
-                    use rayon::prelude::*;
-                    transactions
-                        .into_par_iter()
-                        .map(|tx| tx.into_parts())
-                        .unzip()
-                })
-            } else {
-                transactions.into_iter().map(|tx| tx.into_parts()).unzip()
-            };
             let block = assembler
                 .assemble_block(
                     BlockAssemblerInput::<Factory>::new(
