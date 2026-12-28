@@ -1,0 +1,20 @@
+diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
+index 545615a..e0c8b4a 100644
+--- a/crates/engine/tree/src/tree/payload_validator.rs
++++ b/crates/engine/tree/src/tree/payload_validator.rs
+@@ -572,6 +572,15 @@ where
+                 .as_bal()
+                 .validate_gas_limit(input.gas_limit())
+                 .map_err(ConsensusError::from));
++            // N42: the rules on order and uniqueness need no execution. A list that breaks one is
++            // named as the reason, not what the execution on top of it runs into.
++            ensure_ok!(alloy_eip7928::validate_block_access_list(
++                decoded_bal.as_bal(),
++                input.transaction_count()
++            )
++            .map_err(|error| ConsensusError::Other(Arc::new(
++                BlockAccessListDecodeError::new(error)
++            ))));
+         }
+ 
+         let env = ExecutionEnv {

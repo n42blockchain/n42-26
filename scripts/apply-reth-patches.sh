@@ -8,7 +8,7 @@ patch_dir=${N42_RETH_PATCH_DIR:-"$script_dir/../patches"}
 base_revision=${N42_RETH_BASE_REVISION:-749867fecaafa39bdc1b176976df0cee2c8f8f37}
 # The local commits the patches were made from; the source is defined as upstream + the ordered patch
 # set, checked with N42_RETH_CHECK_ONLY.
-adapted_revision=${N42_RETH_ADAPTED_REVISION:-21044b872ed784df7bcdaab3547f5cc1c2a14786}
+adapted_revision=${N42_RETH_ADAPTED_REVISION:-844710b48567f8e46c29343a7a56a740997ebbd4}
 current_revision=$(git -C "$reth_dir" rev-parse HEAD 2>/dev/null || true)
 if [[ "$current_revision" != "$base_revision" && "$current_revision" != "$adapted_revision" ]]; then
     echo "Reth checkout must be exactly pinned base $base_revision or adapted revision $adapted_revision." >&2
@@ -48,6 +48,7 @@ names=(
     reth-static-file-unfinished
     reth-ethereum-head-moves-back
     reth-rpc-cache-canonical-transaction
+    reth-engine-access-list-rules
 )
 # The list above and the lock must name the same series, or a patch that only the
 # lock knows would be neither applied nor checked.
