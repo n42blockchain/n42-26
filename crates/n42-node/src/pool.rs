@@ -144,6 +144,17 @@ where
             validator_builder =
                 validator_builder.with_custom_tx_type(n42_tx_types::ALT_SIG_TX_TYPE_ID);
         }
+        // 0x05 (Falcon-512) from the height the genesis names; the rule below
+        // holds it back until the next block may carry it.
+        let pq_tx_block = n42_chainspec::native::pq_tx_block(
+            reth_chainspec::EthChainSpec::genesis(&*ctx.chain_spec()),
+        )
+        .map_err(|error| eyre::eyre!(error))?;
+        if pq_tx_block.is_some() {
+            validator_builder =
+                validator_builder.with_custom_tx_type(n42_tx_types::FALCON_TX_TYPE_ID);
+            info!(target: "n42::pool", pq_tx_block, "native 0x05 transaction admission");
+        }
         // C2: Profile 1 has no blob transactions. With 0x50 off (Profile 1
         // has no `altSigTx`) the pool then admits exactly 0x00, 0x01, 0x02
         // and 0x04 (C1-C4); block import refuses the others as well
@@ -169,13 +180,15 @@ where
         // (`crate::p1_admission`, P1_INCLUDABILITY section 5.1 items 1, 7
         // and 8): every path into the pool runs this check, the reload of
         // the local transactions backup at start-up included.
-        let rules = if profile1 {
+        let mut rules = if profile1 {
             crate::p1_admission::Rules::profile1(crate::p1_admission::sender_code_from(
                 ctx.provider().clone(),
             ))
         } else {
             crate::p1_admission::Rules::default()
         };
+        rules.pq_tx_valid = pq_tx_block
+            .map(|first| crate::p1_admission::pq_tx_valid_from(ctx.provider().clone(), first));
         crate::p1_admission::install(rules.clone());
         validator
             .set_additional_stateless_validation(crate::p1_admission::stateless_validation(rules));

@@ -1080,3 +1080,36 @@ async fn a_landed_delegation_evicts_the_senders_pooled_transactions() {
         refusal(SENDER_WITH_CODE)
     );
 }
+
+/// 0x05: refused where the genesis names no height and before the next block
+/// reaches it; the peer that relays it is not penalised.
+#[test]
+fn a_0x05_transaction_waits_for_its_height() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (public, secret) = pqcrypto_falcon::falconpadded512::keypair();
+    let tx = N42TxEnvelope::Falcon(
+        n42_tx_types::TxFalcon {
+            chain_id: spec().chain.id(),
+            pubkey: pqcrypto_traits::sign::PublicKey::as_bytes(&public)
+                .to_vec()
+                .into(),
+            ..Default::default()
+        }
+        .sign_falcon(&secret),
+    );
+    let tx = pooled(&tx);
+    let refused = |rules: &Rules| rules.refusal(&tx);
+    let wait = Some(n42_node::p1_admission::Profile1Refusal::PqTxNotValidYet);
+    assert_eq!(refused(&Rules::default()), wait);
+    let reached = Arc::new(AtomicBool::new(false));
+    let now = reached.clone();
+    let rules = Rules {
+        pq_tx_valid: Some(Arc::new(move || now.load(Ordering::Relaxed))),
+        ..Default::default()
+    };
+    assert_eq!(refused(&rules), wait);
+    let refusal = n42_node::p1_admission::Profile1Refusal::PqTxNotValidYet;
+    assert!(!reth_transaction_pool::error::PoolTransactionError::is_bad_transaction(&refusal));
+    reached.store(true, Ordering::Relaxed);
+    assert_eq!(refused(&rules), None);
+}

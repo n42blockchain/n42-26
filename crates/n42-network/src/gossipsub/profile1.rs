@@ -285,7 +285,17 @@ pub const fn h2_message_is_stale(view: u64, committed_view: Option<u64>) -> bool
 /// A typed entry whose type byte this client has no decoder for counts as a
 /// type outside the set (Ignore), not as undecodable bytes: a client that
 /// knows one more type is not penalised (item 8's intent).
+///
+/// Type 0x05 is inside the set where the genesis names `pqTxBlock`; its
+/// height is the pool's to check.
 pub fn tx_batch_verdict(entries: &[alloy_primitives::Bytes]) -> Verdict {
+    let pq = n42_chainspec::profile1::profile1_config()
+        .is_some_and(|config| config.pq_tx_block.is_some());
+    batch_verdict(entries, pq)
+}
+
+/// [`tx_batch_verdict`]; `pq`: whether 0x05 is inside the set.
+fn batch_verdict(entries: &[alloy_primitives::Bytes], pq: bool) -> Verdict {
     use alloy_eips::eip2718::Decodable2718;
     if entries.is_empty() {
         return gossipsub::MessageAcceptance::Ignore;
@@ -297,7 +307,8 @@ pub fn tx_batch_verdict(entries: &[alloy_primitives::Bytes]) -> Verdict {
         };
         // EIP-2718: a first byte up to 0x7f is a type; 0xc0.. a legacy list.
         let ty = if first <= 0x7f { first } else { 0x00 };
-        if n42_chainspec::profile1::check_profile1_tx_type(ty).is_err() {
+        let inside = pq && ty == n42_tx_types::FALCON_TX_TYPE_ID;
+        if !inside && n42_chainspec::profile1::check_profile1_tx_type(ty).is_err() {
             if first <= 0x7f && n42_tx_types::N42TxEnvelope::decode_2718_exact(raw).is_err() {
                 let known = matches!(first, 0x00..=0x04 | 0x50);
                 if known {
@@ -476,5 +487,21 @@ mod tests {
             Ignore
         );
         assert_eq!(tx_batch_verdict(&[]), Ignore);
+        // 0x05 is inside the set only where the genesis names its height.
+        let falcon = Bytes::from(
+            n42_tx_types::FalconTx::new(
+                n42_tx_types::TxFalcon {
+                    pubkey: vec![9; 897].into(),
+                    ..Default::default()
+                },
+                vec![0x39; 666].into(),
+            )
+            .encoded_2718(),
+        );
+        let broken = Bytes::from_static(&[0x05, 0xc0]);
+        assert_eq!(batch_verdict(std::slice::from_ref(&falcon), false), Ignore);
+        assert_eq!(batch_verdict(std::slice::from_ref(&broken), false), Ignore);
+        assert_eq!(batch_verdict(&[falcon], true), Accept);
+        assert_eq!(batch_verdict(&[broken], true), Reject);
     }
 }

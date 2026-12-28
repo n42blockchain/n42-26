@@ -37,7 +37,7 @@
 //!   so counts their nonce bumps ([`pending_nonce_module`]).
 
 use crate::native_pool::N42PooledTransaction;
-use alloy_consensus::Transaction as _;
+use alloy_consensus::{Transaction as _, Typed2718 as _};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::BlockId;
@@ -48,7 +48,7 @@ use reth_chain_state::CanonStateNotification;
 use reth_execution_types::ExecutionOutcome;
 use reth_primitives_traits::NodePrimitives;
 use reth_rpc_eth_api::{RpcNodeCore, helpers::EthState};
-use reth_storage_api::{AccountReader, StateProviderFactory};
+use reth_storage_api::{AccountReader, BlockNumReader, StateProviderFactory};
 use reth_transaction_pool::{
     PoolTransaction, TransactionOrigin, TransactionPool,
     error::{InvalidPoolTransactionError, PoolTransactionError},
@@ -92,6 +92,9 @@ pub enum Profile1Refusal {
     /// `sender_code`).
     #[error("{}", SENDER_WITH_CODE)]
     SenderWithCode,
+    /// A 0x05 transaction the next block may not carry yet (every chain).
+    #[error("transaction type 0x05 is not valid in the next block")]
+    PqTxNotValidYet,
 }
 
 impl PoolTransactionError for Profile1Refusal {
@@ -122,6 +125,7 @@ impl Profile1Refusal {
             Self::SelfSponsoredAuthorization => "p1_self_sponsored_authorization",
             Self::LegacyWithoutChainId => "p1_legacy_without_chain_id",
             Self::SenderWithCode => "p1_sender_with_code",
+            Self::PqTxNotValidYet => "pq_tx_not_valid_yet",
         }
     }
 
@@ -164,14 +168,31 @@ where
     })
 }
 
-/// The admission rules of a chain: none beyond reth's on a native chain;
-/// on Profile 1, section 5.1 items 1, 7 and 8.
+/// Whether the next block may carry a 0x05 transaction.
+pub type PqTxValidFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// [`PqTxValidFn`] of a chain whose genesis names `pq_tx_block`.
+pub fn pq_tx_valid_from<P>(provider: P, pq_tx_block: u64) -> PqTxValidFn
+where
+    P: BlockNumReader + Sync + 'static,
+{
+    Arc::new(move || {
+        provider
+            .best_block_number()
+            .is_ok_and(|best| best + 1 >= pq_tx_block)
+    })
+}
+
+/// The admission rules of a chain: the height of 0x05 on every chain; on
+/// Profile 1, section 5.1 items 1, 7 and 8 too.
 #[derive(Clone, Default)]
 pub struct Rules {
     /// Whether the chain is Profile 1.
     pub profile1: bool,
     /// The sender-code read of item 8 (`None`: item 8 is not checked).
     pub sender_code: Option<SenderCodeFn>,
+    /// The height rule of 0x05 (`None`: the type is never valid).
+    pub pq_tx_valid: Option<PqTxValidFn>,
 }
 
 impl std::fmt::Debug for Rules {
@@ -179,6 +200,7 @@ impl std::fmt::Debug for Rules {
         f.debug_struct("Rules")
             .field("profile1", &self.profile1)
             .field("sender_code", &self.sender_code.is_some())
+            .field("pq_tx", &self.pq_tx_valid.is_some())
             .finish()
     }
 }
@@ -189,12 +211,18 @@ impl Rules {
         Self {
             profile1: true,
             sender_code: Some(sender_code),
+            pq_tx_valid: None,
         }
     }
 
     /// The refusal for `tx`, if any: the stateless ones first, then the
     /// sender's code (one state read).
     pub fn refusal(&self, tx: &N42PooledTransaction) -> Option<Profile1Refusal> {
+        if tx.ty() == n42_tx_types::FALCON_TX_TYPE_ID
+            && !self.pq_tx_valid.as_ref().is_some_and(|valid| valid())
+        {
+            return Some(Profile1Refusal::PqTxNotValidYet);
+        }
         if !self.profile1 {
             return None;
         }
