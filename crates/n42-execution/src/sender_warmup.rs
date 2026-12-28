@@ -135,7 +135,7 @@ impl SenderWarmup {
             let eth = transactions
                 .par_iter()
                 .with_min_len(32)
-                .filter(|tx| matches!(tx, N42TxEnvelope::Eth(_)))
+                .filter(|tx| matches!(tx, N42TxEnvelope::Eth(_) | N42TxEnvelope::Falcon(_)))
                 .map(|tx| WarmStats::one(self.warm_secp256k1(tx)))
                 .reduce(WarmStats::default, WarmStats::add);
             eth.add(self.warm_ed25519(transactions))
@@ -163,7 +163,7 @@ impl SenderWarmup {
             .iter()
             .filter_map(|tx| match tx {
                 N42TxEnvelope::AltSig(alt) => Some(alt),
-                N42TxEnvelope::Eth(_) => None,
+                N42TxEnvelope::Eth(_) | N42TxEnvelope::Falcon(_) => None,
             })
             .collect();
         if alt.is_empty() {

@@ -476,7 +476,7 @@ fn recover_payload_transaction(
                 }
             }
         }
-        N42TxEnvelope::Eth(_) => match sender_recovery_cache {
+        N42TxEnvelope::Eth(_) | N42TxEnvelope::Falcon(_) => match sender_recovery_cache {
             Some(cache) => {
                 // The closure runs only on a miss.
                 let mut recovered = false;

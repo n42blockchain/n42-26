@@ -7118,6 +7118,8 @@ dependencies = [
  "n42-tx-types",
  "n42-zkproof",
  "pprof",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
  "rand 0.10.5",
  "rayon",
  "reth-basic-payload-builder",

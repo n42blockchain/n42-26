@@ -537,12 +537,18 @@ pub fn plan_tx(tx: &n42_tx_types::N42TxEnvelope, sender: Result<Address, String>
     }
 }
 
+/// Whether a block that may hold `pq_limit` 0x05 transactions takes type `ty`.
+fn type_included(ty: u8, pq_limit: u64) -> bool {
+    PROFILE1_TX_TYPES.contains(&ty) || (ty == n42_tx_types::FALCON_TX_TYPE_ID && pq_limit > 0)
+}
+
 /// Whether stage 0 would refuse a decoded `tx` before its signature (its
 /// type or chain id): the caller then need not recover its sender.
-pub fn envelope_refused(tx: &n42_tx_types::N42TxEnvelope, chain_id: u64) -> bool {
+/// `pq_limit` is the block's [`PlanHeader::pq_limit`].
+pub fn envelope_refused(tx: &n42_tx_types::N42TxEnvelope, chain_id: u64, pq_limit: u64) -> bool {
     use alloy_consensus::Transaction as _;
     use alloy_eips::Typed2718 as _;
-    !PROFILE1_TX_TYPES.contains(&tx.ty()) || tx.chain_id() != Some(chain_id)
+    !type_included(tx.ty(), pq_limit) || tx.chain_id() != Some(chain_id)
 }
 
 /// What the check reads of the header.
@@ -556,6 +562,9 @@ pub struct PlanHeader {
     pub base_fee: Option<u64>,
     /// The chain's id.
     pub chain_id: u64,
+    /// How many 0x05 transactions the block may hold
+    /// ([`n42_chainspec::native::pq_tx_limit`]).
+    pub pq_limit: u64,
 }
 
 /// One sender of the block, in first-appearance order.
@@ -591,7 +600,7 @@ impl Plan {
 fn check_envelope(header: &PlanHeader, index: usize, tx: &PlanTx) -> Result<Address, Refusal> {
     let number = header.number;
     let at = |id, message: String| Err(Refusal::new(id, Some(index), message));
-    if !PROFILE1_TX_TYPES.contains(&tx.tx_type) {
+    if !type_included(tx.tx_type, header.pq_limit) {
         return at(
             CheckId::TxType,
             format!("block {number} tx {index}: type {:#x} is not includable on Profile 1", tx.tx_type),
@@ -753,6 +762,7 @@ pub fn deferred_tx_plan(header: PlanHeader, txs: &[BlockTx]) -> Result<Plan, Ref
     let number = header.number;
     // Stage 0, by transaction index.
     let mut decoded = Vec::with_capacity(txs.len());
+    let mut pq_left = header.pq_limit;
     for (index, tx) in txs.iter().enumerate() {
         let tx = tx.as_ref().map_err(|error| {
             Refusal::new(
@@ -761,7 +771,20 @@ pub fn deferred_tx_plan(header: PlanHeader, txs: &[BlockTx]) -> Result<Plan, Ref
                 format!("block {number} tx {index} does not decode: {error}"),
             )
         })?;
-        decoded.push((check_envelope(&header, index, tx)?, tx));
+        let sender = check_envelope(&header, index, tx)?;
+        if tx.tx_type == n42_tx_types::FALCON_TX_TYPE_ID {
+            pq_left = pq_left.checked_sub(1).ok_or_else(|| {
+                Refusal::new(
+                    CheckId::TxType,
+                    Some(index),
+                    format!(
+                        "block {number} tx {index}: more than {} transactions of type 0x5",
+                        header.pq_limit
+                    ),
+                )
+            })?;
+        }
+        decoded.push((sender, tx));
     }
     // Stage 1, by transaction index.
     for (index, (from, tx)) in decoded.iter().enumerate() {
@@ -1107,6 +1130,7 @@ mod tests {
             gas_limit,
             base_fee: Some(base_fee),
             chain_id: CHAIN,
+            pq_limit: 0,
         }
     }
 

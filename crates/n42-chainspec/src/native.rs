@@ -29,6 +29,16 @@ pub fn pq_tx_block(genesis: &Genesis) -> Result<Option<u64>, String> {
     }
 }
 
+/// The number of 0x05 transactions a block at height `number` with
+/// `gas_limit` may hold: none before `pq_tx_block`, then one for every 80,000
+/// gas of the limit.
+pub fn pq_tx_limit(pq_tx_block: Option<u64>, number: u64, gas_limit: u64) -> u64 {
+    match pq_tx_block {
+        Some(first) if number >= first => gas_limit / 80_000,
+        _ => 0,
+    }
+}
+
 /// The height a [`PQ_TX_BLOCK_KEY`] value names.
 pub(crate) fn pq_tx_height(value: &serde_json::Value) -> Result<u64, String> {
     value

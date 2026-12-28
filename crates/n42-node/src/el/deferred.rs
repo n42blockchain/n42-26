@@ -117,6 +117,7 @@ fn cached_sender(
 ) -> Option<alloy_primitives::Address> {
     match tx {
         n42_tx_types::N42TxEnvelope::Eth(eth) => cache?.get(eth.tx_hash()),
+        n42_tx_types::N42TxEnvelope::Falcon(falcon) => cache?.get(falcon.hash()),
         n42_tx_types::N42TxEnvelope::AltSig(alt) => {
             n42_tx_types::AltSigSenderCache::global().get(alt.hash())
         }
@@ -129,7 +130,8 @@ fn recover_sender(
     tx: &n42_tx_types::N42TxEnvelope,
 ) -> Result<alloy_primitives::Address, RecoveryError> {
     match tx {
-        n42_tx_types::N42TxEnvelope::Eth(_) => match cache {
+        n42_tx_types::N42TxEnvelope::Eth(_) | n42_tx_types::N42TxEnvelope::Falcon(_) => match cache
+        {
             Some(cache) => cache.recover(tx),
             None => tx.recover_signer(),
         },
@@ -342,6 +344,13 @@ impl DeferredChecker {
         // (type, chain id) is not recovered.
         let senders_started = std::time::Instant::now();
         let chain_id = self.chain_spec.chain().id();
+        let pq_limit = n42_chainspec::native::pq_tx_limit(
+            n42_chainspec::native::pq_tx_block(self.chain_spec.genesis())
+                .ok()
+                .flatten(),
+            number,
+            header.header.gas_limit,
+        );
         let cache = self.senders.as_ref();
         let decoded: Vec<Result<n42_tx_types::N42TxEnvelope, String>> = transactions
             .iter()
@@ -355,7 +364,7 @@ impl DeferredChecker {
             .iter()
             .map(|tx| match tx {
                 Err(_) => Some(Err("does not decode".into())),
-                Ok(tx) if envelope_refused(tx, chain_id) => {
+                Ok(tx) if envelope_refused(tx, chain_id, pq_limit) => {
                     Some(Err("type or chain id refused".into()))
                 }
                 Ok(tx) => cached_sender(cache, tx).map(Ok),
@@ -394,6 +403,7 @@ impl DeferredChecker {
             gas_limit: header.header.gas_limit,
             base_fee: header.header.base_fee_per_gas,
             chain_id,
+            pq_limit,
         };
         let plan = deferred_tx_plan(plan_header, &block_txs);
         timings.plan_ms = elapsed_ms(plan_started);

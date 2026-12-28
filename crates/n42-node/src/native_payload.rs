@@ -7,8 +7,8 @@
 //! step with upstream when rebasing reth.
 
 use crate::engine_types::N42BuiltPayload;
-use alloy_consensus::Transaction;
 use alloy_consensus::transaction::TxHashRef as _;
+use alloy_consensus::{Transaction, Typed2718 as _};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
@@ -365,6 +365,14 @@ where
     // blob sidecars if any.
     let mut blob_sidecars = BlobSidecars::Empty;
     let mut block_blob_count = 0;
+    // The 0x05 transactions the block may still take.
+    let mut pq_left = n42_chainspec::native::pq_tx_limit(
+        n42_chainspec::native::pq_tx_block(chain_spec.genesis())
+            .ok()
+            .flatten(),
+        parent_header.number + 1,
+        gas_limit,
+    );
     let mut block_transactions_rlp_length = 0;
     let protocol_max_blob_count = blob_params
         .as_ref()
@@ -426,6 +434,7 @@ where
                         gas_limit,
                         base_fee: Some(base_fee),
                         chain_id: chain_spec.chain().id(),
+                        pq_limit: pq_left,
                     },
                 )
             });
@@ -566,6 +575,16 @@ where
 
         // There's only limited amount of blob space available per block, so we need to check if
         // the EIP-4844 can still fit in the block
+        let is_pq = tx.ty() == n42_tx_types::FALCON_TX_TYPE_ID;
+        if is_pq && pq_left == 0 {
+            // It stays in the pool for a later block.
+            best_txs.mark_invalid(
+                &pool_tx,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
+            );
+            continue;
+        }
+
         let mut blob_tx_sidecar = None;
         let tx_blob_count = tx.blob_count();
         if let Some(tx_blob_count) = tx_blob_count {
@@ -695,6 +714,7 @@ where
             }
         }
 
+        pq_left -= u64::from(is_pq);
         block_transactions_rlp_length += tx_rlp_len;
 
         // update and add to total fees

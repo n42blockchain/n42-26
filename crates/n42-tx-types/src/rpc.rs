@@ -3,7 +3,7 @@
 
 //! What the JSON-RPC layer needs of the envelope: building and signing a
 //! request into it, faking one for `eth_simulateV1`, and a receipt response
-//! that can say `type: 0x50`.
+//! that can say `type: 0x50` or `0x5`.
 
 use crate::envelope::{N42TxEnvelope, N42TxType};
 use alloy_consensus::{
@@ -22,7 +22,7 @@ impl SignableTxRequest<N42TxEnvelope> for TransactionRequest {
         signer: impl TxSigner<Signature> + Send,
     ) -> Result<N42TxEnvelope, SignTxRequestError> {
         // A request signed by the node's own secp256k1 signer is an Ethereum
-        // transaction; 0x50 transactions are signed by their Ed25519 holders
+        // transaction; 0x50 and 0x05 transactions are signed by their holders
         // and arrive raw.
         <Self as SignableTxRequest<TransactionSigned>>::try_build_and_sign(self, signer)
             .await
@@ -36,12 +36,12 @@ impl TryIntoSimTx<N42TxEnvelope> for TransactionRequest {
     }
 }
 
-/// The receipt of a 0x50 transaction as JSON-RPC reports it: `type: 0x50`
-/// with the usual status, gas, logs and bloom.
+/// The receipt of a 0x50 or 0x05 transaction as JSON-RPC reports it: its
+/// type with the usual status, gas, logs and bloom.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AltSigRpcReceipt {
-    /// Always [`crate::ALT_SIG_TX_TYPE_ID`].
+    /// [`crate::ALT_SIG_TX_TYPE_ID`] or [`crate::FALCON_TX_TYPE_ID`].
     #[serde(rename = "type", with = "alloy_serde::quantity")]
     pub tx_type: u8,
     /// Status, cumulative gas, logs and bloom.
@@ -55,7 +55,7 @@ pub struct AltSigRpcReceipt {
 pub enum N42RpcReceipt {
     /// An Ethereum transaction's receipt, typed 0x00-0x04.
     Eth(ReceiptEnvelope<Log>),
-    /// A 0x50 transaction's receipt.
+    /// A 0x50 or 0x05 transaction's receipt.
     AltSig(AltSigRpcReceipt),
 }
 
@@ -65,8 +65,8 @@ impl N42RpcReceipt {
     pub fn from_receipt(tx_type: N42TxType, receipt: alloy_consensus::Receipt<Log>) -> Self {
         match tx_type {
             N42TxType::Eth(ty) => Self::Eth(ReceiptEnvelope::from_typed(ty, receipt)),
-            N42TxType::AltSig => Self::AltSig(AltSigRpcReceipt {
-                tx_type: crate::ALT_SIG_TX_TYPE_ID,
+            N42TxType::AltSig | N42TxType::Falcon => Self::AltSig(AltSigRpcReceipt {
+                tx_type: tx_type.into(),
                 inner: receipt.into_with_bloom(),
             }),
         }

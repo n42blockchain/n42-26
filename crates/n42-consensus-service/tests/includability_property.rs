@@ -172,6 +172,7 @@ fn every_block_the_filter_builds_passes_the_pre_vote_check() {
             gas_limit: rng.pick(&[480_000_000, 30_000_000, 100_000]),
             base_fee: Some(BASE_FEE),
             chain_id: CHAIN_ID,
+            pq_limit: 0,
         };
         let mut next_nonce: [u64; SENDERS] = std::array::from_fn(|i| (seed >> (i * 2)) & 1);
         let pool: Vec<PlanTx> = (0..rng.below(24) + 1)
@@ -239,6 +240,7 @@ fn three_170m_transfers_fit_two_per_block() {
         gas_limit: 480_000_000,
         base_fee: Some(BASE_FEE),
         chain_id: CHAIN_ID,
+        pq_limit: 0,
     };
     let transfer = |i: usize| PlanTx {
         sender: Ok(sender(i)),
@@ -324,6 +326,7 @@ fn header480() -> PlanHeader {
         gas_limit: 480_000_000,
         base_fee: Some(BASE_FEE),
         chain_id: CHAIN_ID,
+        pq_limit: 0,
     }
 }
 

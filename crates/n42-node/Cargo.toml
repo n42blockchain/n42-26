@@ -108,6 +108,8 @@ rand.workspace = true
 test-qmdb-limit = []
 
 [dev-dependencies]
+pqcrypto-falcon = "0.4.1"
+pqcrypto-traits = "0.3.5"
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db = { workspace = true, features = ["mdbx", "test-utils"] }

@@ -15,7 +15,7 @@ use std::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// A network transaction with its sender. A secp256k1 sender goes through
+/// A network transaction with its sender. A secp256k1 or 0x05 sender goes through
 /// reth's shared cache when there is one (the same check as
 /// `try_into_recovered`: the cache holds only senders recovered from the
 /// transaction with that hash, and a failure is not cached).
@@ -24,7 +24,7 @@ fn recover_network_transaction(
     tx: N42TxEnvelope,
 ) -> Option<reth_primitives_traits::Recovered<N42TxEnvelope>> {
     match (cache, &tx) {
-        (Some(cache), N42TxEnvelope::Eth(_)) => cache
+        (Some(cache), N42TxEnvelope::Eth(_) | N42TxEnvelope::Falcon(_)) => cache
             .recover(&tx)
             .ok()
             .map(|sender| reth_primitives_traits::Recovered::new_unchecked(tx, sender)),
@@ -637,7 +637,7 @@ mod tests {
             ) -> TransactionValidationOutcome<Self::Transaction> {
                 let rules = crate::p1_admission::Rules {
                     profile1: self.profile1,
-                    sender_code: None,
+                    ..Default::default()
                 };
                 if let Err(error) = rules.check(&transaction) {
                     return TransactionValidationOutcome::Invalid(transaction, error);

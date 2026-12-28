@@ -138,6 +138,8 @@ pub struct Profile1Config {
     pub dev_block_reward: U256,
     /// A8, AM16: non-zero.
     pub dev_faucet_address: Address,
+    /// The first height that may carry a 0x05 transaction; `None`: none may.
+    pub pq_tx_block: Option<u64>,
 }
 
 fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, Error> {
@@ -354,6 +356,7 @@ impl Profile1Config {
             committee_pool,
             dev_block_reward,
             dev_faucet_address,
+            pq_tx_block: None,
         })
     }
 
@@ -389,14 +392,19 @@ impl Profile1Config {
         if let Some(schedule) = config.get("blobSchedule") {
             object(schedule, "config.blobSchedule")?;
         }
-        if let Some(height) = config.get(crate::native::PQ_TX_BLOCK_KEY) {
-            crate::native::pq_tx_height(height).map_err(Error)?;
-        }
+        let pq_tx_block = config
+            .get(crate::native::PQ_TX_BLOCK_KEY)
+            .map(crate::native::pq_tx_height)
+            .transpose()
+            .map_err(Error)?;
         let chain_id = json_u64(config, "config", "chainId")?;
         if chain_id == 0 {
             return Err(Error("config.chainId must be >= 1".to_owned()));
         }
-        Self::from_hotstuff(chain_id, &config["hotstuff"])
+        Ok(Self {
+            pq_tx_block,
+            ..Self::from_hotstuff(chain_id, &config["hotstuff"])?
+        })
     }
 
     /// Reads the configuration back from a genesis already parsed by alloy
@@ -419,11 +427,14 @@ impl Profile1Config {
                 "config: \"frameBlocks\" is not allowed on profile 1 (A12)".to_owned(),
             ));
         }
-        crate::native::pq_tx_block(genesis).map_err(Error)?;
+        let pq_tx_block = crate::native::pq_tx_block(genesis).map_err(Error)?;
         let hotstuff = extra
             .get("hotstuff")
             .ok_or_else(|| Error("config: mandatory field \"hotstuff\" missing".to_owned()))?;
-        Self::from_hotstuff(genesis.config.chain_id, hotstuff)
+        Ok(Self {
+            pq_tx_block,
+            ..Self::from_hotstuff(genesis.config.chain_id, hotstuff)?
+        })
     }
 
     /// Byzantine fault tolerance `f = ⌊(n−1)/3⌋` (A3).

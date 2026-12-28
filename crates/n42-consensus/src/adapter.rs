@@ -665,15 +665,34 @@ where
         block: &SealedBlock<N42Block>,
         transaction_root: Option<B256>,
     ) -> Result<(), ConsensusError> {
-        if n42_chainspec::profile1::genesis_declares_profile(self.chain_spec.genesis()) {
-            // C1-C4: Profile 1 admits transaction types 0x00, 0x01, 0x02 and
-            // 0x04 only; a block carrying any other is invalid.
-            for transaction in &block.body().transactions {
-                n42_chainspec::profile1::check_profile1_tx_type(
-                    alloy_eips::Typed2718::ty(transaction),
-                )
-                .map_err(|reason| ConsensusError::other(std::io::Error::other(reason)))?;
-            }
+        // The 0x05 transactions this block may still hold. A block with one
+        // more is invalid on every chain; a genesis that doesn't read refused
+        // the start.
+        let genesis = self.chain_spec.genesis();
+        let mut pq_left = n42_chainspec::native::pq_tx_limit(
+            n42_chainspec::native::pq_tx_block(genesis).ok().flatten(),
+            block.number,
+            block.gas_limit,
+        );
+        let profile1 = n42_chainspec::profile1::genesis_declares_profile(genesis);
+        for transaction in &block.body().transactions {
+            let ty = alloy_eips::Typed2718::ty(transaction);
+            let checked = if ty == n42_tx_types::FALCON_TX_TYPE_ID {
+                pq_left
+                    .checked_sub(1)
+                    .map(|left| pq_left = left)
+                    .ok_or_else(|| {
+                        "transaction type 0x05: not valid yet, or more than the block may hold"
+                            .to_owned()
+                    })
+            } else if profile1 {
+                // C1-C4: of the other types Profile 1 admits 0x00, 0x01, 0x02
+                // and 0x04 only.
+                n42_chainspec::profile1::check_profile1_tx_type(ty)
+            } else {
+                Ok(())
+            };
+            checked.map_err(|reason| ConsensusError::other(std::io::Error::other(reason)))?;
         }
         self.check_profile1_block(block.header(), block.body())?;
         if self.header_profile != N42HeaderProfile::Gov5H2 {
@@ -1213,6 +1232,58 @@ mod tests {
             ),
             Err(ConsensusError::BlockGasUsed { .. })
         ));
+    }
+
+    /// The shared vector of amendment 6: a block holds one 0x05 transaction
+    /// for every 80,000 gas of its limit, from the height the genesis names.
+    #[test]
+    fn a_block_holds_0x05_transactions_from_its_height_up_to_the_number() {
+        use alloy_eips::Decodable2718;
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/falcon512_block_limit.json")).unwrap();
+        let refused = |pq_tx_block: Option<u64>, number: u64, case: &serde_json::Value| {
+            let mut spec = (*reth_chainspec::MAINNET).as_ref().clone();
+            if let Some(first) = pq_tx_block {
+                let key = n42_chainspec::native::PQ_TX_BLOCK_KEY.to_owned();
+                spec.genesis.config.extra_fields.insert(key, first.into());
+            }
+            let transactions = case["transactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|raw| {
+                    let raw = alloy_primitives::hex::decode(raw.as_str().unwrap()).unwrap();
+                    n42_tx_types::N42TxEnvelope::decode_2718_exact(&raw).unwrap()
+                })
+                .collect();
+            let block = N42Block {
+                header: Header {
+                    number,
+                    gas_limit: case["gasLimit"].as_u64().unwrap(),
+                    ..Default::default()
+                },
+                body: alloy_consensus::BlockBody {
+                    transactions,
+                    ..Default::default()
+                },
+            }
+            .seal_slow();
+            // The bare block fails later rules; only this one names the type.
+            N42Consensus::new(Arc::new(spec))
+                .validate_block_pre_execution(&block)
+                .unwrap_err()
+                .to_string()
+                .contains("0x05")
+        };
+        let cases = vector["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 2);
+        for case in cases {
+            let valid = case["valid"].as_bool().unwrap();
+            assert_eq!(refused(Some(50), 50, case), !valid, "{}", case["name"]);
+            assert_eq!(refused(Some(0), 1, case), !valid, "{}", case["name"]);
+            assert!(refused(Some(50), 49, case), "before its height");
+            assert!(refused(None, 50, case), "without the key");
+        }
     }
 
     /// The pre-execution check takes a supplied transactions root, derives it

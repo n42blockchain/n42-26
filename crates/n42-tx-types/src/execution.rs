@@ -5,7 +5,8 @@
 //!
 //! A 0x50 transaction executes as an EIP-1559 call from the address its key
 //! derives: evm2's [`TxEnvelope::Eip1559`] (type byte 2), the caller already
-//! authenticated. Nothing in execution knows which algorithm signed it.
+//! authenticated. A 0x05 transaction does the same. Nothing in execution
+//! knows which algorithm signed it.
 //!
 //! reth v2.9.0 (evm2) converts a recovered transaction into the EVM's
 //! transaction through `reth_evm::execute::FromRecoveredTx`, which is
@@ -13,7 +14,7 @@
 //! below are therefore the whole mapping: no tx-registry entry is needed,
 //! because the 0x50 transaction is an EIP-1559 transaction to the EVM.
 
-use crate::{alt_sig::AltSigTx, envelope::N42TxEnvelope};
+use crate::{alt_sig::AltSigTx, envelope::N42TxEnvelope, falcon::FalconTx};
 use alloy_consensus::TxEip1559;
 use alloy_primitives::TxKind;
 use evm2::ethereum::TxEnvelope;
@@ -50,6 +51,22 @@ fn alt_sig_ref_as_eip1559(inner: &crate::alt_sig::TxAltSig) -> TxEip1559 {
     }
 }
 
+/// The EIP-1559 transaction evm2 executes for a 0x05 transaction.
+fn falcon_as_eip1559(tx: &FalconTx) -> TxEip1559 {
+    let inner = tx.tx();
+    TxEip1559 {
+        chain_id: inner.chain_id,
+        nonce: inner.nonce,
+        gas_limit: inner.gas_limit,
+        max_fee_per_gas: inner.max_fee_per_gas,
+        max_priority_fee_per_gas: inner.max_priority_fee_per_gas,
+        to: TxKind::Call(inner.to),
+        value: inner.value,
+        access_list: inner.access_list.clone(),
+        input: inner.input.clone(),
+    }
+}
+
 /// The EVM's transaction for `tx`, made from a reference:
 /// `TxEnvelope::from(tx.clone())` without cloning the signature and the
 /// hash only to drop them. The parallel build converts every candidate on
@@ -64,6 +81,7 @@ pub fn evm_tx_of(tx: &N42TxEnvelope) -> TxEnvelope {
         // Blob and set-code transactions through the stock conversion.
         N42TxEnvelope::Eth(tx) => tx.clone().into(),
         N42TxEnvelope::AltSig(tx) => TxEnvelope::Eip1559(alt_sig_ref_as_eip1559(tx.tx())),
+        N42TxEnvelope::Falcon(tx) => TxEnvelope::Eip1559(falcon_as_eip1559(tx)),
     }
 }
 
@@ -78,6 +96,7 @@ impl From<N42TxEnvelope> for TxEnvelope {
         match tx {
             N42TxEnvelope::Eth(tx) => tx.into(),
             N42TxEnvelope::AltSig(tx) => tx.into(),
+            N42TxEnvelope::Falcon(tx) => Self::Eip1559(falcon_as_eip1559(&tx)),
         }
     }
 }

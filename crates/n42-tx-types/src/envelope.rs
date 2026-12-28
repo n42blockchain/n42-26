@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The node's transaction envelopes: reth's Ethereum envelope with the 0x50
-//! transaction beside it, in consensus and pooled form.
+//! and 0x05 transactions beside it, in consensus and pooled form.
 
-use crate::alt_sig::AltSigTx;
+use crate::{alt_sig::AltSigTx, falcon::FalconTx};
 use alloy_consensus::{
     InMemorySize, TransactionEnvelope,
     crypto::RecoveryError,
@@ -15,8 +15,8 @@ use alloy_eips::eip7594::BlobTransactionSidecarVariant;
 use alloy_primitives::{Address, B256};
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
 
-/// A signed transaction as it appears in a block: an Ethereum transaction or
-/// a 0x50 alternative-signature transaction.
+/// A signed transaction as it appears in a block: an Ethereum transaction, a
+/// 0x50 alternative-signature transaction or a 0x05 Falcon-512 transaction.
 #[derive(Clone, Debug, TransactionEnvelope)]
 #[envelope(tx_type_name = N42TxType)]
 pub enum N42TxEnvelope {
@@ -26,10 +26,13 @@ pub enum N42TxEnvelope {
     /// The 0x50 alternative-signature transaction.
     #[envelope(ty = 0x50)]
     AltSig(AltSigTx),
+    /// The 0x05 Falcon-512 transaction.
+    #[envelope(ty = 0x05)]
+    Falcon(FalconTx),
 }
 
 /// A transaction as it travels between pools: an Ethereum pooled transaction
-/// (a blob transaction carries its sidecar here) or a 0x50 transaction.
+/// (a blob transaction carries its sidecar here), a 0x50 or a 0x05 transaction.
 #[derive(Clone, Debug, TransactionEnvelope)]
 #[envelope(tx_type_name = N42PooledTxType)]
 pub enum N42PooledTxEnvelope {
@@ -39,6 +42,9 @@ pub enum N42PooledTxEnvelope {
     /// The 0x50 alternative-signature transaction.
     #[envelope(ty = 0x50)]
     AltSig(AltSigTx),
+    /// The 0x05 Falcon-512 transaction.
+    #[envelope(ty = 0x05)]
+    Falcon(FalconTx),
 }
 
 impl N42TxEnvelope {
@@ -46,14 +52,14 @@ impl N42TxEnvelope {
     pub const fn as_eth(&self) -> Option<&TransactionSigned> {
         match self {
             Self::Eth(tx) => Some(tx),
-            Self::AltSig(_) => None,
+            Self::AltSig(_) | Self::Falcon(_) => None,
         }
     }
 
     /// The 0x50 transaction, if this is one.
     pub const fn as_alt_sig(&self) -> Option<&AltSigTx> {
         match self {
-            Self::Eth(_) => None,
+            Self::Eth(_) | Self::Falcon(_) => None,
             Self::AltSig(tx) => Some(tx),
         }
     }
@@ -68,6 +74,7 @@ impl N42TxEnvelope {
         match self {
             Self::Eth(tx) => tx.hash(),
             Self::AltSig(tx) => tx.hash(),
+            Self::Falcon(tx) => tx.hash(),
         }
     }
 
@@ -80,6 +87,7 @@ impl N42TxEnvelope {
                 .map(N42PooledTxEnvelope::Eth)
                 .map_err(|err| err.map(Self::Eth)),
             Self::AltSig(tx) => Ok(N42PooledTxEnvelope::AltSig(tx)),
+            Self::Falcon(tx) => Ok(N42PooledTxEnvelope::Falcon(tx)),
         }
     }
 
@@ -94,7 +102,7 @@ impl N42TxEnvelope {
                 .try_into_pooled_eip4844(sidecar)
                 .map(N42PooledTxEnvelope::Eth)
                 .map_err(|err| err.map(Self::Eth)),
-            this @ Self::AltSig(_) => {
+            this @ (Self::AltSig(_) | Self::Falcon(_)) => {
                 Err(ValueError::new_static(this, "Expected 4844 transaction"))
             }
         }
@@ -105,7 +113,7 @@ impl N42PooledTxEnvelope {
     /// The 0x50 transaction, if this is one.
     pub const fn as_alt_sig(&self) -> Option<&AltSigTx> {
         match self {
-            Self::Eth(_) => None,
+            Self::Eth(_) | Self::Falcon(_) => None,
             Self::AltSig(tx) => Some(tx),
         }
     }
@@ -120,6 +128,7 @@ impl N42PooledTxEnvelope {
         match self {
             Self::Eth(tx) => tx.hash(),
             Self::AltSig(tx) => tx.hash(),
+            Self::Falcon(tx) => tx.hash(),
         }
     }
 }
@@ -136,6 +145,12 @@ impl From<AltSigTx> for N42TxEnvelope {
     }
 }
 
+impl From<FalconTx> for N42TxEnvelope {
+    fn from(tx: FalconTx) -> Self {
+        Self::Falcon(tx)
+    }
+}
+
 impl From<PooledTransactionVariant> for N42PooledTxEnvelope {
     fn from(tx: PooledTransactionVariant) -> Self {
         Self::Eth(tx)
@@ -148,11 +163,18 @@ impl From<AltSigTx> for N42PooledTxEnvelope {
     }
 }
 
+impl From<FalconTx> for N42PooledTxEnvelope {
+    fn from(tx: FalconTx) -> Self {
+        Self::Falcon(tx)
+    }
+}
+
 impl From<N42PooledTxEnvelope> for N42TxEnvelope {
     fn from(tx: N42PooledTxEnvelope) -> Self {
         match tx {
             N42PooledTxEnvelope::Eth(tx) => Self::Eth(tx.into()),
             N42PooledTxEnvelope::AltSig(tx) => Self::AltSig(tx),
+            N42PooledTxEnvelope::Falcon(tx) => Self::Falcon(tx),
         }
     }
 }
@@ -170,6 +192,7 @@ impl SignerRecoverable for N42TxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_signer(),
             Self::AltSig(tx) => tx.recover_signer(),
+            Self::Falcon(tx) => tx.recover_signer(),
         }
     }
 
@@ -177,6 +200,7 @@ impl SignerRecoverable for N42TxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_signer_unchecked(),
             Self::AltSig(tx) => tx.recover_signer_unchecked(),
+            Self::Falcon(tx) => tx.recover_signer_unchecked(),
         }
     }
 
@@ -187,6 +211,7 @@ impl SignerRecoverable for N42TxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_unchecked_with_buf(buf),
             Self::AltSig(tx) => tx.recover_signer_unchecked(),
+            Self::Falcon(tx) => tx.recover_signer_unchecked(),
         }
     }
 }
@@ -196,6 +221,7 @@ impl SignerRecoverable for N42PooledTxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_signer(),
             Self::AltSig(tx) => tx.recover_signer(),
+            Self::Falcon(tx) => tx.recover_signer(),
         }
     }
 
@@ -203,6 +229,7 @@ impl SignerRecoverable for N42PooledTxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_signer_unchecked(),
             Self::AltSig(tx) => tx.recover_signer_unchecked(),
+            Self::Falcon(tx) => tx.recover_signer_unchecked(),
         }
     }
 
@@ -213,6 +240,7 @@ impl SignerRecoverable for N42PooledTxEnvelope {
         match self {
             Self::Eth(tx) => tx.recover_unchecked_with_buf(buf),
             Self::AltSig(tx) => tx.recover_signer_unchecked(),
+            Self::Falcon(tx) => tx.recover_signer_unchecked(),
         }
     }
 }
@@ -234,6 +262,7 @@ impl InMemorySize for N42TxEnvelope {
         match self {
             Self::Eth(tx) => tx.size(),
             Self::AltSig(tx) => tx.size(),
+            Self::Falcon(tx) => tx.size(),
         }
     }
 }
@@ -243,6 +272,7 @@ impl InMemorySize for N42PooledTxEnvelope {
         match self {
             Self::Eth(tx) => tx.size(),
             Self::AltSig(tx) => tx.size(),
+            Self::Falcon(tx) => tx.size(),
         }
     }
 }

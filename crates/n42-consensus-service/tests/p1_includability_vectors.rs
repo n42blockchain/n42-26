@@ -61,7 +61,7 @@ fn block_txs(raw: &[Value], chain_id: u64) -> Vec<BlockTx> {
             let bytes: Bytes = raw.as_str().expect("hex").parse().expect("bytes");
             let tx = n42_tx_types::N42TxEnvelope::decode_2718_exact(bytes.as_ref())
                 .map_err(|error| error.to_string())?;
-            let sender = if envelope_refused(&tx, chain_id) {
+            let sender = if envelope_refused(&tx, chain_id, 0) {
                 Err("type or chain id refused".to_string())
             } else {
                 tx.recover_signer().map_err(|error| error.to_string())
@@ -83,6 +83,7 @@ fn run_txs(vector: &Value, raw: &Value, chain_id: u64) -> Option<(CheckId, Optio
         gas_limit: quantity(&vector["header"]["gasLimit"]).expect("gas limit"),
         base_fee: quantity(&vector["header"]["baseFeePerGas"]),
         chain_id,
+        pq_limit: 0,
     };
     let state: HashMap<Address, SenderState> = vector["parentState"]
         .as_object()

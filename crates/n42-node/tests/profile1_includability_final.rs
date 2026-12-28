@@ -149,6 +149,13 @@ struct Chain {
 }
 
 fn chain() -> Chain {
+    let chain = chain_with(|_| {});
+    assert_eq!(chain.config.gas_limit, GAS_LIMIT);
+    chain
+}
+
+/// [`chain`] with its genesis changed by `edit`.
+fn chain_with(edit: impl FnOnce(&mut Value)) -> Chain {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/profile1/gov5/V10/standard_genesis.json");
     let mut genesis: Value =
@@ -165,6 +172,7 @@ fn chain() -> Chain {
     genesis["alloc"][addr(PAYEE).to_string()] = serde_json::json!({ "balance": "0x1" });
     genesis["alloc"][REVERTER.to_string()] =
         serde_json::json!({ "balance": "0x0", "code": "0x60006000fd" });
+    edit(&mut genesis);
     let coinbase = genesis["config"]["hotstuff"]["validators"][0]["address"]
         .as_str()
         .expect("validator")
@@ -172,7 +180,7 @@ fn chain() -> Chain {
         .expect("address");
     let (spec, config, genesis_header) =
         profile1_chain_spec(&genesis).expect("a valid Profile-1 genesis");
-    assert_eq!(spec.genesis.gas_limit, GAS_LIMIT);
+    assert_eq!(spec.genesis.gas_limit, config.gas_limit);
     Chain {
         spec: Arc::new(spec),
         config,
@@ -377,7 +385,7 @@ fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
         timestamp: chain.spec.genesis.timestamp + 1,
         parent_hash: chain.spec.genesis_hash(),
         beneficiary: chain.coinbase,
-        gas_limit: GAS_LIMIT,
+        gas_limit: chain.config.gas_limit,
         base_fee_per_gas: Some(BASE_FEE),
         parent_beacon_block_root: Some(B256::ZERO),
         withdrawals_root: Some(EMPTY_ROOT_HASH),
@@ -454,7 +462,7 @@ fn proposal(chain: &Chain, raw: &[Bytes], shape: Shape) -> ExecutionData {
             gas_used: fields.gas_used,
             requests_hash: Some(fields.requests_hash),
             number: 1,
-            gas_limit: GAS_LIMIT,
+            gas_limit: chain.config.gas_limit,
             timestamp,
             base_fee_per_gas: Some(base_fee),
             blob_gas_used: Some(0),
@@ -1544,7 +1552,7 @@ fn build_on(
         provider.clone(),
         pool.clone(),
         EthereumBuilderConfig::new()
-            .with_gas_limit(GAS_LIMIT)
+            .with_gas_limit(chain.config.gas_limit)
             .with_skip_state_root(true),
         args,
         |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
@@ -1699,6 +1707,7 @@ async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
             gas_limit: GAS_LIMIT,
             base_fee: Some(BASE_FEE),
             chain_id: s.chain.id(),
+            pq_limit: 0,
         },
     );
     let sender = alloy_consensus::transaction::SignerRecoverable::recover_signer(&altsig)
@@ -1731,6 +1740,98 @@ async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
         .map(|tx| *tx.hash())
         .collect();
     assert_eq!(hashes, vec![*control.hash()]);
+}
+
+/// Type 0x05: refused before the height the genesis names; from it on the
+/// leader takes as many as a block may hold (one for every 80,000 gas), fills
+/// the rest with other types and leaves the remainder in the pool. The block
+/// passes the pre-vote check and imports; one more 0x05 is refused, and so is
+/// a changed signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn falcon_0x05_from_its_height_up_to_the_number() {
+    const WAITING: u64 = 1_500;
+    let limit = 375; // floor(30,000,000 / 80,000)
+    let (public, secret) = pqcrypto_falcon::falconpadded512::keypair();
+    let public = pqcrypto_traits::sign::PublicKey::as_bytes(&public).to_vec();
+    let sender = Address::from_slice(&keccak256(&public)[12..]);
+    let chain_from = |first: u64| {
+        chain_with(|genesis| {
+            genesis["alloc"][sender.to_string()] =
+                serde_json::json!({ "balance": "0x56bc75e2d63100000" });
+            genesis["config"]["pqTxBlock"] = first.into();
+            genesis["config"]["hotstuff"]["gasLimit"] = 30_000_000.into();
+            genesis["gasLimit"] = "0x1c9c380".into();
+        })
+    };
+    let chain = chain_from(1);
+    let s = &chain.spec;
+    let falcon = |nonce: u64| {
+        N42TxEnvelope::Falcon(
+            n42_tx_types::TxFalcon {
+                chain_id: s.chain.id(),
+                nonce,
+                max_priority_fee_per_gas: TIP,
+                max_fee_per_gas: FEE_CAP,
+                gas_limit: 21_000,
+                to: RECIPIENT,
+                value: U256::from(1),
+                pubkey: public.clone().into(),
+                ..Default::default()
+            }
+            .sign_falcon(&secret),
+        )
+    };
+    let waiting: Vec<_> = (0..WAITING).map(falcon).collect();
+    // The same tip and the last to arrive, so the number is reached first.
+    let other = send(s, PAYER, 0, RECIPIENT, U256::from(1), 21_000);
+
+    let pool = pool();
+    for tx in waiting.iter().chain([&other]) {
+        let recovered = SignedTransaction::try_into_recovered(tx.clone()).expect("recover");
+        pool.add_transaction(
+            TransactionOrigin::Local,
+            N42PooledTransaction::try_from_consensus(recovered).expect("pooled"),
+        )
+        .await
+        .expect("pooled");
+    }
+    let block = build(&chain, &pool);
+    let mut included = block.body().transactions.clone();
+    assert_eq!(included.len(), limit + 1);
+    assert_eq!(included[..limit], waiting[..limit]);
+    assert_eq!(included[limit], other);
+    assert_eq!(
+        pool.pool_size().total,
+        waiting.len() + 1,
+        "the rest stays in the pool"
+    );
+
+    assert_eq!(verdict(&chain, &included), DeferredCheck::Checked);
+    import(&chain, &included).expect("the import");
+    // Not valid yet.
+    let early = chain_from(2);
+    assert_eq!(
+        refused(&verdict(&early, &included[..1])),
+        Some(CheckId::TxType)
+    );
+    assert!(
+        build(&early, &pool)
+            .body()
+            .transactions
+            .iter()
+            .all(|tx| *tx == other)
+    );
+    // One more than the number.
+    included.push(waiting[limit].clone());
+    assert_eq!(refused(&verdict(&chain, &included)), Some(CheckId::TxType));
+    // A changed signature.
+    let N42TxEnvelope::Falcon(signed) = &waiting[0] else {
+        unreachable!()
+    };
+    let mut signature = signed.signature().to_vec();
+    signature[100] ^= 1;
+    let bad = n42_tx_types::FalconTx::new(signed.tx().clone(), signature.into()).into();
+    assert_eq!(refused(&verdict(&chain, &[bad])), Some(CheckId::Signature));
 }
 
 // --------------------------------------------------- vectors, r3 to r5
@@ -2219,6 +2320,7 @@ impl<'a> Lane<'a> {
             gas_limit: block.gas_limit,
             base_fee: block.base_fee_per_gas,
             chain_id: self.chain.spec.chain.id(),
+            pq_limit: 0,
         });
         for tx in &txs {
             let sender = tx.try_recover().expect("sender");

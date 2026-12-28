@@ -84,3 +84,65 @@ fn malformed_signatures_and_keys_get_the_shared_verdict() {
         );
     }
 }
+
+/// The envelope carries the transaction through its wire form, the database
+/// and JSON, recovers the checked sender, and executes it as type 0x02.
+#[test]
+fn the_envelope_carries_a_falcon_transaction() {
+    use alloy_consensus::transaction::SignerRecoverable;
+    use alloy_eips::Typed2718;
+    use n42_tx_types::{N42PooledTxEnvelope, N42TxEnvelope, N42TxType};
+    use reth_codecs::Compact;
+
+    let (tx, raw) = vector(include_str!("testdata/falcon512_wallet_v1.json"));
+    let envelope = N42TxEnvelope::decode_2718_exact(&raw).unwrap();
+    assert_eq!(envelope, N42TxEnvelope::Falcon(tx.clone()));
+    assert_eq!(envelope.ty(), 0x05);
+    assert_eq!(envelope.encoded_2718(), raw);
+    assert_eq!(envelope.recover_signer().unwrap(), tx.sender());
+    let pooled = N42PooledTxEnvelope::decode_2718_exact(&raw).unwrap();
+    assert_eq!(N42TxEnvelope::from(pooled), envelope);
+
+    let mut stored = Vec::new();
+    let len = envelope.to_compact(&mut stored);
+    stored.push(0xaa);
+    let (back, rest) = N42TxEnvelope::from_compact(&stored, len);
+    assert_eq!((back, rest), (envelope.clone(), &[0xaa][..]));
+    let mut stored = Vec::new();
+    let identifier = N42TxType::Falcon.to_compact(&mut stored);
+    let (ty, rest) = N42TxType::from_compact(&stored, identifier);
+    assert_eq!((ty, rest), (N42TxType::Falcon, &[][..]));
+
+    let json = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(json["type"], "0x5");
+    assert_eq!(json["algType"], "0x0");
+    assert_eq!(json["pubkeyMode"], "0x0");
+    assert_eq!(json["gas"], format!("{:#x}", tx.tx().gas_limit));
+    assert!(json.get("gasLimit").is_none() && json.get("r").is_none());
+    assert_eq!(json["signature"], tx.signature().to_string());
+    assert_eq!(
+        serde_json::from_value::<N42TxEnvelope>(json).unwrap(),
+        envelope
+    );
+
+    let evm2::ethereum::TxEnvelope::Eip1559(executed) = envelope.clone().into() else {
+        panic!("a 0x05 transaction executes as EIP-1559")
+    };
+    assert_eq!(executed.nonce, tx.tx().nonce);
+    assert_eq!(executed.value, tx.tx().value);
+    assert_eq!(executed.gas_limit, tx.tx().gas_limit);
+    assert_eq!(
+        n42_tx_types::execution::evm_tx_of(&envelope),
+        envelope.into()
+    );
+
+    // One changed bit of the signature: no sender.
+    let mut bad = raw;
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(
+        N42TxEnvelope::decode_2718_exact(&bad)
+            .unwrap()
+            .recover_signer()
+            .is_err()
+    );
+}

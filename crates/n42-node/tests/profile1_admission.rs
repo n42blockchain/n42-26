@@ -467,7 +467,7 @@ async fn trusted_ingest_refuses_when_enforced() {
     let sponsored = type4(&spec, PAYER, 0, vec![authorize(&spec, AUTHORITY, 0)]);
     n42_node::p1_admission::install(Rules {
         profile1: true,
-        sender_code: None,
+        ..Default::default()
     });
     let txs = vec![pooled(&own), pooled(&sponsored)];
     // Both senders at state nonce 0 (the ingest reads it from state).
@@ -659,6 +659,7 @@ fn rule_refusal(spec: &ChainSpec, tx: &N42TxEnvelope) -> Option<String> {
         gas_limit: header.gas_limit,
         base_fee: Some(base_fee),
         chain_id: spec.chain.id(),
+        pq_limit: 0,
     });
     let sender = tx.try_recover().map_err(|error| error.to_string());
     match filter.admit(&plan_tx(tx, sender), |_| {

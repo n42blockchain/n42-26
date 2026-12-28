@@ -34,7 +34,7 @@
 
 use crate::native_pool::N42PooledTransaction;
 use crate::now_unix_ms;
-use alloy_consensus::{Transaction, transaction::Recovered};
+use alloy_consensus::{Transaction, Typed2718 as _, transaction::Recovered};
 use alloy_primitives::Bytes;
 use alloy_primitives::{Address, U256};
 use n42_tx_types::{
@@ -1102,6 +1102,13 @@ where
                         continue;
                     }
                 };
+
+            // This road takes the sender the batch names; a 0x05 transaction is
+            // taken only where its signature is checked.
+            if tx.ty() == n42_tx_types::FALCON_TX_TYPE_ID {
+                batch_decode_errors += 1;
+                continue;
+            }
 
             let recovered = Recovered::new_unchecked(tx, *sender);
             match N42PooledTransaction::try_from_consensus(recovered) {
