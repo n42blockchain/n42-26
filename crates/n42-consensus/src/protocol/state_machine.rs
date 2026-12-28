@@ -6692,6 +6692,64 @@ mod tests {
         assert_eq!(engine.current_phase(), Phase::Voting);
     }
 
+    /// Both rounds: a certificate counts only votes for one and the same block.
+    #[test]
+    fn a_vote_for_another_block_does_not_complete_a_certificate() {
+        use crate::protocol::quorum::{commit_signing_message, signing_message};
+
+        // Quorum 3 of 4; the leader, member 1, votes for `block` itself.
+        let (mut engine, sks, _, mut rx) = make_engine(4, 1);
+        let (block, other) = (B256::repeat_byte(0xA2), B256::repeat_byte(0xFF));
+        engine
+            .process_event(ConsensusEvent::BlockReady(block, None))
+            .expect("block ready");
+
+        for (voter, block_hash, complete) in
+            [(0u32, block, false), (3, other, false), (2, block, true)]
+        {
+            let signature = sks[voter as usize].sign(&signing_message(1, &block_hash));
+            let vote = Vote {
+                view: 1,
+                block_hash,
+                voter,
+                signature,
+            };
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Vote(vote)))
+                .expect("a validly signed vote");
+            assert_eq!(
+                engine.prepare_qc.is_some(),
+                complete,
+                "round 1, voter {voter}"
+            );
+        }
+        assert_eq!(
+            engine.prepare_qc.as_ref().map(|qc| qc.block_hash),
+            Some(block)
+        );
+        while rx.try_recv().is_ok() {}
+
+        for (voter, block_hash, complete) in
+            [(0u32, block, false), (3, other, false), (2, block, true)]
+        {
+            let message = commit_signing_message(1, &block_hash, &B256::ZERO);
+            let signature = sks[voter as usize].sign(&message);
+            let vote = CommitVote {
+                view: 1,
+                block_hash,
+                voter,
+                signature,
+            };
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(vote)))
+                .expect("a validly signed commit vote");
+            let committed = std::iter::from_fn(|| rx.try_recv().ok()).any(
+                |output| matches!(output, EngineOutput::BlockCommitted { block_hash, .. } if block_hash == block),
+            );
+            assert_eq!(committed, complete, "round 2, voter {voter}");
+        }
+    }
+
     /// The emitted pair verifies on its own against the carried key (E15).
     fn assert_equivocation_proof_verifies(outputs: &[EngineOutput], kind: EquivocationKind) {
         let proof = outputs
