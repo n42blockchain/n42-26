@@ -134,6 +134,24 @@ fn run_fork(
         assert!(!senders.contains(&unused));
         initial.push(account(unused, 0, U256::from(1)));
     }
+    // Prague's request contracts must have code; here it returns nothing.
+    let request_contracts = if prague {
+        &[
+            alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+            alloy_eips::eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        ][..]
+    } else {
+        &[]
+    };
+    let stop = Bytes::from_static(&[0x00]);
+    initial.extend(request_contracts.iter().map(|contract| QmdbOperation {
+        key: gov5_account_key(contract.as_ref()),
+        value: Some(encode_gov5_account_value(
+            1,
+            &U256::ZERO.to_be_bytes(),
+            &alloy_primitives::keccak256(&stop).0,
+        )),
+    }));
     let mut oracle = QmdbLeafTree::new();
     let base_root = B256::from(oracle.apply_sorted_ops(initial).unwrap());
     let base_tree = oracle.clone();
@@ -153,9 +171,16 @@ fn run_fork(
     assert!(store.wal_enabled());
     let adapter = QmdbStateAdapter::new(store.clone(), QmdbReadsMode::Only).unwrap();
     let original = store.prepare_read_view(base_hash).unwrap().unwrap();
-    // No account or storage exists in the fallback. A successful funded
+    // The fallback holds no funded account or storage, only code. A successful funded
     // transaction must obtain its state through the actual QMDB-only adapter.
     let fallback = MockEthProvider::default();
+    for contract in request_contracts {
+        fallback.add_account(
+            *contract,
+            reth_provider::test_utils::ExtendedAccount::new(1, U256::ZERO)
+                .with_bytecode(stop.clone()),
+        );
+    }
     assert!(
         fallback
             .latest()

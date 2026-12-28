@@ -20,6 +20,14 @@ pub(crate) fn config_on(prague: bool) -> N42EvmConfig {
     N42EvmConfig::with_evm_factory(chain, N42EvmFactory::with_fast_transfers(false))
 }
 
+/// [`config`] with an N42 mark in the genesis.
+pub(crate) fn native_config() -> N42EvmConfig {
+    let mut chain = config().chain_spec().clone();
+    let fields = &mut Arc::make_mut(&mut chain).genesis.config.extra_fields;
+    fields.insert("consensus".into(), "hotstuff".into());
+    N42EvmConfig::with_evm_factory(chain, N42EvmFactory::with_fast_transfers(false))
+}
+
 /// [`config_on`] with Prague.
 pub(crate) fn config() -> N42EvmConfig {
     config_on(true)

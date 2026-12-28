@@ -1010,8 +1010,8 @@ mod rpc {
     }
 
     /// `eth_call` to `0x0302` with data answers empty, as to `0x0101`;
-    /// through the STATICCALL caller too. On a native chain the same call
-    /// reaches the randomness precompile (32 bytes).
+    /// through the STATICCALL caller too. On a marked native chain the same call
+    /// reaches the randomness precompile (32 bytes), on the dev chain nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn p1_rpc_eth_call_to_0302_is_empty() {
         let (spec, _, _) = chain();
@@ -1037,19 +1037,23 @@ mod rpc {
             assert!(out.is_empty(), "{target}: {out}");
         }
 
-        let native = n42_chainspec::n42_dev_chainspec();
-        let native_api = api(&native);
-        let out = EthCall::call(
-            &native_api,
-            TransactionRequest::default()
-                .to(RANDOMNESS)
-                .input(DATA.to_vec().into()),
-            latest(),
-            Default::default(),
-        )
-        .await
-        .expect("native eth_call");
-        assert_eq!(out.len(), 32, "the native chain keeps the precompile");
+        let dev = n42_chainspec::n42_dev_chainspec();
+        let mut native = (*dev).clone();
+        let fields = &mut native.genesis.config.extra_fields;
+        fields.insert("consensus".into(), "hotstuff".into());
+        for (spec, len) in [(Arc::new(native), 32), (dev, 0)] {
+            let out = EthCall::call(
+                &api(&spec),
+                TransactionRequest::default()
+                    .to(RANDOMNESS)
+                    .input(DATA.to_vec().into()),
+                latest(),
+                Default::default(),
+            )
+            .await
+            .expect("native eth_call");
+            assert_eq!(out.len(), len, "only a marked chain has the precompile");
+        }
     }
 
     /// `eth_estimateGas` for a call to `0x0302` equals its `0x0101` twin,

@@ -155,6 +155,7 @@ fn execute(
 ) -> Result<BlockExecutionOutput<n42_tx_types::Receipt>, BlockExecutionError> {
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_info(&sender, AccountInfo::empty().with_balance(balance));
+    crate::restored_slots::insert_request_contracts(&mut db);
     let senders = vec![sender; txs.len()];
     let block = RecoveredBlock::new_unhashed(
         Block {

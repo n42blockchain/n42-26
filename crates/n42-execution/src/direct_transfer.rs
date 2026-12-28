@@ -238,6 +238,9 @@ pub struct DirectTransfers<X> {
     new_account_state_gas: u64,
     /// Whether a transfer's result carries its EIP-7708 log.
     transfer_logs: bool,
+    /// Whether 0x0302 is the N42 randomness precompile
+    /// ([`crate::randomness_precompile_active`]).
+    randomness: bool,
 }
 
 impl<X> std::fmt::Debug for DirectTransfers<X> {
@@ -285,6 +288,7 @@ impl<X> DirectTransfers<X> {
         beneficiary: Address,
         basefee: U256,
         block_gas_limit: U256,
+        randomness: bool,
         shape: fn(&Recovered<X>) -> Option<TxShape>,
     ) -> Option<Self> {
         if let Some(why) = refusal(spec, version) {
@@ -308,27 +312,29 @@ impl<X> DirectTransfers<X> {
             zero_value_gas,
             new_account_state_gas,
             transfer_logs,
+            randomness,
         })
     }
 
     /// [`Self::new`] over a reth environment, and only with
     /// `N42_BATCH_DIRECT_TRANSFER` on.
-    pub fn for_env<T>(env: &reth_evm_ethereum::EthEvmEnv<T>, shape: fn(&Recovered<X>) -> Option<TxShape>) -> Option<Self>
+    pub fn for_env<T>(config: &crate::N42EvmConfig, env: &reth_evm_ethereum::EthEvmEnv<T>, shape: fn(&Recovered<X>) -> Option<TxShape>) -> Option<Self>
     where
         T: evm2::EvmTypesHost,
     {
         if !enabled() {
             return None;
         }
-        Self::of_env(env, shape)
+        Self::of_env(config, env, shape)
     }
 
     /// [`Self::for_env`] whatever the knob says (the tests and the bench).
-    pub fn of_env<T>(env: &reth_evm_ethereum::EthEvmEnv<T>, shape: fn(&Recovered<X>) -> Option<TxShape>) -> Option<Self>
+    pub fn of_env<T>(config: &crate::N42EvmConfig, env: &reth_evm_ethereum::EthEvmEnv<T>, shape: fn(&Recovered<X>) -> Option<TxShape>) -> Option<Self>
     where
         T: evm2::EvmTypesHost,
     {
-        Self::new(env.spec.into(), &env.version, env.block.beneficiary, env.block.basefee, env.block.gas_limit, shape)
+        let randomness = crate::randomness_precompile_active(config.chain_spec().genesis());
+        Self::new(env.spec.into(), &env.version, env.block.beneficiary, env.block.basefee, env.block.gas_limit, randomness, shape)
     }
 
     /// The transaction's shape, when it has one.
@@ -400,7 +406,12 @@ impl<X> DirectTransfers<X> {
         admit: impl FnOnce(U256) -> bool,
     ) -> Option<Step> {
         let (caller, to, beneficiary) = (tx.caller, tx.to, self.beneficiary);
-        if to == caller || to == beneficiary || caller == beneficiary || in_precompile_range(&to) {
+        if to == caller
+            || to == beneficiary
+            || caller == beneficiary
+            || in_precompile_range(&to)
+            || (self.randomness && to == crate::evm_factory::RANDOMNESS_PRECOMPILE_ADDR)
+        {
             return Some(Step::Fallback);
         }
         if tx.chain_id != Some(self.chain_id) {
@@ -521,25 +532,11 @@ pub fn refusal(spec: SpecId, version: &Version) -> Option<&'static str> {
     None
 }
 
-/// Whether `address` is at or below 0x1ff or is the N42 randomness
-/// precompile: every precompile of Prague and Osaka (0x01-0x11, P256VERIFY at
-/// 0x100) is in that range, the randomness precompile (0x0302) sits above it,
-/// and a transfer to any of them is left to evm2.
-///
-/// On a Profile-1 chain 0x0302 is an ordinary account (no randomness
-/// precompile, see `N42EvmFactory::without_randomness_precompile`), and a
-/// transfer to it still falls back here. That is harmless by construction:
-/// this test only chooses between the batch fast path and evm2, never what
-/// a transaction does, and the fallback is evm2 with the chain's own
-/// precompile set (where 0x0302 is plain on Profile 1). The range already
-/// sends ordinary addresses to evm2 on every chain (0x0101-0x01ff hold no
-/// precompile anywhere), so keeping 0x0302 in it costs only fast-path
-/// coverage for one address. Dropping it on Profile 1 would mean threading
-/// the chain kind into `DirectTransfers`, which is built from the block
-/// environment alone, for no change in any result.
+/// Whether `address` is at or below 0x1ff: every precompile of Prague and
+/// Osaka (0x01-0x11, P256VERIFY at 0x100) is in that range, and a transfer
+/// there is left to evm2, as one to the N42 randomness precompile is.
 fn in_precompile_range(address: &Address) -> bool {
-    (address.0[..18].iter().all(|b| *b == 0) && address.0[18] <= 1)
-        || *address == crate::evm_factory::RANDOMNESS_PRECOMPILE_ADDR
+    address.0[..18].iter().all(|b| *b == 0) && address.0[18] <= 1
 }
 
 #[cfg(test)]
@@ -554,7 +551,5 @@ mod tests {
         assert!(in_precompile_range(&Address::left_padding_from(&[0x01, 0xff])));
         assert!(!in_precompile_range(&Address::left_padding_from(&[0x02, 0x00])));
         assert!(!in_precompile_range(&Address::left_padding_from(&[0x01, 0x00, 0x01])));
-        assert!(in_precompile_range(&Address::left_padding_from(&[0x03, 0x02])));
-        assert!(!in_precompile_range(&Address::left_padding_from(&[0x03, 0x01])));
     }
 }

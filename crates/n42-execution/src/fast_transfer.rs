@@ -374,6 +374,7 @@ mod tests {
                 Some(Bytecode::new_raw(code)),
             ),
         );
+        crate::restored_slots::insert_request_contracts(&mut db);
         db
     }
 
@@ -562,9 +563,9 @@ mod tests {
                     false,
                 ),
                 (
-                    "to the randomness precompile",
+                    "to 0x0302, an ordinary account without an N42 mark",
                     eip1559(1, 0, randomness, 1, 30_000, Bytes::new()),
-                    false,
+                    true,
                 ),
                 ("to itself", transfer(2, addr(2), 5), false),
                 ("to the beneficiary", transfer(3, addr(BENEFICIARY), 5), false),

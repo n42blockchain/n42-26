@@ -13,7 +13,7 @@ use evm2::{
     evm::{AccountInfo, CacheDB, EmptyDB},
 };
 use n42_tx_types::{Block, N42TxEnvelope};
-use reth_chainspec::{ChainSpecBuilder, MAINNET};
+use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
 use reth_ethereum_primitives::{Transaction, TransactionSigned};
 use reth_evm::{
     ConfigureEvm,
@@ -66,11 +66,20 @@ fn execute(initial: U256, values: &[U256], seed: u8) -> (BundleState, B256) {
 }
 
 fn execute_code(initial: U256, values: &[U256], seed: u8, code: Bytes) -> (BundleState, B256) {
-    let chain_spec = Arc::new(
-        ChainSpecBuilder::from(&*MAINNET)
-            .shanghai_activated()
-            .build(),
-    );
+    let chain_spec = ChainSpecBuilder::from(&*MAINNET)
+        .shanghai_activated()
+        .build();
+    execute_code_on(chain_spec, initial, values, seed, code)
+}
+
+fn execute_code_on(
+    chain_spec: ChainSpec,
+    initial: U256,
+    values: &[U256],
+    seed: u8,
+    code: Bytes,
+) -> (BundleState, B256) {
+    let chain_spec = Arc::new(chain_spec);
     let sender = Address::repeat_byte(seed);
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_info(
@@ -282,18 +291,26 @@ fn a_write_reverted_with_its_frame_is_still_recorded() {
 fn the_randomness_precompile_reads_the_block_prevrandao() {
     // STATICCALL(gas, 0x0302, 0, 1, 0, 32) with selector 0x00; SSTORE(0, MLOAD(0))
     let code = bytes!("60206000600160006103025afa5060005160005500");
-    let (bundle, _) = execute_code(U256::ZERO, &[U256::ZERO], 0x27, code);
-    let slot = bundle
-        .state
-        .get(&CONTRACT)
-        .unwrap()
-        .storage
-        .get(&SLOT)
-        .unwrap();
-    assert_eq!(
-        slot.present_value(),
-        U256::from_be_bytes(keccak256(B256::repeat_byte(0x5A)).0)
-    );
+    let random = U256::from_be_bytes(keccak256(B256::repeat_byte(0x5A)).0);
+    // On an N42-native chain; without a mark 0x0302 is an ordinary account.
+    // Profile 1 has its own vectors (n42-node, `profile1_no_randomness_precompile`).
+    for (native, seed, want) in [(true, 0x27, random), (false, 0x28, U256::ZERO)] {
+        let mut chain_spec = ChainSpecBuilder::from(&*MAINNET)
+            .shanghai_activated()
+            .build();
+        if native {
+            let fields = &mut chain_spec.genesis.config.extra_fields;
+            fields.insert("consensus".into(), "hotstuff".into());
+        }
+        let (bundle, _) =
+            execute_code_on(chain_spec, U256::ZERO, &[U256::ZERO], seed, code.clone());
+        let slot = bundle.state[&CONTRACT].storage.get(&SLOT);
+        assert_eq!(
+            slot.map_or(U256::ZERO, |slot| slot.present_value()),
+            want,
+            "native {native}"
+        );
+    }
 }
 
 const BENEFICIARY: Address = Address::with_last_byte(0xFE);

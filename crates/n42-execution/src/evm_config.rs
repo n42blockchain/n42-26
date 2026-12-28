@@ -135,16 +135,20 @@ pub fn eip8282_builder_requests_active(genesis: &alloy_genesis::Genesis) -> bool
 }
 
 /// Whether EVMs of the chain with `genesis` carry the N42 randomness
-/// precompile at `0x0302`: on every chain but a Profile-1 one.
+/// precompile at `0x0302`: on an N42-native chain that isn't a Profile-1 one.
+///
+/// Ethereum has an ordinary account there, so a chain without an N42 mark
+/// (the dev chain included) has one too.
 ///
 /// Profile 1 (gov5 interop, chain 94 and the mixed devnets) has nothing at
 /// `0x0302` in gov5 or n42-rs, so there it is an ordinary account in every
 /// respect: not in the precompile set, not pre-warmed (EIP-2929), no special
 /// gas, and not a precompile to any check that asks the EVM's precompile set
 /// (the transfer fast path, EIP-7702 delegation, access lists, tracing, gas
-/// estimation). N42-native chains keep the precompile.
+/// estimation). The other N42-native chains keep the precompile.
 pub fn randomness_precompile_active(genesis: &alloy_genesis::Genesis) -> bool {
-    !n42_chainspec::profile1::genesis_declares_profile(genesis)
+    n42_chainspec::native::is_n42_native(genesis)
+        && !n42_chainspec::profile1::genesis_declares_profile(genesis)
 }
 
 impl N42EvmConfig {
@@ -156,8 +160,8 @@ impl N42EvmConfig {
     /// Configure the transaction executor while retaining block-level system calls,
     /// receipts, withdrawals and restored-slot tracking.
     ///
-    /// On a Profile-1 chain spec the factory loses the N42 randomness
-    /// precompile ([`randomness_precompile_active`]), whatever it was given:
+    /// Without [`randomness_precompile_active`] the factory loses the N42
+    /// randomness precompile, whatever it was given:
     /// every EVM, executor, builder and RPC call made from this configuration
     /// then has exactly evm2's `Precompiles::base(spec)`.
     pub fn with_evm_factory(chain_spec: Arc<ChainSpec>, evm_factory: N42EvmFactory) -> Self {

@@ -217,7 +217,7 @@ impl Fixture {
                 self.txs[i].signer(),
             )
         };
-        let direct = DirectTransfers::for_env(&self.env, shape_of).expect("the direct path");
+        let direct = DirectTransfers::for_env(&self.config, &self.env, shape_of).expect("the direct path");
         let run = execute_batches(&self.config, &self.env, &self.keys, &convert, open, Some(&direct))
             .unwrap_or_else(|_| panic!("the batches run"));
         assert_eq!(run.executed.len(), self.txs.len());

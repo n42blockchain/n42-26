@@ -37,7 +37,7 @@
 
 use alloy_consensus::{Header, transaction::TxHashRef};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
-use alloy_eips::{eip2718::Typed2718, eip4895::Withdrawal};
+use alloy_eips::{eip2718::Typed2718, eip4895::Withdrawal, eip7002, eip7251};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use evm2::{
     TxResult, TxStateChanges,
@@ -49,7 +49,7 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockExecutorFactory,
     BlockTransactionResult, CommitChanges, Evm, ExecutorTx, GasOutput, ReceiptBuilder, RecoveredTx,
-    StateUpdate, execute::ExecutableTxParts,
+    StateUpdate, execute::ExecutableTxParts, BlockValidationError,
 };
 use reth_evm_ethereum::{EthBlockExecutionCtx, EthBlockExecutorFactory, EvmFactory};
 use std::{
@@ -281,7 +281,14 @@ where
         // (import, payload builders, parallel build, mobile verifier) is
         // created here.
         inner.inner.set_eip8282_builder_requests(builder_requests);
+        // The same predicate: Ethereum's rule, not an N42-native chain's.
+        let request_contracts = if builder_requests {
+            ethereum_request_contracts(self.inner.chain_spec(), timestamp)
+        } else {
+            &[]
+        };
         TrackingExecutor {
+            request_contracts,
             keeps_touched: before(self.unchanged_account_no_op_time),
             keeps_restored: before(self.storage_net_change_time),
             inner,
@@ -306,12 +313,39 @@ where
     }
 }
 
+/// The contracts whose end-of-block call returns the requests of an Ethereum
+/// block at `timestamp`: EIP-7002 and EIP-7251 from Prague, the two of
+/// EIP-8282 from Amsterdam. Each of these EIPs makes a block invalid when its
+/// contract has no code; evm2's call of an account without code succeeds with
+/// no output, so [`TrackingExecutor`] checks the code itself.
+fn ethereum_request_contracts<C: EthereumHardforks>(
+    chain_spec: &C,
+    timestamp: u64,
+) -> &'static [Address] {
+    const CONTRACTS: [Address; 4] = [
+        eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+        eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        evm2::evm::BUILDER_DEPOSIT_REQUEST_ADDRESS,
+        evm2::evm::BUILDER_EXIT_REQUEST_ADDRESS,
+    ];
+    if chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
+        &CONTRACTS
+    } else if chain_spec.is_prague_active_at_timestamp(timestamp) {
+        &CONTRACTS[..2]
+    } else {
+        &[]
+    }
+}
+
 /// A block executor that notes, for every slot a transaction changes, the
 /// value the slot had when the block began, and files the block's list at
 /// the end.
 #[derive(Debug)]
 pub struct TrackingExecutor<E> {
     inner: E,
+    /// The request contracts that must have code at the end of the block
+    /// ([`ethereum_request_contracts`]); empty on an N42-native chain.
+    request_contracts: &'static [Address],
     /// Whether this block's root still counts touched and unchanged accounts
     /// (the block is before gov5's `unchangedAccountNoOpTime`).
     keeps_touched: bool,
@@ -477,6 +511,20 @@ impl<E> TrackingExecutor<E> {
 }
 
 impl<E: BlockExecutor> TrackingExecutor<E> {
+    /// Refuses the block when a request contract has no code after its
+    /// transactions ([`ethereum_request_contracts`]).
+    fn check_request_contracts(&mut self) -> Result<(), BlockExecutionError> {
+        for address in self.request_contracts {
+            let account = self.inner.evm_mut().account_info(address)?;
+            if account.is_none_or(|info| info.is_empty_code_hash()) {
+                return Err(BlockExecutionError::Validation(BlockValidationError::msg(
+                    format!("request contract {address} has no code"),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Hands over the parallel batches' merge for the end of the block to
     /// fold into the bundle, with the accounts the batches' transfers touched
     /// and left unchanged. The caller has written the merged accounts into
@@ -649,6 +697,7 @@ where
         mut self,
     ) -> Result<(BlockExecutionOutput<Self::Receipt>, Option<BlockAccessList>), BlockExecutionError>
     {
+        self.check_request_contracts()?;
         self.file();
         let touched = std::mem::take(&mut self.touched);
         let (mut output, block_access_list) = self.inner.finish_with_block_access_list()?;
@@ -660,6 +709,7 @@ where
     fn finish_with_prepared_block_access_list(
         mut self,
     ) -> Result<(BlockExecutionOutput<Self::Receipt>, Option<Bal>), BlockExecutionError> {
+        self.check_request_contracts()?;
         self.file();
         let touched = std::mem::take(&mut self.touched);
         let (mut output, block_access_list) =
@@ -670,9 +720,38 @@ where
     }
 }
 
+/// Puts code that returns nothing at every request contract, for the parent
+/// state of a test's Ethereum chain.
+#[cfg(test)]
+pub(crate) fn insert_request_contracts(db: &mut evm2::evm::CacheDB<evm2::evm::EmptyDB>) {
+    let spec = reth_chainspec::ChainSpecBuilder::mainnet()
+        .amsterdam_activated()
+        .build();
+    let code = evm2::bytecode::Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x00]));
+    for address in ethereum_request_contracts(&spec, 0) {
+        db.insert_account_info(
+            address,
+            evm2::evm::AccountInfo::empty().with_code(code.clone()),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_contracts_follow_the_fork_of_the_block() {
+        use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
+        let spec = ChainSpecBuilder::mainnet()
+            .cancun_activated()
+            .with_fork(EthereumHardfork::Prague, ForkCondition::Timestamp(100))
+            .with_fork(EthereumHardfork::Osaka, ForkCondition::Timestamp(200))
+            .with_fork(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(300))
+            .build();
+        let count = |timestamp| ethereum_request_contracts(&spec, timestamp).len();
+        assert_eq!([99, 100, 299, 300].map(count), [0, 2, 2, 4]);
+    }
 
     #[test]
     fn execution_context_separates_same_parent_and_transactions() {

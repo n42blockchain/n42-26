@@ -21,7 +21,10 @@ use alloy_eips::{
     eip7702::{Authorization, SignedAuthorization},
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, hex};
-use evm2::evm::{AccountInfo, CacheDB, EmptyDB};
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountInfo, CacheDB, EmptyDB},
+};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_tx_types::{Block, N42TxEnvelope};
 use reth_chainspec::{Chain, ChainSpec, ChainSpecBuilder};
@@ -163,6 +166,14 @@ fn execute(
 ) -> Result<BlockExecutionOutput<n42_tx_types::Receipt>, BlockExecutionError> {
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_info(&sender, AccountInfo::empty().with_balance(balance));
+    // Prague's request contracts must have code; here it returns nothing.
+    for address in [
+        alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+        alloy_eips::eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+    ] {
+        let code = Bytecode::new_raw(Bytes::from_static(&[0x00]));
+        db.insert_account_info(&address, AccountInfo::empty().with_code(code));
+    }
     let senders = vec![sender; txs.len()];
     let block = RecoveredBlock::new_unhashed(
         Block {

@@ -851,7 +851,7 @@ where
     let tail = keys.len()..transactions.len();
     let tail_len = tail.len();
     let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(&transactions[i]), senders[i]);
-    let direct = DirectTransfers::for_env(&env, crate::direct_transfer::shape_of);
+    let direct = DirectTransfers::for_env(config, &env, crate::direct_transfer::shape_of);
     let batch_config = batch_config(config);
     let run = execute_batches(&batch_config, &env, &keys, &convert, open, direct.as_ref()).map_err(refused)?;
     if let Some(&i) = run.skipped.first() {
@@ -937,7 +937,7 @@ pub fn batch_config(config: &N42EvmConfig) -> N42EvmConfig {
 mod tests {
     use super::*;
     use crate::{
-        parallel_tests::{config, config_on, CHAIN_ID},
+        parallel_tests::{config, config_on, native_config, CHAIN_ID},
         restored_slots_env_key, restored_slots_execution_key, restored_slots_for, restored_slots_key,
     };
     use alloy_consensus::{BlockBody, Header, TxEip1559, TxEip2930, TxLegacy};
@@ -1179,7 +1179,7 @@ mod tests {
         let env = c.evm_env(block_of(txs).header()).expect("env");
         let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(txs[i].inner()), txs[i].signer());
         let direct = direct.then(|| {
-            DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("the fork has the direct path")
+            DirectTransfers::of_env(c, &env, crate::direct_transfer::shape_of).expect("the fork has the direct path")
         });
         execute_batches(c, &env, &keys(txs), &convert, &|| Some(db.clone()), direct.as_ref())
     }
@@ -1351,10 +1351,13 @@ mod tests {
     /// bundle -- the stock import's, when nothing was skipped. `hits` is how
     /// many the direct path applied.
     fn direct_equals_evm2(name: &str, txs: &[Tx], hits: u64) {
-        for prague in [false, true] {
-            let c = config_on(prague);
-            let name = format!("{name} (prague {prague})");
-            let (evm, ours) = match (run_on(&c, &parent(), txs, false), run_on(&c, &parent(), txs, true)) {
+        let on = |prague| (config_on(prague), format!("{name} (prague {prague})"));
+        direct_equals_evm2_on(&[on(false), on(true)], txs, hits);
+    }
+
+    fn direct_equals_evm2_on(on: &[(N42EvmConfig, String)], txs: &[Tx], hits: u64) {
+        for (c, name) in on {
+            let (evm, ours) = match (run_on(c, &parent(), txs, false), run_on(c, &parent(), txs, true)) {
                 (Err(evm), Err(ours)) => {
                     assert_eq!(ours.to_string(), evm.to_string(), "{name}: the refusal");
                     assert_eq!(hits, 0, "{name}: refused, so nothing applied");
@@ -1387,12 +1390,12 @@ mod tests {
                     skipped: Vec::new(),
                     ..run
                 };
-                finish_on(&c, parent(), &block, run, CacheScope::All).expect("the commit")
+                finish_on(c, parent(), &block, run, CacheScope::All).expect("the commit")
             };
             let ours = finish(ours);
-            assert_same(&ours, &finish(evm), &name);
+            assert_same(&ours, &finish(evm), name);
             if whole {
-                assert_same(&ours, &stock_on(&c, parent(), &block), &name);
+                assert_same(&ours, &stock_on(c, parent(), &block), name);
             }
         }
     }
@@ -1444,8 +1447,11 @@ mod tests {
         direct_equals_evm2("a recipient that sends later", &chained, 4);
         direct_equals_evm2("zero value to an empty account mid-run", &[transfer(1, 0, addr(2), 1), transfer(1, 1, addr(FRESH), 0)], 1);
         direct_equals_evm2("to a precompile after a transfer", &[transfer(1, 0, addr(2), 1), transfer(1, 1, Address::with_last_byte(4), 1)], 1);
-        // The N42 randomness precompile sits above the Ethereum range.
-        direct_equals_evm2("to the randomness precompile after a transfer", &[transfer(1, 0, addr(2), 1), transfer(1, 1, alloy_primitives::address!("0000000000000000000000000000000000000302"), 1)], 1);
+        // The N42 randomness precompile sits above the Ethereum range; without an
+        // N42 mark its address is an ordinary account.
+        let txs = [transfer(1, 0, addr(2), 1), transfer(1, 1, alloy_primitives::address!("0000000000000000000000000000000000000302"), 1)];
+        direct_equals_evm2("to 0x0302 after a transfer", &txs, 2);
+        direct_equals_evm2_on(&[(native_config(), "to the randomness precompile after a transfer".into())], &txs, 1);
         // The created account spends in its payer's group, after the credit.
         direct_equals_evm2("a creating transfer then the created spending", &[transfer(1, 0, addr(FRESH), 1_000_000_000_000_000), transfer(FRESH, 0, addr(5), 1)], 2);
     }
@@ -1776,7 +1782,7 @@ mod tests {
         let env = c.evm_env(block.header()).expect("env");
         let keys = keys(&txs);
         let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(txs[i].inner()), txs[i].signer());
-        let direct = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("the fork has the direct path");
+        let direct = DirectTransfers::of_env(&c, &env, crate::direct_transfer::shape_of).expect("the fork has the direct path");
         println!(
             "txs={count} threads={} sizes: account={} revert={} info={}",
             build_pool().current_num_threads(),

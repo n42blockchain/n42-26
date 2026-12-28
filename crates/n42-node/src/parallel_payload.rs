@@ -467,7 +467,7 @@ where
             }
             let batch_config = parallel_build::batch_config(&evm_config);
             let direct =
-                DirectTransfers::for_env(&batch_env, n42_execution::direct_transfer::shape_of);
+                DirectTransfers::for_env(&evm_config, &batch_env, n42_execution::direct_transfer::shape_of);
             let run = parallel_build::execute_batches(
                 &batch_config,
                 &batch_env,
@@ -1345,6 +1345,16 @@ mod tests {
             (FEE, 1),
         ] {
             provider.add_account(address, ExtendedAccount::new(0, U256::from(balance)));
+        }
+        // Prague's request contracts must have code; here it returns nothing.
+        for address in [
+            alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+            alloy_eips::eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        ] {
+            provider.add_account(
+                address,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(vec![0x00].into()),
+            );
         }
         let mut code = vec![0x73];
         code.extend_from_slice(C.as_slice());
