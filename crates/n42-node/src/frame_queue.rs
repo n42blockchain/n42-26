@@ -59,9 +59,9 @@ const MARK_CHUNK: usize = 4096;
 /// The switch that times the holds of the queue's lock.
 const LOCK_TIMES: &str = "N42_QUEUE_LOCK_TIMES";
 
-/// Why this node must not start with `N42_QUEUE_LOCK_TIMES=1` or
-/// `N42_STORE_PARTS=1`, or `None` when it may (or both are off): bench-only
-/// switches, never on a Profile-1 genesis.
+/// Why this node must not start with `N42_QUEUE_LOCK_TIMES=1`,
+/// `N42_STORE_PARTS=1` or `N42_BENCH_NO_POOL_MAINTENANCE=1`, or `None` when it
+/// may (or all are off): bench-only switches, never on a Profile-1 genesis.
 pub fn lock_refusal(profile1_node: bool) -> Option<String> {
     lock_refusal_from(profile1_node, |name| std::env::var(name).ok())
 }
@@ -71,9 +71,13 @@ fn lock_refusal_from(
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let on = |name: &str| var(name).as_deref() == Some("1");
-    let switch = [LOCK_TIMES, n42_tx_types::frame_store::STORE_PARTS]
-        .into_iter()
-        .find(|switch| on(switch))?;
+    let switch = [
+        LOCK_TIMES,
+        n42_tx_types::frame_store::STORE_PARTS,
+        crate::pool::NO_MAINTENANCE,
+    ]
+    .into_iter()
+    .find(|switch| on(switch))?;
     if !on("N42_BENCH_UNSAFE") {
         return Some(format!(
             "{switch} refused: a bench-only switch; set N42_BENCH_UNSAFE=1"
@@ -1532,7 +1536,11 @@ pub(crate) mod tests {
 
     #[test]
     fn the_lock_switches_are_refused_on_profile1_and_outside_the_bench() {
-        for switch in [LOCK_TIMES, n42_tx_types::frame_store::STORE_PARTS] {
+        for switch in [
+            LOCK_TIMES,
+            n42_tx_types::frame_store::STORE_PARTS,
+            crate::pool::NO_MAINTENANCE,
+        ] {
             let refusal = |profile1: bool, on: &[&str]| {
                 lock_refusal_from(profile1, |name| on.contains(&name).then(|| "1".to_owned()))
             };

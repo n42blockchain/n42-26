@@ -11,7 +11,15 @@ use reth_transaction_pool::{
     CoinbaseTipOrdering, EthTransactionValidator, PoolConfig, SubPoolLimit,
     TransactionValidationTaskExecutor, blobstore::DiskFileBlobStore,
 };
-use tracing::info;
+use tracing::{info, warn};
+
+/// Bench-only switch: the transaction pool's maintenance task isn't started.
+/// The frames' transactions never enter the pool, yet the task walks every
+/// transaction and changed account of each block, and a block's notification
+/// stays in memory until its slowest reader is done with it. The pool then
+/// doesn't follow the chain: what is submitted over RPC never leaves it.
+/// Refused by `frame_queue::lock_refusal` outside the bench.
+pub(crate) const NO_MAINTENANCE: &str = "N42_BENCH_NO_POOL_MAINTENANCE";
 
 const DEFAULT_POOL_MAX_TXS: usize = 100_000;
 const DEFAULT_POOL_MAX_SIZE_BYTES: usize = 200 * 1024 * 1024;
@@ -188,9 +196,13 @@ where
 
         let pool_config = idc_pool_config(&ctx.pool_config());
 
-        let pool = TxPoolBuilder::new(ctx)
-            .with_validator(validator)
-            .build_and_spawn_maintenance_task(blob_store, pool_config)?;
+        let pool = TxPoolBuilder::new(ctx).with_validator(validator);
+        let pool = if std::env::var(NO_MAINTENANCE).as_deref() == Ok("1") {
+            warn!(target: "n42::pool", "N42_BENCH_NO_POOL_MAINTENANCE: the transaction pool doesn't follow the chain");
+            pool.build(blob_store, pool_config)
+        } else {
+            pool.build_and_spawn_maintenance_task(blob_store, pool_config)?
+        };
 
         // Section 5.1 item 8: an account a block gives code (a delegation
         // lands) loses its pooled transactions on that canonical update.
