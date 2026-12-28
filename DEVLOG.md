@@ -340,3 +340,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-324-deposit-log-in-a-build-20261226](docs/devlog-324-deposit-log-in-a-build-20261226.md) — a transaction with a malformed deposit log is left out of a build; the start names genesis accounts with only storage
 - [devlog-326-deps-update-20261227](docs/devlog-326-deps-update-20261227.md) — 164 packages, jemalloc 5.4, libp2p from git to the release 0.57.1; what stays and why
 - [devlog-327-reth-2121-20261227](docs/devlog-327-reth-2121-20261227.md) — reth v2.12.1, evm2 1.0.0, Rust 1.100: the 25 patches rebased, what changed in the RPC layers and inside evm2
+- [devlog-328-falcon-tx-20261228](docs/devlog-328-falcon-tx-20261228.md) — the 0x05 Falcon-512 transaction: its height, the number a block, the roads that check it
