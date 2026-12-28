@@ -25,6 +25,10 @@ use std::fmt;
 pub const PROFILE1_CONFIG_DIGEST_MAGIC: &[u8; 8] = b"N42P1CFG";
 /// The only configDigest encoding version this client implements.
 pub const PROFILE1_CONFIG_DIGEST_VERSION: u8 = 1;
+
+/// The encoding version of a config with `pqTxBlock`, whose height follows at
+/// the very end as 8 big-endian bytes.
+pub const PROFILE1_CONFIG_DIGEST_VERSION_PQ: u8 = 2;
 /// The largest JSON number literal a Profile-1 genesis may hold (rule 2);
 /// larger values must be strings.
 pub const PROFILE1_MAX_JSON_NUMBER: u64 = (1 << 53) - 1;
@@ -204,7 +208,7 @@ impl Encoder {
     }
 }
 
-/// AM39 configDigest (version 1) of a raw genesis `config` object, and its
+/// AM39 configDigest (version 1; 2 with `pqTxBlock`) of a raw genesis `config` object, and its
 /// pre-image. Every field of the table must be present explicitly (an
 /// omitted or null field refuses the config before anything is encoded);
 /// `blobSchedule` holds exactly `cancun`, `prague` and `osaka`.
@@ -294,7 +298,12 @@ pub fn profile1_config_digest(config: &Map<String, Value>) -> Result<(B256, Vec<
         out: Vec::with_capacity(1024),
     };
     enc.out.extend_from_slice(PROFILE1_CONFIG_DIGEST_MAGIC);
-    enc.out.push(PROFILE1_CONFIG_DIGEST_VERSION);
+    let pq_tx_block = config.get(crate::native::PQ_TX_BLOCK_KEY);
+    enc.out.push(if pq_tx_block.is_some() {
+        PROFILE1_CONFIG_DIGEST_VERSION_PQ
+    } else {
+        PROFILE1_CONFIG_DIGEST_VERSION
+    });
     enc.uint(config, "config", "chainId", 8)?;
     enc.uint(config, "config", "n42Profile", 1)?;
     for key in FORK_BLOCKS {
@@ -357,6 +366,10 @@ pub fn profile1_config_digest(config: &Map<String, Value>) -> Result<(B256, Vec<
     }
     enc.uint(hotstuff, path, "devBlockReward", 32)?;
     enc.fixed(hotstuff, path, "devFaucetAddress", 20)?;
+    if let Some(height) = pq_tx_block {
+        let height = crate::native::pq_tx_height(height).map_err(Error)?;
+        enc.out.extend_from_slice(&height.to_be_bytes());
+    }
     Ok((keccak256(&enc.out), enc.out))
 }
 

@@ -44,7 +44,7 @@ pub const CONFIG_MANDATORY_KEYS: &[&str] = &[
     "terminalTotalDifficultyPassed",
 ];
 /// Optional `config` keys.
-pub const CONFIG_OPTIONAL_KEYS: &[&str] = &["blobSchedule"];
+pub const CONFIG_OPTIONAL_KEYS: &[&str] = &["blobSchedule", crate::native::PQ_TX_BLOCK_KEY];
 /// `config.hotstuff` keys (all mandatory).
 pub const HOTSTUFF_KEYS: &[&str] = &[
     "baseTimeoutMs",
@@ -389,6 +389,9 @@ impl Profile1Config {
         if let Some(schedule) = config.get("blobSchedule") {
             object(schedule, "config.blobSchedule")?;
         }
+        if let Some(height) = config.get(crate::native::PQ_TX_BLOCK_KEY) {
+            crate::native::pq_tx_height(height).map_err(Error)?;
+        }
         let chain_id = json_u64(config, "config", "chainId")?;
         if chain_id == 0 {
             return Err(Error("config.chainId must be >= 1".to_owned()));
@@ -416,6 +419,7 @@ impl Profile1Config {
                 "config: \"frameBlocks\" is not allowed on profile 1 (A12)".to_owned(),
             ));
         }
+        crate::native::pq_tx_block(genesis).map_err(Error)?;
         let hotstuff = extra
             .get("hotstuff")
             .ok_or_else(|| Error("config: mandatory field \"hotstuff\" missing".to_owned()))?;

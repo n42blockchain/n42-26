@@ -450,6 +450,8 @@ pub fn n42_chainspec_from_genesis(genesis_path: &Path) -> Result<Arc<ChainSpec>,
     }
     let genesis: Genesis = serde_json::from_str(&content)
         .map_err(|e| format!("parse genesis {}: {e}", genesis_path.display()))?;
+    native::pq_tx_block(&genesis)
+        .map_err(|e| format!("genesis {}: {e}", genesis_path.display()))?;
     Ok(Arc::new(
         ChainSpecBuilder::default()
             .chain(Chain::from_id(effective_chain_id()))

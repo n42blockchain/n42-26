@@ -16,6 +16,31 @@ pub const ALT_SIG_TX_KEY: &str = "altSigTx";
 /// root. A body that is not frame-aligned keeps the MPT root.
 pub const FRAME_BLOCKS_KEY: &str = "frameBlocks";
 
+/// Genesis `config` key: the first height at which a block may carry the 0x05
+/// Falcon-512 transaction (`docs/spec/N42_TX_0x05.md`). Absent means never.
+pub const PQ_TX_BLOCK_KEY: &str = "pqTxBlock";
+
+/// The [`PQ_TX_BLOCK_KEY`] height, if the genesis names one. Anything but a
+/// whole JSON number from 0 to 2^53-1 is an error, for the caller to refuse.
+pub fn pq_tx_block(genesis: &Genesis) -> Result<Option<u64>, String> {
+    match genesis.config.extra_fields.get(PQ_TX_BLOCK_KEY) {
+        Some(value) => pq_tx_height(value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The height a [`PQ_TX_BLOCK_KEY`] value names.
+pub(crate) fn pq_tx_height(value: &serde_json::Value) -> Result<u64, String> {
+    value
+        .as_u64()
+        .filter(|height| *height < 1 << 53)
+        .ok_or_else(|| {
+            format!(
+                "config.{PQ_TX_BLOCK_KEY} must be a whole number from 0 to 2^53-1, found {value}"
+            )
+        })
+}
+
 fn flag(genesis: &Genesis, key: &str) -> bool {
     genesis
         .config

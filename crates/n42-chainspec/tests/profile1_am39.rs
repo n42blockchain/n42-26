@@ -430,3 +430,49 @@ fn a_genesis_account_with_only_storage_is_named() {
     assert!(named(|a| a["code"] = "0x60".into()).is_empty());
     assert!(named(|a| a["storage"] = serde_json::json!({})).is_empty());
 }
+
+/// The shared vector of `pqTxBlock`: without the key every byte is as before;
+/// with it the version byte is 2 and the height is at the end.
+#[test]
+fn pq_tx_block_is_bound_by_the_digest() {
+    use n42_chainspec::native::pq_tx_block;
+    let vector = json("pq_config_digest.json");
+    let genesis = |literal: &str| {
+        let mut genesis = json("genesis-mxa1-am39.json");
+        genesis["config"] = vector["config"].clone();
+        if !literal.is_empty() {
+            genesis["config"]["pqTxBlock"] = serde_json::from_str(literal).unwrap();
+        }
+        genesis
+    };
+    let good = vector["good"].as_array().unwrap();
+    assert_eq!(good.len(), 4);
+    for case in good {
+        let literal = case["pqTxBlock"].as_str().unwrap();
+        let mut raw = genesis(literal);
+        let (digest, bytes) = profile1_config_digest(raw["config"].as_object().unwrap()).unwrap();
+        assert_eq!(
+            alloy_primitives::hex::encode(bytes),
+            case["bytes"].as_str().unwrap(),
+            "{literal}"
+        );
+        assert_eq!(digest, b256(case["digest"].as_str().unwrap()), "{literal}");
+        raw["extraData"] = Value::from(digest.to_string());
+        let (spec, _, _) = profile1_chain_spec_from_text(&raw.to_string()).unwrap();
+        assert_eq!(pq_tx_block(&spec.genesis), Ok(literal.parse().ok()), "{literal}");
+        assert_eq!(check_profile1_start_genesis(&spec.genesis).unwrap(), digest);
+        // Another height under this digest does not start.
+        raw["config"]["pqTxBlock"] = Value::from(7);
+        assert!(profile1_chain_spec(&raw).is_err(), "{literal}");
+    }
+    let refused = vector["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 7);
+    for literal in refused {
+        let mut raw = genesis(literal.as_str().unwrap());
+        assert!(profile1_config_digest(raw["config"].as_object().unwrap()).is_err(), "{literal}");
+        raw["extraData"] = Value::from("0x");
+        assert!(profile1_chain_spec(&raw).is_err(), "{literal}");
+    }
+    let error = am39::check_profile1_genesis_text(r#"{"config":{"pqtxblock":50}}"#);
+    assert!(error.is_err(), "another case is another key");
+}

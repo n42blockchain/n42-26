@@ -73,7 +73,13 @@ fn closed_key_lists_equal_v8_allowed_keys() {
     assert_eq!(allowed.as_object().unwrap().len(), pairs.len());
     for (path, mandatory, optional) in pairs {
         assert_eq!(json_list(&allowed[path]["mandatory"]), sorted(mandatory), "{path}");
-        assert_eq!(json_list(&allowed[path]["optional"]), sorted(optional), "{path}");
+        // `pqTxBlock` is younger than this vector.
+        let optional: Vec<&str> = optional
+            .iter()
+            .copied()
+            .filter(|key| *key != n42_chainspec::native::PQ_TX_BLOCK_KEY)
+            .collect();
+        assert_eq!(json_list(&allowed[path]["optional"]), sorted(&optional), "{path}");
     }
 }
 

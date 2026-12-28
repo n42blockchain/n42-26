@@ -42,7 +42,10 @@ impl ChainSpecParser for N42ChainSpecParser {
                 .map_err(|error| eyre::eyre!("refusing genesis {value}: {error}"))?;
             return Ok(Arc::new(spec));
         }
-        EthereumChainSpecParser::parse(value)
+        let spec = EthereumChainSpecParser::parse(value)?;
+        n42_chainspec::native::pq_tx_block(&spec.genesis)
+            .map_err(|error| eyre::eyre!("refusing genesis {value}: {error}"))?;
+        Ok(spec)
     }
 }
 
@@ -63,6 +66,19 @@ mod tests {
 
     fn am39_text() -> String {
         std::fs::read_to_string(am39_genesis()).unwrap()
+    }
+
+    #[test]
+    fn a_bad_pq_tx_block_refuses_the_start() {
+        let genesis = |height: &str| {
+            format!(
+                r#"{{"config":{{"chainId":4242,"pqTxBlock":{height}}},"difficulty":"0x0","gasLimit":"0x1c9c380","alloc":{{}}}}"#
+            )
+        };
+        assert!(N42ChainSpecParser::parse(&genesis("50")).is_ok());
+        for bad in ["\"50\"", "null", "-1", "50.0", "9007199254740992"] {
+            assert!(N42ChainSpecParser::parse(&genesis(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
