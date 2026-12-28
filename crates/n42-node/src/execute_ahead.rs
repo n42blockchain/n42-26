@@ -44,6 +44,7 @@ use n42_execution::{
     parallel_build::{self, LateParts, ParallelRun, Refused},
     sharded_output::ShardedOutput,
 };
+use n42_twig_core::qmdb_compat::QmdbOperation;
 use reth_evm::database::StateProviderDatabase;
 use reth_storage_api::{StateProvider as _, StateProviderBox};
 
@@ -65,6 +66,7 @@ pub fn refusal(profile1_node: bool) -> Option<String> {
         .or_else(|| crate::frame_queue::lock_times_refusal(profile1_node))
         .or_else(|| n42_consensus_service::orchestrator::own_link::refusal(profile1_node))
         .or_else(|| parts_refusal_from(profile1_node, |name| std::env::var(name).ok()))
+        .or_else(|| root_refusal_from(profile1_node, |name| std::env::var(name).ok()))
     {
         return Some(refusal);
     }
@@ -98,20 +100,44 @@ fn parts_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var(PARTS_SWITCH).is_ok_and(|v| v == "1"))
 }
 
+const ROOT_SWITCH: &str = "N42_ROOT_EARLIER";
+
+/// Whether a block's root job starts earlier (`N42_ROOT_EARLIER=1`, off by
+/// default): a run made ahead also makes and sorts the QMDB operations of
+/// its own shards. They live in the run and are dropped with it.
+pub(crate) fn root_earlier() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(ROOT_SWITCH).is_ok_and(|v| v == "1"))
+}
+
+fn root_refusal_from(profile1_node: bool, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    refusal_from(ROOT_SWITCH, &["N42_EXECUTE_AHEAD", "N42_ROOT_OPS_EARLY"], profile1_node, var)
+}
+
 fn parts_refusal_from(profile1_node: bool, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let needs = ["N42_EXECUTE_AHEAD", "N42_COMMIT_ONE_PASS", "N42_EARLY_FINISH", "N42_COMMIT_PARALLEL_INFOS"];
+    refusal_from(PARTS_SWITCH, &needs, profile1_node, var)
+}
+
+fn refusal_from(
+    switch: &str,
+    needs: &[&str],
+    profile1_node: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let on = |name: &str| var(name).as_deref() == Some("1");
-    if !on(PARTS_SWITCH) {
+    if !on(switch) {
         return None;
     }
-    let refuse = |why: &str| Some(format!("{PARTS_SWITCH} refused: {why}"));
+    let refuse = |why: &str| Some(format!("{switch} refused: {why}"));
     if !on("N42_BENCH_UNSAFE") {
         return refuse("a bench-only switch; set N42_BENCH_UNSAFE=1");
     }
     if profile1_node {
         return refuse("the genesis is Profile 1");
     }
-    ["N42_EXECUTE_AHEAD", "N42_COMMIT_ONE_PASS", "N42_EARLY_FINISH", "N42_COMMIT_PARALLEL_INFOS"]
-        .into_iter()
+    needs
+        .iter()
         .find(|name| !on(name))
         .and_then(|name| refuse(&format!("needs {name}=1")))
 }
@@ -157,6 +183,8 @@ struct Made {
     collected: Collected,
     run: Result<ParallelRun<N42EvmConfig>, Refused>,
     parts: Option<LateParts>,
+    /// The sorted QMDB operations of the run's shards, when made ahead.
+    operations: Option<Vec<QmdbOperation>>,
     direct: Option<DirectTransfers<EvmTx>>,
     asked_hidden: bool,
     run_us: u64,
@@ -179,6 +207,8 @@ pub(crate) struct Taken {
     run: Result<ParallelRun<N42EvmConfig>, Refused>,
     /// What the commit needs of the run's transfers, when gathered ahead.
     parts: Option<LateParts>,
+    /// The sorted QMDB operations of the run's shards, when made ahead.
+    operations: Option<Vec<QmdbOperation>>,
     direct: Option<DirectTransfers<EvmTx>>,
     asked_hidden: bool,
     candidates: usize,
@@ -187,6 +217,13 @@ pub(crate) struct Taken {
     /// How long the take waited for the run (µs; 0 when it was done).
     wait_us: u64,
     run_us: u64,
+}
+
+/// An adopted run, with what was made ahead of it.
+pub(crate) struct Adopted {
+    pub(crate) run: ParallelRun<N42EvmConfig>,
+    pub(crate) parts: Option<LateParts>,
+    pub(crate) operations: Option<Vec<QmdbOperation>>,
 }
 
 thread_local! {
@@ -327,6 +364,15 @@ pub(crate) fn launch(
                 Some(pool) => n42_execution::parallel_common::with_run_pool(pool, execute),
                 None => execute(),
             };
+            let operations = run
+                .as_ref()
+                .ok()
+                .and_then(|run| run.sharded.as_ref())
+                .filter(|_| root_earlier())
+                .map(|shards| match ahead_pool() {
+                    Some(pool) => pool.install(|| crate::parallel_payload::early_operations(shards)),
+                    None => crate::parallel_payload::early_operations(shards),
+                });
             // Nothing made ahead for this thread may reach a later run on it.
             let _ = n42_execution::parallel_common::take_pre_partition(count, beneficiary);
             collected.converted = Some(consensus);
@@ -334,6 +380,7 @@ pub(crate) fn launch(
                 collected,
                 run,
                 parts,
+                operations,
                 direct,
                 asked_hidden: asked.load(Ordering::Relaxed),
                 run_us,
@@ -384,6 +431,7 @@ pub(crate) fn take(start: QueuePosition) -> Option<Collected> {
             shards: pending.shards,
             run: made.run,
             parts: made.parts,
+            operations: made.operations,
             direct: made.direct,
             asked_hidden: made.asked_hidden,
             candidates,
@@ -426,7 +474,7 @@ impl Taken {
         whole_prefix: bool,
         direct: Option<&DirectTransfers<EvmTx>>,
         base_fee: u64,
-    ) -> Option<(ParallelRun<N42EvmConfig>, Option<LateParts>)> {
+    ) -> Option<Adopted> {
         if !whole_prefix || candidates != self.candidates {
             reject("cands", &self, None);
             return None;
@@ -477,9 +525,11 @@ impl Taken {
             run_us = self.run_us,
             candidates,
             parts = parts.is_some(),
+            operations = self.operations.is_some(),
             "N42_EXECUTE_AHEAD: run made ahead adopted"
         );
-        self.run.ok().map(|run| (run, parts))
+        let operations = self.operations;
+        self.run.ok().map(|run| Adopted { run, parts, operations })
     }
 }
 
@@ -496,6 +546,19 @@ mod tests {
         assert_eq!(refusal(true, PARTS_SWITCH), None);
         assert!(refusal(true, "").is_some());
         for name in ["N42_BENCH_UNSAFE", "N42_EXECUTE_AHEAD", "N42_COMMIT_ONE_PASS", "N42_EARLY_FINISH", "N42_COMMIT_PARALLEL_INFOS"] {
+            assert!(refusal(false, name).is_some_and(|why| why.contains(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_root_switch_needs_the_bench_and_its_companions() {
+        let refusal = |profile1: bool, off: &str| {
+            root_refusal_from(profile1, |name| (name != off).then(|| "1".to_owned()))
+        };
+        assert_eq!(refusal(false, ""), None);
+        assert_eq!(refusal(true, ROOT_SWITCH), None);
+        assert!(refusal(true, "").is_some());
+        for name in ["N42_BENCH_UNSAFE", "N42_EXECUTE_AHEAD", "N42_ROOT_OPS_EARLY"] {
             assert!(refusal(false, name).is_some_and(|why| why.contains(name)), "{name}");
         }
     }

@@ -19,6 +19,7 @@ use n42_execution::{
     direct_transfer::DirectTransfers,
     parallel_build::{self, CacheScope},
 };
+use n42_twig_core::qmdb_compat::QmdbOperation;
 use n42_tx_types::{N42Primitives, N42TxEnvelope};
 use reth_basic_payload_builder::{BuildArguments, BuildOutcome, PayloadConfig, is_better_payload};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
@@ -116,7 +117,7 @@ struct Detached {
     shards: Arc<n42_execution::sharded_output::ShardedOutput>,
     /// `N42_ROOT_OPS_EARLY`: the shards' QMDB operations, sorted, derived
     /// from the end of the run on.
-    early_ops: Option<std::thread::JoinHandle<Vec<n42_twig_core::qmdb_compat::QmdbOperation>>>,
+    early_ops: Option<EarlyOps>,
     touched: Vec<(Address, evm2::evm::AccountInfo)>,
     /// `N42_EARLY_FINISH`: the prefix's transaction hashes, in block order,
     /// and its transactions, moved into the body beside the root job.
@@ -213,6 +214,31 @@ fn root_ops_early_enabled() -> bool {
 fn early_finish_enabled() -> bool {
     static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EARLY.get_or_init(|| flag("N42_EARLY_FINISH"))
+}
+
+/// A sharded prefix's sorted QMDB operations, made with its run or being made
+/// on a thread of their own.
+enum EarlyOps {
+    Made(Vec<QmdbOperation>),
+    Job(std::thread::JoinHandle<Vec<QmdbOperation>>),
+}
+
+/// The QMDB operations of a run's `shards`, sorted by key.
+pub(crate) fn early_operations(shards: &n42_execution::sharded_output::ShardedOutput) -> Vec<QmdbOperation> {
+    let started = std::time::Instant::now();
+    let mut operations = crate::qmdb_state::gov5_qmdb_operations(shards);
+    let made_us = started.elapsed().as_micros() as u64;
+    rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(operations.as_mut_slice(), |operation| operation.key);
+    if n42_execution::batch_profile::enabled() {
+        tracing::info!(
+            target: "n42::cl::payload",
+            made_us,
+            sorted_us = started.elapsed().as_micros() as u64 - made_us,
+            operations = operations.len(),
+            "N42_ROOT_OPS_EARLY: early operations made"
+        );
+    }
+    operations
 }
 
 /// An executed transfer's hash, type and fee, from its transaction, in a
@@ -724,9 +750,11 @@ where
             let call_started = std::time::Instant::now();
             let pre_call_ms = call_started.duration_since(batch_started).as_millis() as u64;
             let mut parts_ahead = None;
-            let run = if let Some((adopted, parts)) = adopted {
-                parts_ahead = parts;
-                Ok(adopted)
+            let mut ops_ahead = None;
+            let run = if let Some(adopted) = adopted {
+                parts_ahead = adopted.parts;
+                ops_ahead = adopted.operations;
+                Ok(adopted.run)
             } else if shard_output && !keeps_cache {
                 parallel_build::execute_batches_sharded(
                     &batch_config,
@@ -786,7 +814,7 @@ where
                         Arc::clone(shards),
                     );
                 }
-                let mut early_ops = sharded
+                let mut early_ops = ops_ahead.take().map(EarlyOps::Made).or_else(|| sharded
                     .as_ref()
                     .filter(|_| root_ops_early_enabled() && crate::payload::builder_qmdb_store().is_some())
                     .and_then(|shards| {
@@ -794,25 +822,7 @@ where
                         std::thread::Builder::new()
                             .name("root-ops-early".into())
                             .spawn(move || {
-                                let make = || {
-                                    let started = std::time::Instant::now();
-                                    let mut operations = crate::qmdb_state::gov5_qmdb_operations(&*shards);
-                                    let made_us = started.elapsed().as_micros() as u64;
-                                    rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(
-                                        operations.as_mut_slice(),
-                                        |operation| operation.key,
-                                    );
-                                    if n42_execution::batch_profile::enabled() {
-                                        tracing::info!(
-                                            target: "n42::cl::payload",
-                                            made_us,
-                                            sorted_us = started.elapsed().as_micros() as u64 - made_us,
-                                            operations = operations.len(),
-                                            "N42_ROOT_OPS_EARLY: early operations made"
-                                        );
-                                    }
-                                    operations
-                                };
+                                let make = || early_operations(&shards);
                                 // `N42_ROOT_OPS_ON_BUILD_POOL=1` (off by
                                 // default): on the build pool, not the
                                 // global one the node's other work shares.
@@ -823,7 +833,8 @@ where
                                 }
                             })
                             .ok()
-                    });
+                            .map(EarlyOps::Job)
+                    }));
                 // Each transfer's hash, type and fee, from its transaction.
                 let info = |index: usize, gas_used: u64| {
                     transfer_info(consensus[index].get(), base_fee, gas_used)
@@ -1381,7 +1392,10 @@ where
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
                     let restored = n42_execution::restored_slots_for(key).unwrap_or_default();
-                    let early = early_ops.and_then(|job| job.join().ok());
+                    let early = early_ops.and_then(|early| match early {
+                        EarlyOps::Made(operations) => Some(operations),
+                        EarlyOps::Job(job) => job.join().ok(),
+                    });
                     let operations = match (early, sharded_view) {
                         (Some(early), Some(block)) => crate::qmdb_state::gov5_block_operations_from_early(
                             block,
