@@ -1,0 +1,1068 @@
+//! The Ethereum execution-spec fixtures (EEST) through this node's own
+//! executor and import path, on a plain Ethereum chain (no `n42Profile`).
+//!
+//! The fixtures are not committed: `N42_EEST_FIXTURES` names a directory
+//! holding `state_tests/` and `blockchain_tests/` (the `fixtures/` directory
+//! of an execution-specs release archive). Unset, the tests are passed over
+//! with a note, or fail where `N42_REQUIRE_CORPORA=1` is set. `totals.json`
+//! in the directory (`{"state_tests": 16907, ...}`, counted from the files by
+//! another program) gives the cases each suite must run.
+//!
+//! - `state_tests`: one transaction, decoded from its raw bytes, run by the
+//!   block executor of [`N42EvmConfig`] without the block-level system
+//!   calls. Checked: accepted or refused as the fixture says, the state root,
+//!   the logs hash, and the receipt's status and gas. A refused transaction
+//!   must leave the state root of the pre-state.
+//! - `blockchain_tests`: the genesis goes through reth's genesis parser and
+//!   `init_genesis` and must give the fixture's genesis hash. Every block is
+//!   decoded from RLP and handed to reth's engine validator with the node's
+//!   consensus, engine validator and EVM configuration, as the engine does
+//!   with a downloaded block. Checked: every block accepted or refused as
+//!   the fixture says, the hash of the last accepted block, and the accounts
+//!   of the post-state.
+//! - `blockchain_tests_engine`: the same with the `engine_newPayloadV5`
+//!   parameters, which carry the block access list, and `V4` before the
+//!   change to Amsterdam; checked too are the
+//!   validator's version-specific fields.
+//! - `transaction_tests`: raw transactions through the steps of
+//!   `eth_sendRawTransaction`, on every fork the fixture names: admitted with
+//!   the fixture's sender, or refused.
+//! - `eest_engine_api` (ignored: they need `N42_EEST_NODE`, the node program):
+//!   `blockchain_tests_engine` and `blockchain_tests_engine_reorg` against the
+//!   program over HTTP: statuses, error codes, forkchoice, payload building,
+//!   pool, receipts and logs. Ports from `N42_EEST_PORT` (24130), two a worker.
+//!
+//! `N42_EEST_FILTER` keeps the cases whose path or name contains the text,
+//! `N42_EEST_THREADS` sets the workers (default 8). Each case that did not
+//! pass is printed.
+//!
+//! An unoptimised build runs these tests with `RUST_MIN_STACK=67108864`.
+//!
+//! `N42_EEST_EXCEPTIONS` names a file of cases, one a line, that are known to
+//! fail; each must fail, and any other failure counts.
+//!
+//! `N42_EEST_CONTROL=1` checks the checks: expected values are altered (a
+//! state test's root, a blockchain test's last accepted block with another
+//! state root, receipts root or gas used, a transaction's verdict, the answer
+//! or the value each step of an Engine API case asks for), and every such
+//! alteration must be caught.
+
+use alloy_consensus::{Header, Transaction as _, TxLegacy, transaction::RlpEcdsaDecodableTx};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_genesis::Genesis;
+use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
+use alloy_rlp::Decodable;
+use alloy_rpc_types_engine::{
+    CancunPayloadFields, ExecutionData, ExecutionPayloadSidecar, ExecutionPayloadV1,
+    ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4, PraguePayloadFields,
+};
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountInfo, CacheDB, EmptyDB},
+};
+use n42_consensus::{N42Consensus, N42HeaderProfile};
+use n42_execution::N42EvmConfig;
+use n42_node::{
+    engine_types::N42EngineTypes, engine_validator::N42EngineValidator,
+    native_pool::N42PooledTransaction, p1_admission,
+};
+use n42_tx_types::{Block, N42Primitives, N42TxEnvelope};
+use reth_chain_state::NewCanonicalChain;
+use reth_chainspec::{ChainSpec, EthChainSpec};
+use reth_engine_primitives::EngineApiValidator;
+use reth_engine_tree::tree::{
+    EngineApiTreeState, TreeConfig,
+    payload_validator::{BasicEngineValidator, BlockOrPayload, TreeCtx},
+};
+use reth_evm::{
+    ConfigureEvm,
+    execute::{BlockExecutor, BlockExecutorFactory},
+};
+use reth_evm_ethereum::EthBlockExecutionCtx;
+use reth_payload_primitives::{EngineApiMessageVersion, PayloadOrAttributes};
+use reth_primitives_traits::{Account, SealedBlock, SignedTransaction};
+use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+use reth_storage_api::StateProviderFactory;
+use reth_transaction_pool::{
+    PoolTransaction, TransactionOrigin, TransactionValidationOutcome, blobstore::InMemoryBlobStore,
+    validate::EthTransactionValidatorBuilder,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[path = "common/corpora.rs"]
+mod corpora;
+#[path = "common/eest_node.rs"]
+mod eest_node;
+#[path = "common/writable_chain.rs"]
+mod writable_chain;
+
+// ---- fixture values --------------------------------------------------------
+
+fn text(value: &Value) -> &str {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("text expected: {value}"))
+}
+
+fn uint(value: &Value) -> U256 {
+    U256::from_str_radix(text(value).trim_start_matches("0x"), 16).expect("a hex number")
+}
+
+fn number(value: &Value) -> u64 {
+    uint(value).to()
+}
+
+fn bytes(value: &Value) -> Bytes {
+    hex::decode(text(value)).expect("hex").into()
+}
+
+fn hash(value: &Value) -> B256 {
+    text(value).parse().expect("32 bytes")
+}
+
+fn address(value: &str) -> Address {
+    value.parse().expect("an address")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FixtureAccount {
+    nonce: u64,
+    balance: U256,
+    code: Bytes,
+    storage: BTreeMap<U256, U256>,
+}
+
+type State = BTreeMap<Address, FixtureAccount>;
+
+fn state(value: &Value) -> State {
+    value
+        .as_object()
+        .expect("accounts")
+        .iter()
+        .map(|(who, account)| {
+            let storage = account["storage"]
+                .as_object()
+                .expect("storage")
+                .iter()
+                .map(|(slot, value)| (uint(&json!(slot)), uint(value)))
+                .filter(|(_, value)| !value.is_zero())
+                .collect();
+            let account = FixtureAccount {
+                nonce: number(&account["nonce"]),
+                balance: uint(&account["balance"]),
+                code: bytes(&account["code"]),
+                storage,
+            };
+            (address(who), account)
+        })
+        .collect()
+}
+
+fn state_root(state: &State) -> B256 {
+    reth_trie::test_utils::state_root(state.iter().map(|(who, account)| {
+        let info = Account {
+            nonce: account.nonce,
+            balance: account.balance,
+            bytecode_hash: (!account.code.is_empty()).then(|| keccak256(&account.code)),
+        };
+        let storage: Vec<_> = account
+            .storage
+            .iter()
+            .map(|(slot, value)| (B256::from(*slot), *value))
+            .collect();
+        (*who, (info, storage))
+    }))
+}
+
+// ---- the chain -------------------------------------------------------------
+
+/// The forks before the merge, and their fields in a genesis.
+const OLD_FORKS: [(&str, &[&str]); 9] = [
+    ("Frontier", &[]),
+    ("Homestead", &["homesteadBlock"]),
+    ("TangerineWhistle", &["eip150Block"]),
+    ("SpuriousDragon", &["eip155Block", "eip158Block"]),
+    ("Byzantium", &["byzantiumBlock"]),
+    (
+        "ConstantinopleFix",
+        &["constantinopleBlock", "petersburgBlock"],
+    ),
+    ("Istanbul", &["istanbulBlock", "muirGlacierBlock"]),
+    ("Berlin", &["berlinBlock"]),
+    (
+        "London",
+        &["londonBlock", "arrowGlacierBlock", "grayGlacierBlock"],
+    ),
+];
+
+/// The `config` of a genesis for a network of the fixtures: a fork's name, or
+/// `<fork>To<fork>AtTime15k`. The parameters of `AmsterdamBPO…` are those of
+/// a blob change on top of Amsterdam, named `bpo3` here.
+fn fork_config(network: &str) -> Result<Value, String> {
+    const NEW_FORKS: [&str; 9] = [
+        "paris", "shanghai", "cancun", "prague", "osaka", "bpo1", "bpo2", "bpo3", "bpo4",
+    ];
+    let mut config = json!({
+        "daoForkSupport": true,
+        "depositContractAddress": "0x00000000219ab540356cbb839cbe05303d7705fa",
+    });
+    let old = OLD_FORKS.iter().position(|(name, _)| *name == network);
+    for (_, names) in &OLD_FORKS[..=old.unwrap_or(OLD_FORKS.len() - 1)] {
+        for name in *names {
+            config[*name] = json!(0);
+        }
+    }
+    if old.is_some() {
+        return Ok(config);
+    }
+    config["mergeNetsplitBlock"] = json!(0);
+    config["terminalTotalDifficulty"] = json!(0);
+    config["terminalTotalDifficultyPassed"] = json!(true);
+
+    let (first, second) = match network.strip_suffix("AtTime15k") {
+        Some(pair) => {
+            let (first, second) = pair.split_once("To").ok_or("a transition without 'To'")?;
+            (first, Some(second.to_lowercase()))
+        }
+        None => (network, None),
+    };
+    // Every fork up to `fork`; Amsterdam follows the second blob change.
+    let up_to = |fork: &str| -> Result<Vec<&str>, String> {
+        let known = NEW_FORKS.iter().position(|name| *name == fork);
+        Ok(match (known, fork) {
+            (Some(last), _) => NEW_FORKS[..=last].to_vec(),
+            (None, "amsterdam") => [&NEW_FORKS[..7], &["amsterdam"]].concat(),
+            _ => return Err(format!("network {network}")),
+        })
+    };
+    let first = first.to_lowercase();
+    let mut forks = if first.starts_with("amsterdambpo") {
+        [up_to("amsterdam")?, vec!["bpo3"]].concat()
+    } else {
+        up_to(&first)?
+    };
+    let before = forks.len();
+    match second.as_deref() {
+        None => {}
+        Some("bpoincrease" | "bpodecrease") => forks.push("bpo3"),
+        Some(second) => {
+            forks = up_to(second)?;
+            if forks.len() != before + 1 {
+                return Err(format!("network {network}"));
+            }
+        }
+    }
+    for (index, fork) in forks.iter().enumerate().skip(1) {
+        config[format!("{fork}Time")] = json!(if index < before { 0 } else { 15_000 });
+    }
+    Ok(config)
+}
+
+/// The genesis file a node would be given for the fixture: `config` from the
+/// network name and the blob schedule, the header fields, and the pre-state.
+fn genesis(network: &str, config: &Value, header: &Value, pre: &State) -> Result<Genesis, String> {
+    let mut out = fork_config(network)?;
+    out["chainId"] = json!(number(&config["chainid"]));
+    let mut schedule = serde_json::Map::new();
+    for (fork, blobs) in config["blobSchedule"].as_object().into_iter().flatten() {
+        // Amsterdam has no parameters of its own, and the official simulators
+        // leave its entry out (execution-specs `helpers/ruleset.py`).
+        if fork == "Amsterdam" {
+            continue;
+        }
+        let fork = if fork.starts_with("AmsterdamBPO") {
+            "bpo3".into()
+        } else {
+            fork.to_lowercase()
+        };
+        schedule.insert(
+            fork,
+            json!({
+                "target": number(&blobs["target"]),
+                "max": number(&blobs["max"]),
+                "baseFeeUpdateFraction": number(&blobs["baseFeeUpdateFraction"]),
+            }),
+        );
+    }
+    out["blobSchedule"] = Value::Object(schedule);
+    let alloc: serde_json::Map<_, _> = pre
+        .iter()
+        .map(|(who, account)| {
+            let storage: serde_json::Map<_, _> = account
+                .storage
+                .iter()
+                .map(|(slot, value)| {
+                    (
+                        B256::from(*slot).to_string(),
+                        json!(B256::from(*value).to_string()),
+                    )
+                })
+                .collect();
+            let account = json!({
+                "nonce": format!("{:#x}", account.nonce),
+                "balance": format!("{:#x}", account.balance),
+                "code": account.code.to_string(),
+                "storage": storage,
+            });
+            (who.to_string(), account)
+        })
+        .collect();
+    let mut genesis = json!({ "config": out, "alloc": alloc });
+    for (ours, theirs) in [
+        ("nonce", "nonce"),
+        ("timestamp", "timestamp"),
+        ("extraData", "extraData"),
+        ("gasLimit", "gasLimit"),
+        ("difficulty", "difficulty"),
+        ("mixHash", "mixHash"),
+        ("coinbase", "coinbase"),
+        ("baseFeePerGas", "baseFeePerGas"),
+        ("excessBlobGas", "excessBlobGas"),
+        ("blobGasUsed", "blobGasUsed"),
+        ("slotNumber", "slotNumber"),
+    ] {
+        if let Some(value) = header.get(theirs) {
+            let value = text(value);
+            // Fixtures pad numbers to whole bytes; a genesis has quantities.
+            let quantity = !matches!(ours, "nonce" | "extraData" | "mixHash" | "coinbase");
+            genesis[ours] = if quantity {
+                json!(format!("{:#x}", uint(&json!(value))))
+            } else {
+                json!(value)
+            };
+        }
+    }
+    serde_json::from_value(genesis).map_err(|error| format!("genesis: {error}"))
+}
+
+// ---- outcomes --------------------------------------------------------------
+
+/// The text of an error without its values, to count one cause once.
+fn cause(error: &str) -> String {
+    let mut out = String::new();
+    let mut in_value = false;
+    for word in error.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+        let body = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_value = body.starts_with(|c: char| c.is_ascii_digit());
+        if is_value {
+            if !in_value {
+                out.push('#');
+            }
+            out.push_str(&word[body.len()..]);
+        } else {
+            out.push_str(word);
+        }
+        in_value = is_value && word.len() == body.len();
+    }
+    out.chars().take(220).collect()
+}
+
+#[derive(Default)]
+struct Report {
+    passed: usize,
+    excepted: usize,
+    failures: Vec<(String, String)>,
+    /// (what the fixture expects, what this node said) for refused input.
+    refusals: BTreeMap<(String, String), usize>,
+}
+
+type Refusals = Vec<(String, String)>;
+
+fn json_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            json_files(&path, out);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn threads() -> u16 {
+    std::env::var("N42_EEST_THREADS").map_or(8, |n| n.parse().expect("threads"))
+}
+
+/// Runs every case under `suite` and reports; `run` may panic, which fails
+/// its case only.
+fn run_suite(suite: &str, run: impl Fn(&Value, &mut Refusals) -> Result<(), String> + Sync) {
+    let Some(root) = corpora::directory("N42_EEST_FIXTURES") else {
+        return;
+    };
+    let filter = std::env::var("N42_EEST_FILTER").unwrap_or_default();
+    let threads = threads();
+    let excepted = std::env::var("N42_EEST_EXCEPTIONS").map_or_else(
+        |_| String::new(),
+        |file| std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file}: {e}")),
+    );
+    let excepted: HashSet<String> = excepted.lines().map(str::to_owned).collect();
+    let mut files = Vec::new();
+    json_files(&root.join(suite), &mut files);
+    let (next, report) = (AtomicUsize::new(0), Mutex::new(Report::default()));
+    std::panic::set_hook(Box::new(|_| {}));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let cases: BTreeMap<String, Value> =
+                            serde_json::from_slice(&std::fs::read(path).expect("fixture"))
+                                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                        let short = path
+                            .strip_prefix(&root)
+                            .unwrap_or(path)
+                            .display()
+                            .to_string();
+                        for (name, case) in cases {
+                            let id = format!("{short} {name}");
+                            if !id.contains(&filter) {
+                                continue;
+                            }
+                            let mut refusals = Vec::new();
+                            let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                run(&case, &mut refusals)
+                            }));
+                            let outcome = ran.unwrap_or_else(|panic| {
+                                let said = panic
+                                    .downcast_ref::<String>()
+                                    .cloned()
+                                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                                    .unwrap_or_default();
+                                Err(format!("panic: {said}"))
+                            });
+                            let mut report = report.lock().expect("report");
+                            for (expected, said) in refusals {
+                                *report.refusals.entry((expected, cause(&said))).or_default() += 1;
+                            }
+                            match outcome {
+                                Ok(()) if excepted.contains(&name) => {
+                                    report
+                                        .failures
+                                        .push((id, "passed, but is an exception".into()));
+                                }
+                                Ok(()) => report.passed += 1,
+                                Err(_) if excepted.contains(&name) => report.excepted += 1,
+                                Err(error) => report.failures.push((id, error)),
+                            }
+                        }
+                    }
+                })
+                .expect("worker");
+        }
+    });
+    let _ = std::panic::take_hook();
+    let mut report = report.into_inner().expect("report");
+    report.failures.sort();
+    let mut causes: HashMap<String, usize> = HashMap::new();
+    for (_, error) in &report.failures {
+        *causes.entry(cause(error)).or_default() += 1;
+    }
+    let mut causes: Vec<_> = causes.into_iter().collect();
+    causes.sort_by_key(|(cause, count)| (std::cmp::Reverse(*count), cause.clone()));
+    for ((expected, said), count) in &report.refusals {
+        println!("refused {count:>6}  {expected}  <-  {said}");
+    }
+    for (cause, count) in &causes {
+        println!("failed  {count:>6}  {cause}");
+    }
+    let (passed, failed, excepted) = (report.passed, report.failures.len(), report.excepted);
+    println!(
+        "{suite}: files {} passed {passed} failed {failed} skipped 0 exceptions {excepted}",
+        files.len()
+    );
+    for (id, error) in &report.failures {
+        println!("{id}: {error}");
+    }
+    if filter.is_empty() {
+        let totals = std::fs::read(root.join("totals.json")).expect("totals.json");
+        let totals: Value = serde_json::from_slice(&totals).expect("totals.json");
+        assert_eq!(
+            json!(passed + failed + excepted),
+            totals[suite],
+            "cases of {suite}"
+        );
+    }
+    assert!(passed + failed > 0, "no case ran");
+    assert_eq!(failed, 0, "cases failed");
+}
+
+fn control() -> bool {
+    std::env::var("N42_EEST_CONTROL").is_ok_and(|value| value == "1")
+}
+
+// ---- state tests -----------------------------------------------------------
+
+fn database(state: &State) -> CacheDB<EmptyDB> {
+    let mut db = CacheDB::new(EmptyDB::default());
+    for (who, account) in state {
+        let mut info = AccountInfo {
+            balance: account.balance,
+            nonce: account.nonce,
+            ..Default::default()
+        };
+        if !account.code.is_empty() {
+            info.code_hash = keccak256(&account.code);
+            info.code = Some(Bytecode::new_raw(account.code.clone()));
+        }
+        db.insert_account_info(who, info);
+        for (slot, value) in &account.storage {
+            db.insert_account_storage(who, slot, value);
+        }
+    }
+    db
+}
+
+struct Executed {
+    state: State,
+    logs: B256,
+    success: bool,
+    gas_used: u64,
+}
+
+/// Runs the raw transaction over `pre` with the node's block executor;
+/// `Err` is the refusal.
+fn execute(
+    config: &N42EvmConfig,
+    header: &Header,
+    pre: &State,
+    raw: &[u8],
+) -> Result<Executed, String> {
+    let mut rest = raw;
+    let tx = N42TxEnvelope::decode_2718(&mut rest).map_err(|e| format!("decode: {e}"))?;
+    if !rest.is_empty() {
+        return Err("decode: trailing bytes".into());
+    }
+    let tx = tx
+        .try_into_recovered()
+        .map_err(|_| "no sender: signature".to_owned())?;
+    let env = config
+        .evm_env(header)
+        .map_err(|e| format!("environment: {e}"))?;
+    let evm = config.evm_with_env(database(pre), env);
+    let context = EthBlockExecutionCtx {
+        tx_count_hint: Some(1),
+        parent_hash: B256::ZERO,
+        parent_beacon_block_root: None,
+        ommers: &[],
+        withdrawals: None,
+        extra_data: Bytes::new(),
+        slot_number: header.slot_number,
+    };
+    let mut executor = config
+        .block_executor_factory()
+        .create_executor(evm, context);
+    executor
+        .execute_transaction(tx)
+        .map_err(|e| e.to_string())?;
+    let receipt = executor.receipts().first().expect("one receipt").clone();
+    let bundle = executor.into_state();
+    let mut state = pre.clone();
+    for (who, change) in &bundle.state {
+        let Some(info) = &change.info else {
+            state.remove(who);
+            continue;
+        };
+        let account = state.entry(*who).or_default();
+        if change.was_destroyed() {
+            account.storage.clear();
+        }
+        account.nonce = info.nonce;
+        account.balance = info.balance;
+        if keccak256(&account.code) != info.code_hash {
+            account.code = bundle
+                .contracts
+                .get(&info.code_hash)
+                .map(|code| code.original_bytes())
+                .unwrap_or_default();
+        }
+        for (slot, value) in &change.storage {
+            if value.present_value.is_zero() {
+                account.storage.remove(slot);
+            } else {
+                account.storage.insert(*slot, value.present_value);
+            }
+        }
+    }
+    Ok(Executed {
+        state,
+        logs: keccak256(alloy_rlp::encode(&receipt.logs)),
+        success: receipt.success,
+        gas_used: receipt.cumulative_gas_used,
+    })
+}
+
+fn state_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+    let pre = state(&case["pre"]);
+    let env = &case["env"];
+    let header = Header {
+        beneficiary: address(text(&env["currentCoinbase"])),
+        gas_limit: number(&env["currentGasLimit"]),
+        number: number(&env["currentNumber"]),
+        timestamp: number(&env["currentTimestamp"]),
+        mix_hash: env.get("currentRandom").map_or(B256::ZERO, hash),
+        difficulty: env.get("currentDifficulty").map_or(U256::ZERO, uint),
+        base_fee_per_gas: env.get("currentBaseFee").map(number),
+        excess_blob_gas: env.get("currentExcessBlobGas").map(number),
+        slot_number: env.get("slotNumber").map(number),
+        ..Default::default()
+    };
+    for (network, cases) in case["post"].as_object().expect("post") {
+        let genesis = genesis(
+            network,
+            &case["config"],
+            &json!({ "gasLimit": "0x1" }),
+            &pre,
+        )?;
+        let config = N42EvmConfig::new(Arc::new(ChainSpec::from(genesis)));
+        for (index, post) in cases.as_array().expect("cases").iter().enumerate() {
+            let mut root = hash(&post["hash"]);
+            if control() {
+                root.0[31] ^= 1;
+            }
+            let ran = execute(&config, &header, &pre, &bytes(&post["txbytes"]));
+            let checked = check_state_case(post, root, &pre, ran, refusals);
+            let checked = match (control(), checked) {
+                (true, Ok(())) => Err("control: an altered root was not caught".into()),
+                (true, Err(error)) if error.starts_with("state root") => Ok(()),
+                (_, checked) => checked,
+            };
+            checked.map_err(|error| format!("{network}[{index}] {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_state_case(
+    post: &Value,
+    root: B256,
+    pre: &State,
+    ran: Result<Executed, String>,
+    refusals: &mut Refusals,
+) -> Result<(), String> {
+    let expected = post.get("expectException").map(text);
+    let (after, logs) = match (expected, ran) {
+        (Some(expected), Ok(_)) => return Err(format!("accepted, expected {expected}")),
+        (None, Err(error)) => return Err(format!("refused: {error}")),
+        (Some(expected), Err(error)) => {
+            refusals.push((expected.to_owned(), error));
+            (
+                pre.clone(),
+                keccak256(alloy_rlp::encode(Vec::<alloy_primitives::Log>::new())),
+            )
+        }
+        (None, Ok(executed)) => {
+            // Releases before the change to Amsterdam give no receipt here.
+            if let Some(receipt) = post.get("receipt") {
+                let gas = number(&receipt["cumulativeGasUsed"]);
+                // Before Byzantium a receipt has the state root instead, checked below.
+                let success = receipt.get("status").map(|s| s.as_bool().expect("status"));
+                if success.is_some_and(|success| executed.success != success) {
+                    return Err(format!("status {} expected {success:?}", executed.success));
+                }
+                if executed.gas_used != gas {
+                    return Err(format!("gas {} expected {gas}", executed.gas_used));
+                }
+            }
+            (executed.state, executed.logs)
+        }
+    };
+    if logs != hash(&post["logs"]) {
+        return Err(format!("logs hash {logs} expected {}", post["logs"]));
+    }
+    let got = state_root(&after);
+    if got != root {
+        return Err(format!("state root {got} expected {root}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn eest_state_tests() {
+    run_suite("state_tests", state_test);
+}
+
+// ---- blockchain tests ------------------------------------------------------
+
+/// One block of a case as the engine is given it (or why it could not even be
+/// read), and the exception the fixture expects.
+struct Step {
+    input: Result<BlockOrPayload<N42EngineTypes>, String>,
+    version: EngineApiMessageVersion,
+    expected: Option<String>,
+}
+
+/// The control's alterations: another state root, receipts root, gas used.
+/// Each is sealed again, so only the engine's own result can tell.
+fn altered(
+    input: &BlockOrPayload<N42EngineTypes>,
+) -> Vec<(&'static str, BlockOrPayload<N42EngineTypes>)> {
+    ["state root", "receipts root", "gas used"]
+        .into_iter()
+        .map(|what| {
+            let other = match input {
+                BlockOrPayload::Block(block) => {
+                    let mut other = block.block().clone().into_block();
+                    match what {
+                        "state root" => other.header.state_root.0[31] ^= 1,
+                        "receipts root" => other.header.receipts_root.0[31] ^= 1,
+                        _ => other.header.gas_used ^= 1,
+                    }
+                    BlockOrPayload::Block(SealedBlock::seal_slow(other).into())
+                }
+                BlockOrPayload::Payload(data) => {
+                    let mut other = data.clone();
+                    let v1 = other.payload.as_v1_mut();
+                    match what {
+                        "state root" => v1.state_root.0[31] ^= 1,
+                        "receipts root" => v1.receipts_root.0[31] ^= 1,
+                        _ => v1.gas_used ^= 1,
+                    }
+                    let header = other.clone().into_block_raw().expect("a block").header;
+                    other.payload.set_block_hash(header.hash_slow());
+                    BlockOrPayload::Payload(other)
+                }
+            };
+            (what, other)
+        })
+        .collect()
+}
+
+/// Imports the steps in order on a fresh chain from the case's genesis.
+fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(), String> {
+    let pre = state(&case["pre"]);
+    let genesis = genesis(
+        text(&case["network"]),
+        &case["config"],
+        &case["genesisBlockHeader"],
+        &pre,
+    )?;
+    let spec = Arc::new(ChainSpec::from(genesis));
+    let genesis_hash = hash(&case["genesisBlockHeader"]["hash"]);
+    if spec.genesis_hash() != genesis_hash {
+        return Err(format!(
+            "genesis hash {} expected {genesis_hash}",
+            spec.genesis_hash()
+        ));
+    }
+    let fatal = |what: &str, error: &dyn std::fmt::Debug| format!("{what}: {error:?}");
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
+    let overlay = factory.overlay_manager().clone();
+    reth_db_common::init::init_genesis(&factory).map_err(|e| fatal("init", &e))?;
+    let (provider, writer) =
+        writable_chain::provider_and_writer(&factory, writer).map_err(|e| fatal("provider", &e))?;
+    let canonical = provider.canonical_in_memory_state();
+    // One engine per case, many at once: the size of the cache changes no result.
+    let config = TreeConfig::default().with_cross_block_cache_size(1 << 20);
+    let mut tree = EngineApiTreeState::new(
+        10,
+        10,
+        config.invalid_header_hit_eviction_threshold(),
+        spec.sealed_genesis_header().num_hash(),
+        overlay.clone(),
+    );
+    let validator = N42EngineValidator::new(spec.clone(), N42HeaderProfile::Ethereum);
+    let mut engine = BasicEngineValidator::new(
+        provider.clone(),
+        Arc::new(N42Consensus::new(spec.clone())),
+        N42EvmConfig::new(spec.clone()),
+        validator.clone(),
+        config,
+        Box::new(reth_engine_primitives::NoopInvalidBlockHook::default()),
+        overlay,
+        reth_tasks::Runtime::test(),
+    );
+    let mut import = |input: BlockOrPayload<N42EngineTypes>, version| {
+        if let BlockOrPayload::Payload(data) = &input {
+            EngineApiValidator::<N42EngineTypes>::validate_version_specific_fields(
+                &validator,
+                version,
+                PayloadOrAttributes::from_execution_payload(data),
+            )
+            .map_err(|error| format!("version fields: {error}"))?;
+        }
+        engine
+            .validate_block_with_state::<N42EngineTypes>(input, TreeCtx::new(&mut tree, &canonical))
+            .map(|checked| checked.executed_block)
+            .map_err(|error| error.to_string())
+    };
+
+    let last_valid = steps.iter().rposition(|step| step.expected.is_none());
+    let mut head = genesis_hash;
+    for (index, step) in steps.into_iter().enumerate() {
+        let Step {
+            input,
+            version,
+            expected,
+        } = step;
+        if control() && Some(index) == last_valid {
+            let valid = input
+                .as_ref()
+                .map_err(|error| format!("block {index} {error}"))?;
+            for (what, other) in altered(valid) {
+                match import(other, version) {
+                    Ok(_) => return Err(format!("control: another {what} was accepted")),
+                    Err(error) => refusals.push((format!("control: another {what}"), error)),
+                }
+            }
+        }
+        match (expected, input.and_then(|input| import(input, version))) {
+            (Some(expected), Ok(_)) => {
+                return Err(format!("block {index} accepted, expected {expected}"));
+            }
+            (Some(expected), Err(error)) => refusals.push((expected, error)),
+            (None, Err(error)) => return Err(format!("block {index} refused: {error}")),
+            (None, Ok(executed)) => {
+                let block = executed.recovered_block();
+                head = block.hash();
+                let mut writer = writer.borrow_mut();
+                writer.update_chain(NewCanonicalChain::Commit {
+                    new: vec![executed.clone()],
+                });
+                writer.set_canonical_head(block.clone_sealed_header());
+            }
+        }
+    }
+    if head != hash(&case["lastblockhash"]) {
+        return Err(format!(
+            "last block {head} expected {}",
+            case["lastblockhash"]
+        ));
+    }
+    let after = provider
+        .state_by_block_hash(head)
+        .map_err(|e| fatal("state", &e))?;
+    for (who, want) in state(&case["postState"]) {
+        let account = after
+            .basic_account(&who)
+            .map_err(|e| fatal("account", &e))?
+            .unwrap_or_default();
+        let code = after
+            .account_code(&who)
+            .map_err(|e| fatal("code", &e))?
+            .map(|code| code.original_bytes())
+            .unwrap_or_default();
+        if (account.nonce, account.balance, &code) != (want.nonce, want.balance, &want.code) {
+            return Err(format!("post-state account {who} differs"));
+        }
+        for (slot, value) in want.storage {
+            let got = after
+                .storage(who, slot.into())
+                .map_err(|e| fatal("storage", &e))?;
+            if got.unwrap_or_default() != value {
+                return Err(format!("post-state slot {slot:#x} of {who} differs"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn blockchain_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+    let steps = case["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .map(|block| {
+            let rlp = bytes(&block["rlp"]);
+            let mut rest = rlp.as_ref();
+            let input = match SealedBlock::<Block>::decode(&mut rest) {
+                Ok(block) if rest.is_empty() => Ok(BlockOrPayload::Block(block.into())),
+                Ok(_) => Err("decode: trailing bytes".to_owned()),
+                Err(error) => Err(format!("decode: {error}")),
+            };
+            Step {
+                input,
+                version: EngineApiMessageVersion::V5,
+                expected: block.get("expectException").map(|e| text(e).to_owned()),
+            }
+        });
+    follow(case, steps.collect(), refusals)
+}
+
+fn payload_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+    let payloads = case["engineNewPayloads"].as_array().expect("payloads");
+    let steps = payloads.iter().map(|call| {
+        let version = match text(&call["newPayloadVersion"]) {
+            "1" => EngineApiMessageVersion::V1,
+            "2" => EngineApiMessageVersion::V2,
+            "3" => EngineApiMessageVersion::V3,
+            "4" => EngineApiMessageVersion::V4,
+            "5" => EngineApiMessageVersion::V5,
+            other => panic!("engine_newPayloadV{other} is not mapped"),
+        };
+        let params = call["params"].as_array().expect("params").as_slice();
+        let read = || -> serde_json::Result<ExecutionData> {
+            let payload = params[0].clone();
+            let payload = match version {
+                EngineApiMessageVersion::V1 | EngineApiMessageVersion::V2
+                    if payload.get("withdrawals").is_none() =>
+                {
+                    serde_json::from_value::<ExecutionPayloadV1>(payload)?.into()
+                }
+                EngineApiMessageVersion::V1 | EngineApiMessageVersion::V2 => {
+                    serde_json::from_value::<ExecutionPayloadV2>(payload)?.into()
+                }
+                EngineApiMessageVersion::V3 | EngineApiMessageVersion::V4 => {
+                    serde_json::from_value::<ExecutionPayloadV3>(payload)?.into()
+                }
+                _ => serde_json::from_value::<ExecutionPayloadV4>(payload)?.into(),
+            };
+            let cancun = |hashes: &Value, root: &Value| -> serde_json::Result<_> {
+                Ok(CancunPayloadFields {
+                    versioned_hashes: serde_json::from_value(hashes.clone())?,
+                    parent_beacon_block_root: serde_json::from_value(root.clone())?,
+                })
+            };
+            let sidecar = match params {
+                [_] => ExecutionPayloadSidecar::none(),
+                [_, hashes, root] => ExecutionPayloadSidecar::v3(cancun(hashes, root)?),
+                [_, hashes, root, requests] => ExecutionPayloadSidecar::v4(
+                    cancun(hashes, root)?,
+                    PraguePayloadFields {
+                        requests: serde_json::from_value(requests.clone())?,
+                    },
+                ),
+                _ => panic!("{} parameters", params.len()),
+            };
+            Ok(ExecutionData { payload, sidecar })
+        };
+        Step {
+            version,
+            input: read()
+                .map(BlockOrPayload::Payload)
+                .map_err(|error| format!("parameters: {error}")),
+            expected: call.get("validationError").map(|e| text(e).to_owned()),
+        }
+    });
+    follow(case, steps.collect(), refusals)
+}
+
+/// [`run_suite`] inside a tokio runtime, which reth's engine asks for.
+fn run_engine_suite(suite: &str, run: impl Fn(&Value, &mut Refusals) -> Result<(), String> + Sync) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    run_suite(suite, move |case, refusals| {
+        let _entered = handle.enter();
+        run(case, refusals)
+    });
+}
+
+// ---- transactions ----------------------------------------------------------
+
+/// A genesis at `fork`, from Frontier on; the pool's rules ask for nothing else.
+fn fork_genesis(fork: &str) -> Result<Genesis, String> {
+    let mut config = fork_config(fork)?;
+    config["chainId"] = json!(1);
+    let genesis =
+        json!({ "config": config, "alloc": {}, "gasLimit": "0x1c9c380", "difficulty": "0x0" });
+    serde_json::from_value(genesis).map_err(|error| format!("genesis: {error}"))
+}
+
+/// The steps of `eth_sendRawTransaction`: decode, recover the sender, validate
+/// for the pool. The sender has the transaction's nonce and every coin, so
+/// that only the transaction itself decides.
+fn admit(raw: &[u8], fork: &str) -> Result<Address, String> {
+    let tx = N42TxEnvelope::decode_2718_exact(raw)
+        .map_err(|error| {
+            // The envelope names no reason for a legacy transaction.
+            match TxLegacy::rlp_decode_signed(&mut &raw[..]) {
+                Err(reason) if raw.first().is_none_or(|first| *first >= 0xc0) => {
+                    format!("{error} Legacy: {reason}")
+                }
+                _ => error.to_string(),
+            }
+        })?
+        .try_into_recovered()
+        .map_err(|_| "no sender".to_owned())?;
+    let sender = tx.signer();
+    let tx = N42PooledTransaction::try_from_consensus(tx).map_err(|error| error.to_string())?;
+    let spec = Arc::new(ChainSpec::from(
+        fork_genesis(fork).unwrap_or_else(|e| panic!("{e}")),
+    ));
+    let provider = MockEthProvider::<N42Primitives>::new()
+        .with_chain_spec(spec.clone())
+        .with_genesis_block();
+    provider.add_account(sender, ExtendedAccount::new(tx.nonce(), U256::MAX));
+    let mut validator = EthTransactionValidatorBuilder::new(provider, N42EvmConfig::new(spec))
+        .build::<N42PooledTransaction, _>(InMemoryBlobStore::default());
+    validator.set_additional_stateless_validation(p1_admission::stateless_validation(
+        p1_admission::Rules::default(),
+    ));
+    match validator.validate_one(TransactionOrigin::External, tx) {
+        TransactionValidationOutcome::Valid { .. } => Ok(sender),
+        TransactionValidationOutcome::Invalid(_, error) => Err(error.to_string()),
+        TransactionValidationOutcome::Error(_, error) => panic!("the validator failed: {error}"),
+    }
+}
+
+/// One transaction by its raw bytes, admitted or refused as the fixture says.
+fn transaction_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+    let raw = bytes(&case["txbytes"]);
+    let results = case["result"].as_object().ok_or("no result")?;
+    if results.is_empty() {
+        return Err("no result".into());
+    }
+    for (fork, expected) in results {
+        let mut sender = expected.get("sender").map(|sender| address(text(sender)));
+        if control() {
+            sender = sender.is_none().then_some(Address::ZERO);
+        }
+        let said = admit(&raw, fork);
+        if (said.as_ref().ok() == sender.as_ref()) == control() {
+            return Err(format!("{fork}: {said:?}, expected {sender:?}"));
+        }
+        if let (Err(said), Some(exception)) = (said, expected["exception"].as_str()) {
+            refusals.push((exception.to_owned(), said));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn eest_transaction_tests() {
+    run_suite("transaction_tests", transaction_test);
+}
+
+#[test]
+fn eest_blockchain_tests() {
+    run_engine_suite("blockchain_tests", blockchain_test);
+}
+
+#[test]
+fn eest_blockchain_tests_payloads() {
+    run_engine_suite("blockchain_tests_engine", payload_test);
+}
+
+#[test]
+#[ignore = "needs N42_EEST_NODE, the node program"]
+fn eest_engine_api_payloads() {
+    eest_node::ports(threads());
+    run_suite("blockchain_tests_engine", eest_node::payloads);
+}
+
+#[test]
+#[ignore = "needs N42_EEST_NODE, the node program"]
+fn eest_engine_api_reorg() {
+    eest_node::ports(threads());
+    run_suite("blockchain_tests_engine_reorg", eest_node::reorg);
+}

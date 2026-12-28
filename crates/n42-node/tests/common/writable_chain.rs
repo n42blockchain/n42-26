@@ -24,6 +24,9 @@ pub fn factory_and_writer(
     let static_files = datadir.join("static_files");
     std::fs::create_dir_all(&static_files).expect("static files directory");
     let (state, writer) = InMemoryState::new();
+    // As the node's launcher does: the overlays are computed on a pool of their own. Without it
+    // they run on the pool of the transaction workers, where a worker can wait for itself.
+    let runtime = reth_tasks::Runtime::test();
     let factory = ProviderFactory::new(
         reth_db::test_utils::create_test_rw_db_with_datadir(&datadir),
         chain,
@@ -32,8 +35,8 @@ pub fn factory_and_writer(
             .with_default_tables()
             .build()
             .expect("rocksdb"),
-        OverlayManager::new(state),
-        reth_tasks::Runtime::test(),
+        OverlayManager::with_worker_pool(state, runtime.state_trie_overlay_worker_pool()),
+        runtime,
     )
     .expect("provider factory");
     (factory, writer)
