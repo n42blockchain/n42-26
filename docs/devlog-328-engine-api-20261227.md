@@ -59,6 +59,11 @@ then fail the specification.
 
 - An unoptimised `cargo test` with the fixtures runs with `RUST_MIN_STACK=67108864`.
 
+- **The reason of a refusal.** Hive compares it where it has a table for the client. The patch
+  `reth-engine-access-list-rules` checks a block access list's rules on order and uniqueness before the execution
+  (`alloy_eip7928::validate_block_access_list`), so that a list that breaks one is named as the reason. The block's
+  parent stays the `latestValidHash`. The runner compares the reasons that this node names itself (`REASONS`).
+
 ## Forks before Amsterdam
 
 The runner knows every network name of the releases, from Frontier to BPO4, and the older versions of

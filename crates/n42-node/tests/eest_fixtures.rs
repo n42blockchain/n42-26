@@ -744,6 +744,15 @@ fn altered(
         .collect()
 }
 
+/// Reasons this node names itself, with what its refusal says, one of them.
+const REASONS: [(&str, &[&str]); 2] = [
+    ("BlockException.SYSTEM_CONTRACT_EMPTY", &["system contract"]),
+    (
+        "BlockException.INVALID_BLOCK_ACCESS_LIST",
+        &["block access list", "not found in BAL"],
+    ),
+];
+
 /// Imports the steps in order on a fresh chain from the case's genesis.
 fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(), String> {
     let pre = state(&case["pre"]);
@@ -826,7 +835,14 @@ fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(),
             (Some(expected), Ok(_)) => {
                 return Err(format!("block {index} accepted, expected {expected}"));
             }
-            (Some(expected), Err(error)) => refusals.push((expected, error)),
+            (Some(expected), Err(error)) => {
+                if REASONS.iter().any(|(reason, said)| {
+                    expected == *reason && !said.iter().any(|said| error.contains(said))
+                }) {
+                    return Err(format!("block {index}: expected {expected}, said {error}"));
+                }
+                refusals.push((expected, error));
+            }
             (None, Err(error)) => return Err(format!("block {index} refused: {error}")),
             (None, Ok(executed)) => {
                 let block = executed.recovered_block();
