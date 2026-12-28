@@ -826,7 +826,15 @@ fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(),
             (Some(expected), Ok(_)) => {
                 return Err(format!("block {index} accepted, expected {expected}"));
             }
-            (Some(expected), Err(error)) => refusals.push((expected, error)),
+            (Some(expected), Err(error)) => {
+                // This node names this reason itself, in the words Hive knows.
+                if expected == "BlockException.SYSTEM_CONTRACT_EMPTY"
+                    && !(error.contains("system contract") && error.contains("has no code"))
+                {
+                    return Err(format!("block {index}: expected {expected}, said {error}"));
+                }
+                refusals.push((expected, error));
+            }
             (None, Err(error)) => return Err(format!("block {index} refused: {error}")),
             (None, Ok(executed)) => {
                 let block = executed.recovered_block();
