@@ -1784,8 +1784,8 @@ impl Gov5QmdbStateRootStore {
         let frame_done = std::time::Instant::now();
         // Admit the already applied candidate, retaining its original undo.
         // Successful commits perform no candidate revert or second apply.
-        if let Some(undo) = undo {
-            Self::push_applied(&mut state, block_hash, parent_hash, undo);
+        let displaced = if let Some(undo) = undo {
+            Self::push_applied(&mut state, block_hash, parent_hash, undo)
         } else {
             // Empty block: the tree's contents are its parent's; only the
             // position moves.
@@ -1794,8 +1794,11 @@ impl Gov5QmdbStateRootStore {
                 entries: Vec::new(),
                 appended_keys: Vec::new(),
             };
-            Self::push_applied(&mut state, block_hash, parent_hash, undo);
-        }
+            Self::push_applied(&mut state, block_hash, parent_hash, undo)
+        };
+        let free_started = std::time::Instant::now();
+        drop(displaced);
+        let undo_free = free_started.elapsed();
         let stored = IndexedQmdbBlock::resident(stored);
         let resident_bytes = stored.resident_bytes();
         state.operations_bytes += resident_bytes;
@@ -1829,6 +1832,7 @@ impl Gov5QmdbStateRootStore {
             .state
             .lock()
             .map_err(|_| Gov5QmdbStateRootError::LockPoisoned)?;
+        let publish_lock_wait = publish_started.elapsed();
         state.pending_durable = None;
         let location = match wal_result {
             Ok(location) => location,
@@ -1856,7 +1860,10 @@ impl Gov5QmdbStateRootStore {
             .get_mut(&block_hash)
             .expect("serialized commit")
             .wal = location;
-        Self::trim_operations(&mut state);
+        let displaced = Self::trim_operations(&mut state);
+        let free_started = std::time::Instant::now();
+        drop(displaced);
+        let operations_free = free_started.elapsed();
         let trim_done = std::time::Instant::now();
         if let Some(view) = read_view
             && let Some(cache) = self
@@ -1894,6 +1901,9 @@ impl Gov5QmdbStateRootStore {
                 admit_ms = ms(frame_done, wal_started),
                 wal_ms = ms(wal_started, publish_started),
                 trim_ms = ms(publish_started, trim_done),
+                undo_free_ms = undo_free.as_secs_f64() * 1_000.0,
+                publish_lock_wait_ms = publish_lock_wait.as_secs_f64() * 1_000.0,
+                operations_free_ms = operations_free.as_secs_f64() * 1_000.0,
                 publish_ms = ms(trim_done, done),
                 "N42_QMDB_COMMIT_STAGES: loaded block committed"
             );
@@ -1913,7 +1923,10 @@ impl Gov5QmdbStateRootStore {
         }
     }
 
-    fn trim_operations(state: &mut QmdbBranchState) {
+    /// Takes the oldest blocks' operations out of memory while they exceed
+    /// the budget and returns them for the caller to free.
+    fn trim_operations(state: &mut QmdbBranchState) -> Vec<Vec<QmdbOperation>> {
+        let mut displaced = Vec::new();
         while state.operations_bytes > state.operations_budget {
             let Some(hash) = state.operations_order.pop_front() else {
                 break;
@@ -1928,7 +1941,7 @@ impl Gov5QmdbStateRootStore {
                 break;
             }
             state.operations_bytes -= block.resident_bytes();
-            block.operations = None;
+            displaced.extend(block.operations.take());
         }
         metrics::gauge!("n42_qmdb_operations_resident_bytes").set(state.operations_bytes as f64);
         metrics::gauge!("n42_qmdb_operations_over_budget_bytes").set(
@@ -1936,6 +1949,7 @@ impl Gov5QmdbStateRootStore {
                 .operations_bytes
                 .saturating_sub(state.operations_budget) as f64,
         );
+        displaced
     }
 
     /// Legacy checkpoint records may predate the WAL. Append only those
@@ -1980,12 +1994,14 @@ impl Gov5QmdbStateRootStore {
         Ok(())
     }
 
+    /// Records the undo of the block just applied and returns the oldest
+    /// records it displaced, for the caller to free.
     fn push_applied(
         state: &mut QmdbBranchState,
         block_hash: B256,
         parent_hash: B256,
         undo: BlockUndo,
-    ) {
+    ) -> Vec<AppliedUndo> {
         debug_assert_eq!(state.tree_at, parent_hash);
         let heap_bytes = undo_heap_bytes(&undo);
         state.undo_heap_bytes += heap_bytes;
@@ -1997,16 +2013,19 @@ impl Gov5QmdbStateRootStore {
         });
         // Keep the newest record even if it alone exceeds the budget: a WAL
         // failure must still be able to roll back the just-applied block.
+        let mut displaced = Vec::new();
         while state.applied.len() > 1
             && (state.applied.len() > RETAINED_UNDO_RECORDS
                 || state.undo_heap_bytes > state.undo_byte_budget)
         {
             let removed = state.applied.pop_front().expect("more than one record");
             state.undo_heap_bytes -= removed.heap_bytes;
+            displaced.push(removed);
         }
         Self::record_undo_usage(state);
         state.tree_at = block_hash;
         state.tree_depth = state.tree_depth.saturating_add(1);
+        displaced
     }
 
     /// Reverts the newest applied block; the tree then stands at its parent.
