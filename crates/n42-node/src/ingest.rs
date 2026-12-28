@@ -845,6 +845,12 @@ fn credit_available(target_pending: usize, pending: usize) -> usize {
     target_pending.saturating_sub(pending)
 }
 
+/// Adds to a phase of `n42_ingest_batch_duration_ms`.
+pub(crate) fn record_phase(phase: &'static str, took: std::time::Duration) {
+    metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => phase)
+        .record(took.as_secs_f64() * 1_000.0);
+}
+
 async fn write_ack(
     stream: &mut TcpStream,
     accepted: usize,
@@ -1405,7 +1411,11 @@ where
                     .iter()
                     .map(|tx| (tx.sender(), tx.nonce()))
                     .collect();
-                if !direct::check_and_advance(&pairs, |senders| pool.state_nonces_of(senders)) {
+                let nonce_start = Instant::now();
+                let in_order =
+                    direct::check_and_advance(&pairs, |senders| pool.state_nonces_of(senders));
+                record_phase("nonce", nonce_start.elapsed());
+                if !in_order {
                     direct::REFUSED_NONCE.fetch_add(1, Ordering::Relaxed);
                 } else {
                     let (hashes, senders): (Vec<_>, Vec<_>) = pooled_txs
@@ -1424,8 +1434,12 @@ where
                         senders,
                     );
                     if let Some(located) = located {
+                        record_phase("store_wait", located.waited);
+                        record_phase("store_hold", located.held);
                         let located = push_located_enabled().then_some(located);
+                        let push_start = Instant::now();
                         accepted = direct::queue(root, pooled_txs, located);
+                        record_phase("push", push_start.elapsed());
                     } else {
                         // The book has advanced past a batch that is not queued:
                         // later batches of these senders will be refused.

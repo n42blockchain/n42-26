@@ -121,7 +121,9 @@ pub fn check_and_advance(
     pairs: &[(Address, u64)],
     state_nonces: impl FnOnce(&[Address]) -> Option<HashMap<Address, u64>>,
 ) -> bool {
+    let asked = std::time::Instant::now();
     let mut book = book().lock().unwrap_or_else(PoisonError::into_inner);
+    crate::ingest::record_phase("nonce_wait", asked.elapsed());
     let mut unseen: Vec<Address> = pairs
         .iter()
         .map(|(sender, _)| *sender)

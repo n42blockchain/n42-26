@@ -375,7 +375,9 @@ impl FrameQueue {
         located: n42_tx_types::Located,
     ) -> usize {
         let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
+        let asked = Instant::now();
         let mut inner = self.lock_as(Holder::Push);
+        crate::ingest::record_phase("push_wait", asked.elapsed());
         let places = if store.still_filed(&located) {
             located.places
         } else {

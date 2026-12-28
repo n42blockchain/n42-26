@@ -47,6 +47,9 @@ pub struct Located {
     pub places: Vec<Option<(B256, u32)>>,
     /// The frame's number in the store's order of arrival, from 0.
     arrival: u64,
+    /// How long the insert waited for the store's lock, and held it.
+    pub waited: std::time::Duration,
+    pub held: std::time::Duration,
 }
 
 /// A bounded store of admitted frames; the oldest frame leaves first.
@@ -157,7 +160,9 @@ impl FrameStore {
         if !senders.is_empty() && senders.len() != hashes.len() {
             return None;
         }
+        let asked = std::time::Instant::now();
         let mut inner = self.lock();
+        let locked = std::time::Instant::now();
         if inner.frames.contains_key(&root) {
             return None;
         }
@@ -204,7 +209,8 @@ impl FrameStore {
                 senders,
             }),
         );
-        Some(Located { places, arrival })
+        drop(inner);
+        Some(Located { places, arrival, waited: locked - asked, held: locked.elapsed() })
     }
 
     /// Whether the places are still the ones a lookup would return for the
