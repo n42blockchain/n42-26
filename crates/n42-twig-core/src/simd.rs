@@ -144,7 +144,7 @@ const LEAVES_PER_THREAD: usize = 16_384;
 
 /// Threads for `count` leaves: `N42_QMDB_LEAF_THREADS` (default 8, 1 keeps
 /// one thread), fewer when there are not enough leaves to share.
-fn parallel_leaf_threads(count: usize) -> usize {
+pub(crate) fn parallel_leaf_threads(count: usize) -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| {
         std::env::var("N42_QMDB_LEAF_THREADS")

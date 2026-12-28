@@ -60,6 +60,8 @@ struct OpenTwig {
     bits: [u8; BITS_BYTES],
     /// Contiguous appends awaiting a fold inside `apply_sorted_ops` only.
     pending_leaves: Option<(usize, usize)>,
+    /// All leaves are in `nodes` and folded already ([`fold_whole_twigs`]).
+    folded: bool,
 }
 
 impl OpenTwig {
@@ -74,6 +76,7 @@ impl OpenTwig {
             nodes,
             bits: [0u8; BITS_BYTES],
             pending_leaves: None,
+            folded: false,
         }
     }
 
@@ -425,6 +428,8 @@ pub struct QmdbLeafTree {
     upper_cap: usize,
     dirty: DirtyTwigs,
     recording: Option<BlockUndo>,
+    /// Leaf heaps of the twigs the running batch fills whole, in slot order.
+    whole: VecDeque<Box<[Hash; 2 * TWIG_SIZE]>>,
     nulls: [Hash; TWIG_HEIGHT + 1],
 }
 
@@ -457,6 +462,7 @@ impl QmdbLeafTree {
             upper_cap: 0,
             dirty: DirtyTwigs::default(),
             recording: None,
+            whole: VecDeque::new(),
             nulls: null_level(),
         }
     }
@@ -571,14 +577,25 @@ impl QmdbLeafTree {
         let local = (slot as usize) % TWIG_SIZE;
         if local == 0 {
             debug_assert!(self.open.is_none());
-            self.open = Some(OpenTwig::new(twig_id, &self.nulls));
+            self.open = Some(match self.whole.pop_front() {
+                Some(nodes) => OpenTwig {
+                    id: twig_id,
+                    nodes,
+                    bits: [0u8; BITS_BYTES],
+                    pending_leaves: None,
+                    folded: true,
+                },
+                None => OpenTwig::new(twig_id, &self.nulls),
+            });
             self.twig_roots.push(NULL_HASH);
         }
         let open = self
             .open
             .as_mut()
             .expect("appending always has an open twig");
-        if defer_leaves {
+        if open.folded {
+            debug_assert_eq!(open.nodes[TWIG_SIZE + local], leaf);
+        } else if defer_leaves {
             open.append_leaf_deferred(local, leaf);
         } else {
             open.set_leaf(local, leaf);
@@ -704,9 +721,9 @@ impl QmdbLeafTree {
     }
 
     fn apply_ordered_refs(&mut self, operations: &[QmdbOperation]) -> Hash {
-        let at = std::time::Instant::now();
         // As in the owned path: the leaf hashes are independent of the
-        // structural writes, so they are hashed as one batch.
+        // structural writes, so they are hashed as one batch. A large batch
+        // hashes them, and folds the twigs they fill whole, beside the index.
         let jobs: Vec<_> = operations
             .iter()
             .filter_map(|operation| {
@@ -716,16 +733,36 @@ impl QmdbLeafTree {
                     .map(|value| (&operation.key, value))
             })
             .collect();
-        let mut leaves = vec![NULL_HASH; jobs.len()];
-        crate::simd::hash_leaves(&jobs, &mut leaves);
-        drop(jobs);
-        apply_profile::add(0, at);
-        let at = std::time::Instant::now();
+        let first_slot = self.next_slot;
+        let nulls = &self.nulls;
+        let hash = || {
+            let at = std::time::Instant::now();
+            let mut leaves = vec![NULL_HASH; jobs.len()];
+            crate::simd::hash_leaves(&jobs, &mut leaves);
+            let whole = fold_whole_twigs(&leaves, first_slot, nulls);
+            apply_profile::add(0, at);
+            (leaves, whole)
+        };
         // The index entries go in first, per shard and on several threads;
         // what stays serial is the slot order: retiring displaced entries
         // and appending leaves.
-        let displaced = self.live.apply_batch(operations, self.next_slot);
-        apply_profile::add(1, at);
+        let live = &mut self.live;
+        let mut index = || {
+            let at = std::time::Instant::now();
+            let displaced = live.apply_batch(operations, first_slot);
+            apply_profile::add(1, at);
+            displaced
+        };
+        let ((leaves, whole), displaced) = if operations.len() < LiveIndex::PARALLEL_FROM {
+            (hash(), index())
+        } else {
+            std::thread::scope(|scope| {
+                let hash = scope.spawn(hash);
+                let displaced = index();
+                (hash.join().expect("leaf hash worker panicked"), displaced)
+            })
+        };
+        self.whole = whole;
         let at = std::time::Instant::now();
         // The undo record's exact growth, reserved once instead of regrowing
         // (and copying) a block's worth of entries: one entry per displaced
@@ -941,6 +978,7 @@ impl QmdbLeafTree {
             nodes,
             bits: sealed.bits,
             pending_leaves: None,
+            folded: false,
         });
     }
 
@@ -1316,6 +1354,44 @@ impl QmdbLeafTree {
 fn appended_in_twig(next_slot: u64, id: usize) -> usize {
     let base = (id * TWIG_SIZE) as u64;
     next_slot.saturating_sub(base).min(TWIG_SIZE as u64) as usize
+}
+
+/// The folded leaf heaps of the twigs that `leaves`, appended from
+/// `first_slot` on, fill from their first slot to their last, in slot order.
+fn fold_whole_twigs(
+    leaves: &[Hash],
+    first_slot: u64,
+    nulls: &[Hash; TWIG_HEIGHT + 1],
+) -> VecDeque<Box<[Hash; 2 * TWIG_SIZE]>> {
+    let to_boundary = first_slot.next_multiple_of(TWIG_SIZE as u64) - first_slot;
+    let whole = leaves.get(to_boundary as usize..).unwrap_or_default();
+    let twigs: Vec<&[Hash]> = whole.chunks_exact(TWIG_SIZE).collect();
+    let fold = |twigs: &[&[Hash]]| -> Vec<_> {
+        twigs
+            .iter()
+            .map(|leaves| {
+                let mut twig = OpenTwig::new(0, nulls);
+                twig.nodes[TWIG_SIZE..].copy_from_slice(leaves);
+                twig.pending_leaves = Some((0, TWIG_SIZE));
+                twig.fold_pending_leaves();
+                twig.nodes
+            })
+            .collect()
+    };
+    let threads = crate::simd::parallel_leaf_threads(whole.len());
+    if threads == 1 {
+        return fold(&twigs).into();
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = twigs
+            .chunks(twigs.len().div_ceil(threads))
+            .map(|twigs| scope.spawn(move || fold(twigs)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("twig fold worker panicked"))
+            .collect()
+    })
 }
 
 /// Folds each batch entry's leaves and checks them against its leaf root.
@@ -2490,8 +2566,9 @@ mod tests {
 }
 
 /// Time spent in the stages of an ordered apply, summed since the last
-/// [`apply_profile::take`]: leaf hashes, index batch, serial slot loop,
-/// fold and root (microseconds). For profiling; a few atomic adds a block.
+/// [`apply_profile::take`]: leaf hashes with the folds of whole twigs, index
+/// batch (beside them in a large batch), serial slot loop, fold and root
+/// (microseconds). For profiling; a few atomic adds a block.
 pub mod apply_profile {
     use std::sync::atomic::{AtomicU64, Ordering};
 
