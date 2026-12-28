@@ -57,7 +57,7 @@ A high-performance blockchain system combining **HotStuff-2** BFT consensus with
 
 - **HotStuff-2 Consensus**: 2-round optimistic commit with 3-round timeout recovery
 - **BLS12-381 Signatures**: Aggregated signatures for compact quorum certificates
-- **reth v2.12.1 Integration**: Uses upstream commit `749867fecaafa39bdc1b176976df0cee2c8f8f37` plus the twenty-five checked-in N42 integration patches; aligned with Alloy 2.5.0 and evm2 1.0.0 (which replaced REVM in reth v2.9.0). The evm2 JIT is not enabled.
+- **reth v2.12.1 Integration**: Uses upstream commit `749867fecaafa39bdc1b176976df0cee2c8f8f37` plus the twenty-seven checked-in N42 integration patches; aligned with Alloy 2.5.0 and evm2 1.0.0 (which replaced REVM in reth v2.9.0). The evm2 JIT is not enabled.
 - **Reserve SBMT Path**: `N42_JMT=1` explicitly selects the legacy-compatible 16-shard sparse binary backend and RPC surface
 - **Compact Block Propagation**: Leader caches execution output; the default follower path skips duplicate EVM execution (cache hit ~3ms)
 - **QMDB Binary Twig Backend**: The QMDB-style 16-shard binary twig tree is the default N42 state-proof backend (`N42_TWIG` defaults on)

@@ -1,0 +1,437 @@
+diff --git a/crates/engine/tree/src/download.rs b/crates/engine/tree/src/download.rs
+index 3cc0ad1..9bfca58 100644
+--- a/crates/engine/tree/src/download.rs
++++ b/crates/engine/tree/src/download.rs
+@@ -5,7 +5,7 @@ use alloy_consensus::BlockHeader;
+ use alloy_eips::BlockNumHash;
+ use alloy_primitives::{map::B256Set, B256};
+ use futures::FutureExt;
+-use reth_consensus::Consensus;
++use reth_consensus::{Consensus, ConsensusError, HeaderValidator};
+ use reth_network_p2p::{
+     full_block::{
+         FetchFullBlockFuture, FetchFullBlockRangeFuture, FetchFullBlockRangeWithBalFuture,
+@@ -14,7 +14,7 @@ use reth_network_p2p::{
+     },
+     BlockAccessListsClient, BlockClient,
+ };
+-use reth_primitives_traits::{Block, SealedBlockWith};
++use reth_primitives_traits::{Block, GotExpected, SealedBlock, SealedBlockWith, SealedHeader};
+ use std::{
+     cmp::{Ordering, Reverse},
+     collections::{binary_heap::PeekMut, BinaryHeap, VecDeque},
+@@ -28,6 +28,44 @@ use tracing::trace;
+ type BlockRangeResult<B> =
+     Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
+ 
++/// N42: the checks of a download that can only fail by the peer's fault. The requested hash fixes
++/// the whole header chain below it, so a linked header that breaks a rule is the chain's fault: the
++/// tree gets the block and refuses it.
++#[derive(Debug)]
++pub(crate) struct LinkedHeaders<B: Block>(pub(crate) Arc<dyn Consensus<B>>);
++
++impl<B: Block> HeaderValidator<B::Header> for LinkedHeaders<B> {
++    fn validate_header(&self, _: &SealedHeader<B::Header>) -> Result<(), ConsensusError> {
++        Ok(())
++    }
++
++    fn validate_header_against_parent(
++        &self,
++        header: &SealedHeader<B::Header>,
++        parent: &SealedHeader<B::Header>,
++    ) -> Result<(), ConsensusError> {
++        let (got, expected) = (header.parent_hash(), parent.hash());
++        if got != expected {
++            return Err(ConsensusError::ParentHashMismatch(GotExpected { got, expected }.into()))
++        }
++        Ok(())
++    }
++}
++
++impl<B: Block> Consensus<B> for LinkedHeaders<B> {
++    fn validate_body_against_header(
++        &self,
++        body: &B::Body,
++        header: &SealedHeader<B::Header>,
++    ) -> Result<(), ConsensusError> {
++        self.0.validate_body_against_header(body, header)
++    }
++
++    fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
++        self.0.validate_block_pre_execution(block)
++    }
++}
++
+ /// A trait that can download blocks on demand.
+ pub trait BlockDownloader: Send + Sync {
+     /// Type of the block being downloaded.
+@@ -528,6 +566,59 @@ mod tests {
+         });
+     }
+ 
++    /// Downloads a chain of three whose middle block breaks the gas limit rule, checking links only.
++    /// The peer's first answers have another header in place of the lowest one if `unlinked`.
++    fn download_linked(unlinked: bool) -> (Vec<u64>, usize) {
++        let client = TestFullBlockClient::default();
++        let consensus = Arc::new(EthBeaconConsensus::new(MAINNET.clone()));
++        let mut chain = Vec::new();
++        let mut parent_hash = B256::ZERO;
++        for (number, gas_limit) in [(1, 30_000_000), (2, 90_000_000), (3, 90_000_000)] {
++            let header = Header { number, gas_limit, parent_hash, ..Default::default() };
++            chain.push(SealedHeader::seal_slow(header));
++            parent_hash = chain.last().unwrap().hash();
++            client.insert(chain.last().unwrap().clone(), Default::default());
++        }
++        assert!(consensus.validate_header_range(&chain).is_err());
++        let lowest = chain[0].clone();
++        if unlinked {
++            let other = Header { gas_used: 1, ..lowest.clone_header() };
++            client.insert(SealedHeader::new(other, lowest.hash()), Default::default());
++        }
++        let (seen, tip) = (client.clone(), chain[2].num_hash());
++        let download = std::thread::spawn(move || {
++            let mut downloader = BasicBlockDownloader::new(client, Arc::new(LinkedHeaders(consensus)));
++            downloader.on_action(DownloadAction::Download(DownloadRequest::block_range(tip, 3)));
++            loop {
++                match futures::executor::block_on(poll_fn(|cx| downloader.poll(cx))) {
++                    DownloadOutcome::Blocks(blocks) => break blocks.iter().map(|b| b.number()).collect(),
++                    outcome => assert_matches!(outcome, DownloadOutcome::NewDownloadStarted { .. }),
++                }
++            }
++        });
++        if unlinked {
++            while seen.bad_messages() == 0 {
++                assert!(!download.is_finished());
++                std::thread::yield_now();
++            }
++            seen.insert(lowest, Default::default());
++        }
++        (download.join().unwrap(), seen.bad_messages())
++    }
++
++    /// The tree gets the invalid block and the peer isn't blamed.
++    #[test]
++    fn a_linked_chain_with_a_broken_rule_reaches_the_tree() {
++        assert_eq!(download_linked(false), (vec![1, 2, 3], 0));
++    }
++
++    #[test]
++    fn headers_that_do_not_link_cost_the_peer() {
++        let (blocks, bad_messages) = download_linked(true);
++        assert_eq!(blocks, [1, 2, 3]);
++        assert!(bad_messages > 0);
++    }
++
+     #[tokio::test]
+     async fn block_downloader_deduplicates_range_requests() {
+         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
+diff --git a/crates/engine/tree/src/launch.rs b/crates/engine/tree/src/launch.rs
+index 8cf9609..6ecad4a 100644
+--- a/crates/engine/tree/src/launch.rs
++++ b/crates/engine/tree/src/launch.rs
+@@ -8,14 +8,14 @@
+ use crate::{
+     backfill::{BackfillSync, PipelineSync},
+     chain::ChainOrchestrator,
+-    download::BasicBlockDownloader,
++    download::{BasicBlockDownloader, LinkedHeaders},
+     engine::{EngineApiKind, EngineApiRequest, EngineApiRequestHandler, EngineHandler},
+     persistence::PersistenceHandle,
+     tree::{EngineApiTreeHandler, EngineValidator, TreeConfig, WaitForCaches},
+ };
+ use futures::Stream;
+ use reth_chain_state::CanonicalInMemoryStateWriter;
+-use reth_consensus::FullConsensus;
++use reth_consensus::{Consensus, FullConsensus};
+ use reth_engine_primitives::BeaconEngineMessage;
+ use reth_evm::ConfigureEvm;
+ use reth_network_p2p::{BlockAccessListsClient, BlockClient};
+@@ -154,7 +154,13 @@ where
+         } = self;
+ 
+         let backfill_sync = backfill(pipeline, pipeline_task_spawner)?;
+-        let downloader = BasicBlockDownloader::new(client, consensus.clone());
++        // N42: with the switch, an invalid ancestor in a range is found by the tree.
++        let checks: Arc<dyn Consensus<_>> = if tree_config.unwind_canonical_header() {
++            Arc::new(LinkedHeaders(consensus.clone()))
++        } else {
++            consensus.clone()
++        };
++        let downloader = BasicBlockDownloader::new(client, checks);
+ 
+         let persistence_handle =
+             PersistenceHandle::<N::Primitives>::spawn_service(provider, pruner, sync_metrics_tx);
+diff --git a/crates/engine/tree/src/tree/canonical.rs b/crates/engine/tree/src/tree/canonical.rs
+index 8d9853d..6ec5fd8 100644
+--- a/crates/engine/tree/src/tree/canonical.rs
++++ b/crates/engine/tree/src/tree/canonical.rs
+@@ -181,10 +181,8 @@ where
+         let new_head_number = canonical_header.number();
+         let new_head_hash = canonical_header.hash();
+ 
+-        // Update tree state with the new canonical head
+-        self.state.tree_state.set_canonical_head(canonical_header.num_hash());
+-
+-        // Handle the state update based on whether this is an unwind scenario
++        // Handle the state update based on whether this is an unwind scenario. N42: the unwind sets
++        // the head itself, once every block it needs is loaded.
+         if new_head_number < current_head_number {
+             debug!(
+                 target: "engine::tree",
+@@ -203,6 +201,7 @@ where
+                 new_head_hash = ?new_head_hash,
+                 "Advancing latest block to canonical ancestor"
+             );
++            self.state.tree_state.set_canonical_head(canonical_header.num_hash());
+             self.handle_chain_advance_or_same_height(canonical_header)
+         }
+     }
+@@ -224,18 +223,19 @@ where
+ 
+         // Collect blocks that need to be removed from memory
+         let old_blocks =
+-            self.collect_blocks_for_canonical_unwind(new_head_number, current_head_number);
++            self.collect_blocks_for_canonical_unwind(new_head_number, current_head_number)?;
+ 
+         // Load and apply the canonical ancestor block
+         self.apply_canonical_ancestor_via_reorg(canonical_header, old_blocks)
+     }
+ 
+-    /// Collects blocks from memory that need to be removed during an unwind to a canonical block.
++    /// Collects blocks that need to be removed during an unwind to a canonical block. N42: those
++    /// that are only on disk too.
+     fn collect_blocks_for_canonical_unwind(
+         &self,
+         new_head_number: u64,
+         current_head_number: u64,
+-    ) -> Vec<ExecutedBlock<N>> {
++    ) -> ProviderResult<Vec<ExecutedBlock<N>>> {
+         let mut old_blocks =
+             Vec::with_capacity((current_head_number.saturating_sub(new_head_number)) as usize);
+ 
+@@ -248,6 +248,8 @@ where
+                     block_number = block_num,
+                     "Collected block for removal from in-memory state"
+                 );
++            } else if let Some(hash) = self.provider.block_hash(block_num)? {
++                old_blocks.push(self.canonical_block_by_hash(hash)?);
+             }
+         }
+ 
+@@ -258,7 +260,7 @@ where
+             );
+         }
+ 
+-        old_blocks
++        Ok(old_blocks)
+     }
+ 
+     /// Applies the canonical ancestor block via a reorg operation.
+@@ -273,10 +275,11 @@ where
+         // Load the canonical ancestor's block
+         let executed_block = self.canonical_block_by_hash(new_head_hash)?;
+         // Perform the reorg to properly handle the unwind, which also makes the canonical ancestor
+-        // the canonical head.
+-        self.canonical_in_memory_state_writer
+-            .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
+-        self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
++        // the canonical head. N42: as any other reorg, so that the pool and the subscribers learn
++        // which blocks are gone. The ancestor is in both chains, as it is announced again.
++        let mut old = vec![executed_block.clone()];
++        old.extend(old_blocks);
++        self.on_canonical_chain_update(NewCanonicalChain::Reorg { new: vec![executed_block], old });
+ 
+         debug!(
+             target: "engine::tree",
+diff --git a/crates/engine/tree/src/tree/forkchoice.rs b/crates/engine/tree/src/tree/forkchoice.rs
+index b26091e..8726032 100644
+--- a/crates/engine/tree/src/tree/forkchoice.rs
++++ b/crates/engine/tree/src/tree/forkchoice.rs
+@@ -239,13 +239,28 @@ where
+             // the canonical ancestor. This ensures that state providers and the transaction
+             // pool operate with the correct chain state after forkchoice update processing, and
+             // new payloads built on the reorg'd head will be added to the tree immediately.
+-            if always_trigger_payload_job && self.config.unwind_canonical_header() {
++            // N42: the switch works without `always_process_payload_attributes_on_canonical_head`,
++            // which lifts the finalized check above, and the safe and finalized blocks follow.
++            if self.config.unwind_canonical_header() {
+                 self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
++                self.finish_disk_reorg().map_err(ProviderError::other)?;
++                // The safe block is on the chain also if the update names none.
++                if self
++                    .canonical_in_memory_state()
++                    .get_safe_num_hash()
++                    .is_some_and(|safe| safe.number > canonical_header.number()) &&
++                    let Err(outcome) = self.update_safe_block(canonical_header.hash())
++                {
++                    return Ok(Some(TreeOutcome::new(outcome)));
++                }
++                if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
++                    return Ok(Some(TreeOutcome::new(outcome)));
++                }
+             }
+ 
+             // A canonical ancestor at or above the latest known finalized block can become the
+             // parent of the next block, e.g. when the CL wants to reorg out the current head.
+-            // The canonical chain remains untouched here; the block built on the ancestor
++            // Without the switch the canonical chain remains untouched here; the block built on the ancestor
+             // triggers the actual reorg once it is inserted via newPayload and FCU'd.
+             if let Some(attr) = attrs {
+                 debug!(target: "engine::tree", head = canonical_header.number(), "handling payload attributes for canonical head");
+diff --git a/crates/engine/tree/src/tree/persist.rs b/crates/engine/tree/src/tree/persist.rs
+index f4a0188..a4682b5 100644
+--- a/crates/engine/tree/src/tree/persist.rs
++++ b/crates/engine/tree/src/tree/persist.rs
+@@ -122,6 +122,21 @@ where
+         Ok(())
+     }
+ 
++    /// N42: waits until no block above the canonical chain is left on disk, so that a lookup by
++    /// number finds none once the head has moved back.
++    pub(super) fn finish_disk_reorg(&mut self) -> Result<(), AdvancePersistenceError> {
++        loop {
++            if let Some((rx, start_time, _)) = self.persistence_state.rx.take() {
++                let result = rx.recv().map_err(|_| AdvancePersistenceError::ChannelClosed)?;
++                self.on_persistence_complete(result, start_time)?;
++            } else if let Some(new_tip_num) = self.find_disk_reorg()? {
++                self.remove_blocks(new_tip_num);
++            } else {
++                return Ok(())
++            }
++        }
++    }
++
+     /// Persists all remaining blocks until none are left.
+     pub(super) fn persist_until_complete(&mut self) -> Result<(), AdvancePersistenceError> {
+         loop {
+diff --git a/crates/engine/tree/src/tree/sync.rs b/crates/engine/tree/src/tree/sync.rs
+index 0bcc647..36009dd 100644
+--- a/crates/engine/tree/src/tree/sync.rs
++++ b/crates/engine/tree/src/tree/sync.rs
+@@ -221,7 +221,11 @@ where
+             let current_head_num = self.state.tree_state.current_canonical_head.number;
+             let target_head_num = lowest_buffered.number();
+ 
+-            if let Some(distance) = self.distance_from_local_tip(current_head_num, target_head_num)
++            // N42: a buffered block on top of the current head leaves nothing to download; it is
++            // connected below. A download would find the head already executed, again and again.
++            if lowest_buffered.parent_hash() != self.state.tree_state.current_canonical_head.hash &&
++                let Some(distance) =
++                    self.distance_from_local_tip(current_head_num, target_head_num)
+             {
+                 // There are blocks between current head and FCU target, download them
+                 debug!(
+diff --git a/crates/engine/tree/src/tree/tests.rs b/crates/engine/tree/src/tree/tests.rs
+index 94ba4d1..410f596 100644
+--- a/crates/engine/tree/src/tree/tests.rs
++++ b/crates/engine/tree/src/tree/tests.rs
+@@ -2009,6 +2009,78 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
+     );
+ }
+ 
++/// N42: with `unwind_canonical_header` on Ethereum, the head, safe and finalized blocks follow the
++/// update, and a head below the finalized block is still refused.
++#[tokio::test]
++#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
++async fn test_fcu_unwinds_ethereum_down_to_the_finalized_block() {
++    let chain_spec = MAINNET.clone();
++    let mut test_harness = TestHarness::new(chain_spec.clone());
++    test_harness.tree.config = test_harness.tree.config.clone().with_unwind_canonical_header(true);
++    let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
++    let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..6).collect();
++    test_harness = test_harness.with_blocks(blocks.clone());
++    let hash = |number: usize| blocks[number - 1].recovered_block().hash();
++    let mut notifications = test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
++    let mut update = async |head, safe, finalized| {
++        let state = ForkchoiceState {
++            head_block_hash: hash(head),
++            safe_block_hash: if safe == 0 { B256::ZERO } else { hash(safe) },
++            finalized_block_hash: hash(finalized),
++        };
++        let outcome = test_harness.tree.on_forkchoice_updated(state, None).unwrap().outcome.await;
++        let state = test_harness.tree.canonical_in_memory_state();
++        let seen = [
++            Some(state.get_canonical_head().hash()),
++            state.get_safe_num_hash().map(|block| block.hash),
++            state.get_finalized_num_hash().map(|block| block.hash),
++        ];
++        (outcome, seen.map(Option::unwrap))
++    };
++
++    let (outcome, seen) = update(5, 4, 2).await;
++    assert!(outcome.unwrap().payload_status.is_valid());
++    assert_eq!(seen, [hash(5), hash(4), hash(2)]);
++    assert!(notifications.try_recv().is_err());
++
++    // An update without a safe block leaves none above the head.
++    let (outcome, seen) = update(3, 0, 2).await;
++    assert!(outcome.unwrap().payload_status.is_valid());
++    assert_eq!(seen, [hash(3), hash(3), hash(2)]);
++    assert_matches!(notifications.try_recv(), Ok(reth_chain_state::CanonStateNotification::Reorg { old, new }) => {
++        assert_eq!(old.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(3), hash(4), hash(5)]);
++        assert_eq!(new.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(3)]);
++    });
++
++    // The blocks that went are still known.
++    let (outcome, seen) = update(5, 4, 2).await;
++    assert!(outcome.unwrap().payload_status.is_valid());
++    assert_eq!(seen, [hash(5), hash(4), hash(2)]);
++    let (outcome, seen) = update(3, 3, 2).await;
++    assert!(outcome.unwrap().payload_status.is_valid());
++    assert_eq!(seen, [hash(3), hash(3), hash(2)]);
++
++    let (outcome, seen) = update(1, 1, 1).await;
++    assert_matches!(
++        outcome,
++        Err(BeaconForkChoiceUpdateError::ForkchoiceUpdateError(ForkchoiceUpdateError::TooDeepReorg))
++    );
++    assert_eq!(seen, [hash(3), hash(3), hash(2)]);
++}
++
++/// N42: an unwind that can't load a block it needs leaves the head where it was.
++#[test]
++#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
++fn test_failed_unwind_keeps_the_head() {
++    let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
++    let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
++    let head = test_harness.tree.state.tree_state.canonical_block_hash();
++    let unknown = SealedHeader::seal_slow(alloy_consensus::Header { number: 1, ..Default::default() });
++    assert!(test_harness.tree.update_latest_block_to_canonical_ancestor(&unknown).is_err());
++    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), head);
++    assert_eq!(test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(), head);
++}
++
+ #[tokio::test]
+ #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+ async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
+@@ -3634,6 +3706,30 @@ async fn assert_post_backfill_recheck_uses_threshold(
+     }
+ }
+ 
++/// A backfill that ends right below a buffered block executes it, which the harness's EVM answers
++/// with a panic, and downloads nothing.
++#[test]
++#[should_panic(expected = "NoopEvmConfig should never be called")]
++fn test_on_backfill_sync_finished_connects_buffered_child() {
++    let mut test_harness = TestHarness::new(MAINNET.clone());
++    let tip = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
++    let tip = tip.recovered_block().clone_sealed_block();
++    let child = test_harness.block_builder.generate_random_block(tip.number() + 1, tip.hash());
++    test_harness.tree.state.buffer.insert_block(child.clone().into());
++    test_harness.tree.state.forkchoice_state_tracker.set_latest(
++        ForkchoiceState {
++            head_block_hash: child.hash(),
++            safe_block_hash: tip.hash(),
++            finalized_block_hash: tip.hash(),
++        },
++        ForkchoiceStatus::Syncing,
++    );
++    let block_number = tip.number();
++    test_harness.provider.add_block(tip.hash(), tip.into_block());
++    test_harness.provider.enable_database_provider();
++    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
++}
++
+ #[tokio::test]
+ #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+ async fn test_on_backfill_sync_finished_opstack_retriggers_backfill_to_buffered_head() {

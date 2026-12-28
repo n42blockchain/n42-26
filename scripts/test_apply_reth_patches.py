@@ -35,6 +35,8 @@ PATCH_NAMES = (
     "reth-blockhash-unknown-is-error",
     "reth-missing-bytecode-is-error",
     "reth-static-file-unfinished",
+    "reth-ethereum-head-moves-back",
+    "reth-rpc-cache-canonical-transaction",
 )
 
 

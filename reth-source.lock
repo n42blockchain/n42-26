@@ -3,8 +3,8 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "81d9348e46affd0bc359b5ea5e49e6750fc72dd5",
-  "patch_set_sha256": "a2a4403405079a58d8a6df3a2589f3dcd345bd3005e8e24b0e48072e4a665089",
+  "adapted_commit": "21044b872ed784df7bcdaab3547f5cc1c2a14786",
+  "patch_set_sha256": "1983626dea86739eec48de330c9c7e8080c3a42488aabfb85c969129a9e9d150",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -105,6 +105,14 @@
     {
       "name": "reth-static-file-unfinished",
       "commit": "81d9348e46affd0bc359b5ea5e49e6750fc72dd5"
+    },
+    {
+      "name": "reth-ethereum-head-moves-back",
+      "commit": "a729651cfa87e119a1f511d4ab58f1f89a4c32cf"
+    },
+    {
+      "name": "reth-rpc-cache-canonical-transaction",
+      "commit": "21044b872ed784df7bcdaab3547f5cc1c2a14786"
     }
   ],
   "workspace_dependency_versions": {

@@ -24,12 +24,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Reth 稳定版基线
 
 当前基线为官方 **v2.12.1**，上游 commit
-`749867fecaafa39bdc1b176976df0cee2c8f8f37` 加二十五个 N42 补丁（按 `reth-source.lock` 顺序，
-补丁集 sha256 `a2a4403405079a58d8a6df3a2589f3dcd345bd3005e8e24b0e48072e4a665089`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
+`749867fecaafa39bdc1b176976df0cee2c8f8f37` 加二十七个 N42 补丁（按 `reth-source.lock` 顺序，
+补丁集 sha256 `1983626dea86739eec48de330c9c7e8080c3a42488aabfb85c969129a9e9d150`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
 [`reth-source.lock`](reth-source.lock) 为准；CI 检出官方源并应用 `patches/reth-*.patch`。
 
 本机原 `../reth` 是包含未提交改动的旧 checkout，不可直接作为当前构建源或覆盖修改。
-已适配源位于 `.artifacts/reth-2121/reth`（每个补丁一个本地提交）。在 `.artifacts/reth-2121/` 下建 n42-26 的
+已适配源位于 `.artifacts/reth-2121-eth/reth`（每个补丁一个本地提交）。在 `.artifacts/reth-2121-eth/` 下建 n42-26 的
 git worktree，其 `../reth` 即解析到适配源，无需改写 Cargo.toml。`.artifacts/pin-mx7702b/reth` 是 v2.11.0 加二十二个补丁的源，
 只供 pin 675a9448 使用，保持不动。
 用 `bash scripts/check-reth-source.sh <reth-source>` 验证源码：它核对补丁集 sha256 并打印补丁数与哈希。
