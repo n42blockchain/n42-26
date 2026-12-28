@@ -17,7 +17,7 @@ use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, Hardforks};
 use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
 use reth_node_api::{FullNodeComponents, NodeAddOns};
 use reth_node_builder::{
-    Node, NodeAdapter,
+    Node, NodeAdapter, PayloadBuilderConfig,
     components::{BasicPayloadServiceBuilder, ComponentsBuilder},
     node::{FullNodeTypes, NodeTypes},
     rpc::{
@@ -27,6 +27,10 @@ use reth_node_builder::{
     },
 };
 use reth_provider::EthStorage;
+use reth_rpc::TestingApi;
+use reth_rpc_api::servers::TestingApiServer;
+use reth_rpc_builder::RethRpcModule;
+use reth_rpc_eth_api::helpers::config::{EthConfigApiServer, EthConfigHandler};
 use reth_rpc_eth_types::{EthApiError, error::FromEvmError};
 use std::sync::Arc;
 
@@ -204,7 +208,30 @@ where
         self,
         ctx: reth_node_api::AddOnsContext<'_, N>,
     ) -> eyre::Result<Self::Handle> {
-        self.inner.launch_add_ons(ctx).await
+        let chain = &ctx.config.chain;
+        if n42_chainspec::native::is_n42_native(chain.genesis()) {
+            return self.inner.launch_add_ons(ctx).await;
+        }
+        // An Ethereum chain also has `eth_config` and, where the operator names
+        // the module, `testing_*`, as reth's Ethereum node does.
+        let eth_config =
+            EthConfigHandler::new(ctx.node.provider().clone(), ctx.node.evm_config().clone());
+        let gas_limit = ctx.config.builder.gas_limit_for(chain.chain());
+        let engine = ctx.beacon_engine_handle.clone();
+        self.inner
+            .launch_add_ons_with(ctx, move |container| {
+                let testing = TestingApi::new(
+                    container.registry.eth_api().clone(),
+                    container.registry.evm_config().clone(),
+                    gas_limit,
+                    engine,
+                );
+                let modules = container.modules;
+                modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
+                modules.merge_if_module_configured(RethRpcModule::Testing, testing.into_rpc())?;
+                Ok(())
+            })
+            .await
     }
 }
 

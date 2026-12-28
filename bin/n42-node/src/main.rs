@@ -2343,12 +2343,18 @@ fn main() {
     // slots, so its resident share grows with every distinct account and slot
     // the chain executes; 1 GiB bounds it (`--engine.cross-block-cache-size`
     // still overrides).
-    let engine_defaults = DefaultEngineValues::default()
-        .with_persistence_threshold(0)
-        .with_num_state_masking_blocks(0)
-        .with_memory_block_buffer_target(0)
-        .with_state_root_fallback(true)
-        .with_cross_block_cache_size(N42_CROSS_BLOCK_CACHE_MIB);
+    let engine_defaults = if env_bool("N42_ETHEREUM_EL") {
+        // reth's own values, but the head moves back when a forkchoice update
+        // names an older block of the chain, as the execution APIs ask.
+        DefaultEngineValues::default().with_allow_unwind_canonical_header(true)
+    } else {
+        DefaultEngineValues::default()
+            .with_persistence_threshold(0)
+            .with_num_state_masking_blocks(0)
+            .with_memory_block_buffer_target(0)
+            .with_state_root_fallback(true)
+            .with_cross_block_cache_size(N42_CROSS_BLOCK_CACHE_MIB)
+    };
     if let Err(error) = engine_defaults.try_init() {
         warn!(
             target: "n42::cli",
@@ -2562,7 +2568,28 @@ fn main() {
         }
         _ => Ok(StoredChain::default()),
     };
-    let ended = cli.run(async move |mut builder, _| {
+    // The subcommands read and write the same types as the node.
+    let components = |spec: Arc<ChainSpec>| {
+        (
+            n42_execution::N42EvmConfig::new(spec.clone()),
+            Arc::new(n42_consensus::N42Consensus::new(spec)),
+        )
+    };
+    let ended = cli.run_with_components::<N42Node>(components, async move |mut builder, _| {
+        let native = n42_chainspec::native::is_n42_native(&builder.config().chain.genesis);
+        if native && builder.config().engine.allow_unwind_canonical_header {
+            eyre::bail!("the head of an N42 chain is not moved back: remove --engine.allow-unwind-canonical-header and N42_ETHEREUM_EL");
+        }
+        // The execution layer alone, for an Ethereum chain: a consensus client
+        // drives it over the Engine API, and no consensus of ours starts.
+        if env_bool("N42_ETHEREUM_EL") {
+            let unused = SharedConsensusState::new(n42_consensus::ValidatorSet::new(&[], 0));
+            let handle = builder.node(N42Node::new(Arc::new(unused))).launch().await?;
+            return tokio::select! {
+                end = handle.wait_for_node_exit() => end,
+                () = guard.stopped() => Ok(()),
+            };
+        }
         // Beside the rest of the start; it is waited for before the node may vote.
         let kzg_tables = std::thread::spawn(|| {
             let started = std::time::Instant::now();
@@ -7649,7 +7676,7 @@ mod am50_start_guard_tests {
             .expect("wired");
         for later in [
             "header_window::check_datadir_at(",
-            "cli.run(",
+            "cli.run_with_components::<N42Node>(",
             "dir_lock::hold_for_process_life(",
         ] {
             assert!(refused < body.find(later).expect(later), "{later}");
@@ -7680,7 +7707,7 @@ mod am50_start_guard_tests {
             "disk_guard.check_start()",
             "cp1_import::refuse_unfinished_import(",
             "header_window::check_datadir_at(",
-            "cli.run(",
+            "cli.run_with_components::<N42Node>(",
             "dir_lock::hold_for_process_life(",
             "guard.start(&data_dir)?",
             "persistence::record_started(",
