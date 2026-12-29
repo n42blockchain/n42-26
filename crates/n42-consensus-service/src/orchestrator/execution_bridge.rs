@@ -317,16 +317,10 @@ pub fn gov5_copy_off_enabled() -> bool {
 /// [`gov5_copy_off_refusal_with`] for the rule.
 pub fn gov5_copy_off_refusal(profile1_node: bool, my_index: usize) -> Option<String> {
     let var = |name: &str| std::env::var(name).ok();
-    let frame_refs = var("N42_FRAME_REF_BLOCKS");
     gov5_copy_off_refusal_with(
         var("N42_GOV5_COPY_OFF").as_deref(),
         var("N42_BENCH_UNSAFE").as_deref(),
-        // The whole block pushed to a named number of voters carries it too.
-        if block_direct_only_enabled() && block_direct_fanout() != usize::MAX {
-            Some("1")
-        } else {
-            frame_refs.as_deref()
-        },
+        var("N42_FRAME_REF_BLOCKS").as_deref(),
         var("N42_E1_OWNER_INDEX").as_deref(),
         var("N42_EL_OWNER_RPC").is_some(),
         profile1_node,
@@ -358,7 +352,7 @@ pub fn gov5_copy_off_refusal_with(
         return refuse("the genesis is Profile 1");
     }
     if frame_ref_blocks != Some("1") {
-        return refuse("frame-reference blocks are off (N42_FRAME_REF_BLOCKS=1) and no direct push is set (N42_BLOCK_DIRECT_ONLY=1 with N42_BLOCK_DIRECT_FANOUT)");
+        return refuse("frame-reference blocks are off (N42_FRAME_REF_BLOCKS=1)");
     }
     let Some(owner) = e1_owner_index.and_then(|value| value.parse::<usize>().ok()) else {
         return refuse("the E=1 owner is not declared (N42_E1_OWNER_INDEX=<validator index>)");
@@ -3042,7 +3036,10 @@ pub(super) async fn handle_built_payload(
 
     // Frame references are only sent where a full copy of the block also
     // travels (the Gov5 body): a follower missing a frame falls back to it.
-    let send_frame_refs = h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled();
+    // With a direct push to a named number of voters the block goes whole.
+    let push_whole = block_direct_only_enabled() && block_direct_fanout() != usize::MAX;
+    let send_frame_refs =
+        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled() && !push_whole;
     let body_ahead = send_frame_refs
         && !e1_header_vote_enabled()
         && profile1_seal.is_none()
