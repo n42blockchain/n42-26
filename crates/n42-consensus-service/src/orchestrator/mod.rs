@@ -16423,6 +16423,9 @@ mod tests {
     /// Liveness F1: a sibling staged at the height of a missing parent.
     mod catchup_sibling;
 
+    /// Copies of one proposal with different justifies reach the engine.
+    mod proposal_justify_copies;
+
     /// A block this node could not execute because it does not hold a hash
     /// BLOCKHASH asked for: no verdict, no vote, no halt, imported later.
     mod blockhash;
