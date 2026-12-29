@@ -88,3 +88,16 @@ and `expectedTransferLogs`), every case's `postState` (existence, balance, nonce
 | --- | --- |
 | `5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f` | `V10b/eip7708_edge_cases.json` |
 | `6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37` | `V10b/README.md` |
+
+V12 (AM51: `amsterdamTime` and `osakaTime` later than genesis) and the signed chains over those times copied unchanged on
+2026-12-29 from gov5 7953657f. `README-chains.md` is the chains' own README. `osaka_time.json` is not copied: it runs
+blocks before `osakaTime`, which this node refuses. Checked by `crates/n42-node/tests/profile1_vectors.rs` (`v12_*`,
+SHA-256 asserted on the vectors).
+
+| SHA-256 | File |
+| --- | --- |
+| `9f9741d799f62bc2868e368ecbf2ff1f408509009fc2ba848c6376d8adaa3c17` | `V12/amsterdam_time.json` |
+| `107e427465ea6251f9a2ac0a3f1df190bc0b1aad13b68c3ac8122be8230cf73f` | `V12/fork_chain_s.json` |
+| `479e6355f6cd9294d4ad4a87fee01873a5530d0047ee06aefe9594d488159dc8` | `V12/fork_chain_t.json` |
+| `18d20551c09637b264e77943e6e90fef76ee52ae9bbf4dc897495b63cc3069bc` | `V12/README-chains.md` |
+| `713737a78caffe9baa64bfe8233dbd8fbecc4ba1285650ce2165e3a02e63e948` | `V12/README.md` |

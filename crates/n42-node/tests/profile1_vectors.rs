@@ -1666,6 +1666,16 @@ struct V11Run {
 /// Runs V11's blocks on the genesis QMDB tree, alloc storage included (A7).
 fn run_v11() -> V11Run {
     let (vector, spec, config) = v11();
+    run_v11_format("V11", &vector, &spec, &config)
+}
+
+/// Runs the blocks of a vector in V11's format (V11, V12).
+fn run_v11_format(
+    label: &str,
+    vector: &Value,
+    spec: &Arc<ChainSpec>,
+    config: &Profile1Config,
+) -> V11Run {
     let evm = N42EvmConfig::new(spec.clone());
     let mut differences = Vec::new();
     let mut pre_states = Vec::new();
@@ -1677,7 +1687,7 @@ fn run_v11() -> V11Run {
     }
     let fixed = v11_fixed_expectations();
 
-    let mut db = genesis_state(&spec);
+    let mut db = genesis_state(spec);
     for case in vector["blocks"].as_array().expect("blocks") {
         pre_states.push(db.clone());
         let name = case["case"].as_str().expect("case");
@@ -1686,7 +1696,8 @@ fn run_v11() -> V11Run {
             .iter()
             .map(|tx| decode(&hex(&tx["raw"])).expect("a V11 transaction decodes"))
             .collect();
-        let block = block_of(&config, &v11_header_fields(&case["header"]), decoded).expect("a V11 block");
+        let block =
+            block_of(config, &v11_header_fields(&case["header"]), decoded).expect("a V11 block");
         let env_key =
             n42_execution::restored_slots_env_key(&evm.evm_env(block.header()).expect("env").block);
         let output = match BasicBlockExecutor::new(evm.clone(), db.clone()).execute(&block) {
@@ -1700,7 +1711,7 @@ fn run_v11() -> V11Run {
             .map(|restored| restored.as_ref().clone())
             .unwrap_or_default();
         let operations =
-            gov5_block_operations(&output.state, &restored, &spec, block.header().timestamp);
+            gov5_block_operations(&output.state, &restored, spec, block.header().timestamp);
         let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
         apply(&mut db, &output.state);
         let receipts = &output.result.receipts;
@@ -1786,7 +1797,7 @@ fn run_v11() -> V11Run {
         }
         if block_differences.is_empty() {
             println!(
-                "V11 {name}: equal ({} txs, receiptsRoot {receipts_root}, qmdbStateRoot {root}, requestsHash {})",
+                "{label} {name}: equal ({} txs, receiptsRoot {receipts_root}, qmdbStateRoot {root}, requestsHash {})",
                 txs.len(),
                 requests.requests_hash()
             );
@@ -2057,4 +2068,267 @@ fn review_probe_a_touched_genesis_empty_account() {
             == block.theirs,
         block.our_root == block.their_root
     );
+}
+
+// -------------------------------------------------------------------- V12 --
+//
+// gov5's V12 (AM51: `amsterdamTime` later than genesis) and its signed chain
+// over that time (`testdata/profile1/gov5/V12`, byte-exact copies of gov5
+// 7953657f). `osaka_time.json` runs blocks before `osakaTime`, which this
+// node refuses, so it is not copied.
+
+fn v12(file: &str, sha: &str) -> Value {
+    use sha2::Digest;
+    let raw =
+        std::fs::read(testdata().join("V12").join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+    assert_eq!(
+        alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
+        sha,
+        "{file}"
+    );
+    serde_json::from_slice(&raw).expect("json")
+}
+
+/// The stateless gas rules of the vote check on `tx` in a block of `header`.
+fn vote_gas_rules(spec: &ChainSpec, header: &Header, txs: &[N42TxEnvelope]) -> Result<(), String> {
+    use n42_consensus_service::deferred_check::{PlanHeader, deferred_tx_plan, plan_tx};
+    let txs: Vec<_> = txs
+        .iter()
+        .map(|tx| Ok(plan_tx(tx, tx.try_recover().map_err(|e| e.to_string()))))
+        .collect();
+    let header = PlanHeader {
+        number: header.number,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee_per_gas,
+        chain_id: spec.chain.id(),
+        pq_limit: 0,
+        amsterdam: header.timestamp >= spec.genesis.config.amsterdam_time.expect("amsterdamTime"),
+    };
+    deferred_tx_plan(header, &txs)
+        .map(|_| ())
+        .map_err(|refusal| refusal.to_string())
+}
+
+#[test]
+fn v12_amsterdam_time_equals_gov5() {
+    let vector = v12(
+        "amsterdam_time.json",
+        "9f9741d799f62bc2868e368ecbf2ff1f408509009fc2ba848c6376d8adaa3c17",
+    );
+    let _ = v10();
+    let mut genesis = self::vector("V10/standard_genesis.json");
+    for (key, value) in vector["configChanges"].as_object().expect("configChanges") {
+        genesis["config"][key] = value.clone();
+    }
+    let (spec, config) = chain_on(genesis, &v5_builder_alloc(&vector));
+    let blocks = vector["blocks"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(
+        spec.genesis_hash(),
+        b256(&blocks[0]["header"]["parentHash"])
+    );
+    let run = run_v11_format("V12", &vector, &spec, &config);
+    assert!(run.differences.is_empty(), "{}", run.differences.join("\n"));
+
+    let evm = N42EvmConfig::new(spec.clone());
+    for block in blocks {
+        let txs: Vec<_> = block["transactions"]
+            .as_array()
+            .expect("transactions")
+            .iter()
+            .map(|tx| decode(&hex(&tx["raw"])).expect("decodes"))
+            .collect();
+        assert_eq!(
+            vote_gas_rules(&spec, &header(&v11_header_fields(&block["header"])), &txs),
+            Ok(())
+        );
+    }
+    let refusals = vector["refusals"].as_array().expect("refusals");
+    assert_eq!(refusals.len(), 12);
+    for refusal in refusals {
+        let number = u64_of(&refusal["block"]) as usize;
+        let what = format!("{} in block {number}", refusal["case"]);
+        let fields = v11_header_fields(&blocks[number - 1]["header"]);
+        assert_eq!(fields["timestamp"], refusal["timestamp"]);
+        let tx = decode(&hex(&refusal["raw"])).expect("a refusal decodes");
+        let vote = vote_gas_rules(&spec, &header(&fields), std::slice::from_ref(&tx));
+        let state = run.pre_states.get(number).unwrap_or(&run.last).clone();
+        let block = block_of(&config, &fields, vec![tx]).expect("a block");
+        let import = BasicBlockExecutor::new(evm.clone(), state)
+            .execute(&block)
+            .map(|_| ());
+        println!(
+            "V12 refusal {what}: vote {vote:?}; import {import:?}; gov5 {}",
+            refusal["gov5Error"]
+        );
+        assert!(vote.is_err(), "{what}: the vote check takes it");
+        assert!(import.is_err(), "{what}: the import takes it");
+    }
+}
+
+/// The signed chain over `amsterdamTime`: every block through the wire
+/// decoder, the header gate (seal, leader, CommitQC, grid), the vote check's
+/// gas rules and the execution; its fields are gov5's and the ones its child
+/// carries.
+#[test]
+fn v12_signed_chain_over_amsterdam_time_equals_gov5() {
+    let vector = v12(
+        "fork_chain_t.json",
+        "479e6355f6cd9294d4ad4a87fee01873a5530d0047ee06aefe9594d488159dc8",
+    );
+    let (spec, config, genesis_header) =
+        profile1_chain_spec(&vector["genesis"]).expect("the genesis");
+    assert_eq!(genesis_header.hash(), b256(&vector["genesisHash"]));
+    let mut gate =
+        n42_consensus_service::profile1_header::Profile1ImportGate::new(&config, genesis_header)
+            .expect("the gate");
+    let spec = Arc::new(spec);
+    let evm = N42EvmConfig::new(spec.clone());
+    let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
+    let mut db = genesis_state(&spec);
+    let mut parent: Option<n42_consensus::ExecutedFields> = None;
+    let blocks = vector["blocks"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 12);
+    for row in blocks {
+        let number = u64_of(&row["number"]);
+        let block =
+            n42_network::decode_profile1_block_rlp(&hex(&row["rlp"])).expect("the wire block");
+        assert_eq!(block.block_hash, b256(&row["hash"]), "block {number}: hash");
+        assert_eq!(
+            (block.header.number, block.header.timestamp),
+            (number, u64_of(&row["timestamp"]))
+        );
+        let header = n42_chainspec::profile1::Profile1Header {
+            header: block.header.clone(),
+            mobile_registry_root: block.mobile_registry_root.expect("Profile 1"),
+        };
+        assert_eq!(
+            gate.admit(header).expect("the header gate"),
+            block.block_hash
+        );
+        if let Some(parent) = &parent {
+            assert_eq!(
+                &n42_consensus::ExecutedFields::carried_by(&block.header),
+                parent,
+                "block {number}: carried"
+            );
+        }
+        assert_eq!(
+            vote_gas_rules(&spec, &block.header, &block.transactions),
+            Ok(()),
+            "block {number}"
+        );
+
+        let timestamp = block.header.timestamp;
+        let senders = block
+            .transactions
+            .iter()
+            .map(|tx| tx.try_recover().expect("a sender"))
+            .collect();
+        let withdrawals =
+            n42_consensus::gov5_rewards_to_withdrawals(&block.rewards).expect("rewards");
+        let body = BlockBody {
+            transactions: block.transactions,
+            ommers: Vec::new(),
+            withdrawals: Some(withdrawals.into()),
+        };
+        let recovered = RecoveredBlock::new_unhashed(
+            Block {
+                header: block.header,
+                body,
+            },
+            senders,
+        );
+        let env_key = n42_execution::restored_slots_env_key(
+            &evm.evm_env(recovered.header()).expect("env").block,
+        );
+        let output = BasicBlockExecutor::new(evm.clone(), db.clone())
+            .execute(&recovered)
+            .unwrap_or_else(|e| panic!("block {number}: {e}"));
+        let restored =
+            restored_slots_for(gov5_restored_slots_key(recovered.sealed_block(), env_key))
+                .map(|restored| restored.as_ref().clone())
+                .unwrap_or_default();
+        let operations = gov5_block_operations(&output.state, &restored, &spec, timestamp);
+        apply(&mut db, &output.state);
+        let receipts = &output.result.receipts;
+        let rows = row["transactions"].as_array().expect("transactions");
+        assert_eq!(receipts.len(), rows.len(), "block {number}");
+        let mut previous = 0;
+        for (receipt, row) in receipts.iter().zip(rows) {
+            let ours = (
+                u64::from(receipt.success),
+                receipt.cumulative_gas_used - previous,
+                receipt.logs.len() as u64,
+            );
+            previous = receipt.cumulative_gas_used;
+            let theirs = (
+                u64_of(&row["status"]),
+                u64_of(&row["gasUsed"]),
+                u64_of(&row["logs"]),
+            );
+            assert_eq!(ours, theirs, "block {number}: {}", row["name"]);
+        }
+        let fields = n42_consensus::ExecutedFields {
+            state_root: B256::from(
+                tree.apply_sorted_ops(operations)
+                    .expect("the block applies"),
+            ),
+            receipts_root: n42_consensus::gov5_native_receipts_root(receipts),
+            logs_bloom: alloy_primitives::logs_bloom(
+                receipts.iter().flat_map(|receipt| &receipt.logs),
+            ),
+            gas_used: output.result.gas_used,
+            requests_hash: output.result.requests.requests_hash(),
+        };
+        assert_eq!(
+            fields.state_root,
+            b256(&row["stateRootAfter"]),
+            "block {number}: stateRootAfter"
+        );
+        assert_eq!(
+            fields.receipts_root,
+            b256(&row["receiptsRoot"]),
+            "block {number}: receiptsRoot"
+        );
+        assert_eq!(
+            fields.gas_used,
+            u64_of(&row["gasUsed"]),
+            "block {number}: gasUsed"
+        );
+        parent = Some(fields);
+    }
+}
+
+/// `osakaTime` later than genesis: the genesis is taken, a block before that
+/// time is refused, one at it isn't for its time.
+#[test]
+fn v12_a_chain_with_a_later_osaka_time() {
+    use reth_consensus::HeaderValidator;
+    let vector = v12(
+        "fork_chain_s.json",
+        "107e427465ea6251f9a2ac0a3f1df190bc0b1aad13b68c3ac8122be8230cf73f",
+    );
+    let (spec, _, genesis_header) = profile1_chain_spec(&vector["genesis"]).expect("the genesis");
+    assert_eq!(genesis_header.hash(), b256(&vector["genesisHash"]));
+    let consensus = n42_consensus::N42Consensus::new(Arc::new(spec))
+        .with_header_profile(n42_consensus::N42HeaderProfile::Gov5H2);
+    for (row, before) in vector["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .zip([true, true, true, false])
+    {
+        let block =
+            n42_network::decode_profile1_block_rlp(&hex(&row["rlp"])).expect("the wire block");
+        assert_eq!(block.block_hash, b256(&row["hash"]));
+        let header = reth_primitives_traits::SealedHeader::new(block.header, block.block_hash);
+        let verdict = consensus
+            .validate_header(&header)
+            .map_err(|e| e.to_string());
+        assert_eq!(verdict.is_err(), before, "{verdict:?}");
+        if let Err(error) = verdict {
+            assert!(error.contains("is before config.osakaTime"), "{error}");
+        }
+    }
 }
