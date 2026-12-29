@@ -3,8 +3,9 @@
 //!
 //! One node on the machine (the owner) builds and executes; the other keys
 //! of the same operator run with `N42_EL_OWNER_RPC=127.0.0.1:<owner http
-//! port>` and do not execute. Such a key reports a block as valid once the
-//! owner's chain holds it, and never builds: until payload building is
+//! port>` and do not execute. Such a key reports a block as valid once its
+//! body is the one the block's header commits to and the owner's chain holds
+//! the block, and never builds: until payload building is
 //! routed to the owner, leadership has to stay with the owner's key.
 //!
 //! Scope: keys of one operator on one machine. A key configured this way
@@ -104,6 +105,35 @@ impl DelegatedExecutionLayer {
     }
 }
 
+/// What is wrong with `payload` against its block's native header (filed under
+/// the hash of its own bytes): the parent, the number, or the transactions.
+/// An error if this node has no such header.
+fn body_fault(payload: &ExecutionData) -> Result<Option<String>, ElError> {
+    let hash = payload.block_hash();
+    let header = n42_consensus::remembered_gov5_native_header(&hash)
+        .ok_or_else(|| {
+            ElError(format!(
+                "the body of {hash} has no native header to check it"
+            ))
+        })?
+        .header;
+    if (payload.parent_hash(), payload.block_number()) != (header.parent_hash, header.number) {
+        return Ok(Some(
+            "the payload's parent or number is not the header's".into(),
+        ));
+    }
+    let started = std::time::Instant::now();
+    let root = alloy_consensus::proofs::ordered_trie_root_encoded(payload.payload.transactions());
+    metrics::histogram!("n42_delegated_el_body_check_ms")
+        .record(started.elapsed().as_secs_f64() * 1000.0);
+    Ok((root != header.transactions_root).then(|| {
+        format!(
+            "the body's transactions root is {root}, the header's is {}",
+            header.transactions_root
+        )
+    }))
+}
+
 /// RB-1: the header in an `eth_getHeaderByHash` answer, accepted only when it
 /// hashes to `hash`. The hash is recomputed from the header fields; the
 /// answer's own `hash` field is ignored. `Ok(None)` for a `null` result.
@@ -135,14 +165,27 @@ impl ExecutionLayer for DelegatedExecutionLayer {
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError> {
         let hash = payload.block_hash();
         let started = std::time::Instant::now();
-        // The block's transaction hashes, derived while the owner is asked.
+        // The body is checked, and the block's transaction hashes derived,
+        // while the owner is asked.
+        let payload = std::sync::Arc::new(payload);
         let imported = self.committed.is_some().then(|| {
+            let payload = payload.clone();
             tokio::task::spawn_blocking(move || {
                 super::committed_frames::ImportedBlock::of(&payload)
             })
         });
+        let mut checked = Some(tokio::task::spawn_blocking(move || body_fault(&payload)));
         loop {
             if self.owner_holds(hash).await? {
+                if let Some(checked) = checked.take()
+                    && let Some(validation_error) = checked
+                        .await
+                        .map_err(|error| ElError(format!("body check: {error}")))??
+                {
+                    return Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+                        validation_error,
+                    }));
+                }
                 metrics::histogram!("n42_delegated_el_wait_ms")
                     .record(started.elapsed().as_secs_f64() * 1000.0);
                 if let (Some(committed), Some(imported)) = (&self.committed, imported)
@@ -302,5 +345,111 @@ mod owner_header_tests {
     fn a_null_result_means_not_held_yet() {
         let answer = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
         assert_eq!(header_from_answer(B256::ZERO, answer).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use alloy_consensus::{
+        Block, BlockBody, Header, TxEnvelope, proofs::calculate_transaction_root,
+    };
+    use alloy_rpc_types_engine::ExecutionPayload;
+
+    /// The payload of a block with `transactions` whose header commits to
+    /// `committed`, and the block's hash.
+    fn payload(
+        transactions: &[TxEnvelope],
+        committed: &[TxEnvelope],
+        number: u64,
+    ) -> ExecutionData {
+        let header = Header {
+            number,
+            parent_hash: B256::repeat_byte(0x11),
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            transactions_root: calculate_transaction_root(committed),
+            ..Default::default()
+        };
+        let native = n42_consensus::Gov5NativeHeader {
+            header: header.clone(),
+            mobile_registry_root: None,
+        };
+        let hash = n42_consensus::remember_gov5_native_header(&native.encode());
+        let body = BlockBody {
+            transactions: transactions.to_vec(),
+            ommers: Vec::new(),
+            withdrawals: Some(Vec::new().into()),
+        };
+        let (payload, sidecar) =
+            ExecutionPayload::from_block_unchecked(hash, &Block { header, body });
+        ExecutionData::new(payload, sidecar)
+    }
+
+    fn transactions(count: u64) -> Vec<TxEnvelope> {
+        use alloy_consensus::{SignableTransaction, TxLegacy};
+        (0..count)
+            .map(|nonce| {
+                TxLegacy {
+                    nonce,
+                    ..Default::default()
+                }
+                .into_signed(alloy_primitives::Signature::test_signature())
+                .into()
+            })
+            .collect()
+    }
+
+    /// An owner that holds every block.
+    async fn layer() -> (DelegatedExecutionLayer, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let owner = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+                    )
+                    .await;
+            }
+        });
+        (
+            DelegatedExecutionLayer {
+                owner,
+                wait: Duration::from_secs(5),
+                committed: None,
+            },
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn only_the_body_the_header_commits_to_is_valid() {
+        let (layer, owner) = layer().await;
+        let txs = transactions(3);
+        let status = layer.new_payload(payload(&txs, &txs, 5)).await.unwrap();
+        assert!(status.is_valid(), "{status:?}");
+        for body in [&txs[..2], &[]] {
+            let status = layer.new_payload(payload(body, &txs, 6)).await.unwrap();
+            assert!(status.is_invalid(), "{status:?}");
+        }
+        let mut other = payload(&txs, &txs, 7);
+        other.payload.as_v1_mut().parent_hash = B256::repeat_byte(0x12);
+        assert!(layer.new_payload(other).await.unwrap().is_invalid());
+        owner.abort();
+    }
+
+    #[tokio::test]
+    async fn a_block_without_a_known_header_is_not_valid() {
+        let (layer, owner) = layer().await;
+        let mut unknown = payload(&[], &[], 8);
+        unknown.payload.as_v1_mut().block_hash = B256::repeat_byte(0x33);
+        assert!(layer.new_payload(unknown).await.is_err());
+        owner.abort();
     }
 }
