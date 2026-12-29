@@ -371,7 +371,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn count_verification() {
+pub(super) fn count_verification() {
     VERIFICATIONS.with(|count| count.set(count.get() + 1));
 }
 
@@ -12930,6 +12930,176 @@ mod tests {
                 "p1={p1}"
             );
         }
+    }
+
+    /// The QC of `view` on `block_hash` signed by exactly `signers`.
+    fn swapj_qc_by(
+        engine: &ConsensusEngine,
+        view: ViewNumber,
+        block_hash: B256,
+        signers: &[u32],
+        sks: &[n42_primitives::BlsSecretKey],
+        vs: &ValidatorSet,
+    ) -> QuorumCertificate {
+        let profile = engine.signing_profile;
+        let message = profile.vote_message(view, block_hash);
+        let mut collector = crate::protocol::quorum::VoteCollector::new(view, block_hash, vs.len());
+        for &i in signers {
+            collector
+                .add_vote(i, profile.sign(&sks[i as usize], &message))
+                .unwrap();
+        }
+        collector
+            .build_qc_with_profile_message(vs, &message, profile)
+            .unwrap()
+    }
+
+    /// Every arrival order of a stale copy (S), the genuine copy (G) and the
+    /// import (I) gives exactly one Round-1 vote, cast with the genuine
+    /// justify. A stale copy after the vote changes nothing.
+    #[test]
+    fn swapj_every_arrival_order_gives_one_vote() {
+        for p1 in [true, false] {
+            for order in ["SGI", "SIG", "GSI", "GIS", "ISG", "IGS"] {
+                let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+                let block = B256::repeat_byte(0x55);
+                let genuine = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+                let stale = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+                let mut votes = Vec::new();
+                for step in order.chars() {
+                    match step {
+                        'S' => swapj_send(&mut engine, 5, block, stale.clone(), &sks),
+                        'G' => swapj_send(&mut engine, 5, block, genuine.clone(), &sks),
+                        _ => vej_import(&mut engine, block, genuine.block_hash),
+                    }
+                    votes.extend(swapj_r1_votes(&mut rx));
+                }
+                assert_eq!(votes.len(), 1, "p1={p1} {order}");
+                assert_eq!((votes[0].view, votes[0].block_hash), (5, block));
+                assert_eq!(
+                    engine.round1_vote_justify_view(5, &block),
+                    Some(4),
+                    "p1={p1} {order}"
+                );
+                assert_eq!(engine.locked_qc().view, 4, "p1={p1} {order}");
+            }
+        }
+    }
+
+    /// One block and view have many genuine QCs (one per signer subset), and
+    /// `tx_root_hash` makes any copy's bytes new. Only the first copy with a
+    /// justify for that block and view is verified; neither the variants of
+    /// a kept justify nor those of one below the lock cost a check, and the
+    /// genuine copy still gets its vote.
+    #[test]
+    fn swapj_variants_of_a_kept_or_stale_justify_are_not_verified_again() {
+        let subsets: [&[u32]; 5] = [
+            &[0, 1, 2],
+            &[0, 1, 3],
+            &[0, 2, 3],
+            &[1, 2, 3],
+            &[0, 1, 2, 3],
+        ];
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x55);
+            let (old, parent) = (B256::repeat_byte(0x33), B256::repeat_byte(0x44));
+            let flood = |engine: &mut ConsensusEngine, view, justify_block| {
+                VERIFICATIONS.with(|c| c.set(0));
+                for round in 0..8u8 {
+                    for signers in subsets {
+                        let justify = swapj_qc_by(engine, view, justify_block, signers, &sks, &vs);
+                        let mut copy = v131_proposal(engine, 5, block, justify.clone(), &sks);
+                        copy.tx_root_hash = Some(B256::repeat_byte(round));
+                        copy.prepare_qc = Some(justify);
+                        let _ = engine.process_event(ConsensusEvent::Message(
+                            ConsensusMessage::Proposal(copy),
+                        ));
+                    }
+                }
+                VERIFICATIONS.with(|c| c.get())
+            };
+            let first = flood(&mut engine, 3, old);
+            assert!((1..=3).contains(&first), "p1={p1}: one copy: {first}");
+            let genuine = am33_qc(&engine, 4, parent, false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, genuine.clone(), &sks);
+            assert_eq!(flood(&mut engine, 3, old), 0, "p1={p1}: below the lock");
+            assert_eq!(flood(&mut engine, 4, parent), 0, "p1={p1}: kept");
+            assert_eq!(engine.locked_qc(), &genuine, "p1={p1}: the verified QC");
+            while rx.try_recv().is_ok() {}
+            vej_import(&mut engine, block, parent);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+        }
+    }
+
+    /// A copy with a forged aggregate under a kept block and view counts as
+    /// a repeat. Its QC is stored nowhere: the lock and the kept justify stay
+    /// the genuine ones, and one vote is cast.
+    #[test]
+    fn swapj_a_forged_aggregate_under_a_kept_justify_changes_nothing() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x55);
+            let parent = B256::repeat_byte(0x44);
+            let genuine = am33_qc(&engine, 4, parent, false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, genuine.clone(), &sks);
+            while rx.try_recv().is_ok() {}
+            let mut forged = genuine.clone();
+            forged.aggregate_signature = sks[0].sign(b"other");
+            assert!(engine.verify_justify(&forged).is_err(), "p1={p1}: forged");
+            for _ in 0..2 {
+                let copy = v131_proposal(&engine, 5, block, forged.clone(), &sks);
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(copy)))
+                    .unwrap();
+                let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert!(
+                    matches!(outputs[..], [EngineOutput::ExecuteBlock(hash)] if hash == block),
+                    "p1={p1}: {outputs:?}"
+                );
+            }
+            assert_eq!(engine.locked_qc(), &genuine, "p1={p1}");
+            let pending = engine.pending_proposal.as_ref().unwrap();
+            assert_eq!((pending.justify_block, pending.justify_view), (parent, 4));
+            assert!(pending.alt_justifies.is_empty(), "p1={p1}");
+            vej_import(&mut engine, block, parent);
+            swapj_send(&mut engine, 5, block, forged, &sks);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+            assert_eq!(engine.locked_qc(), &genuine, "p1={p1}");
+        }
+    }
+
+    /// A CommitQC under a kept justify's block and view is looked at, though the
+    /// first copy came with a prepare QC for them.
+    #[test]
+    fn swapj_a_commit_under_a_kept_justify_is_looked_at() {
+        use crate::committed_head::{CommittedHeadResolver, Verdict};
+        #[derive(Debug, Default)]
+        struct Offered(std::sync::Mutex<Vec<QuorumCertificate>>);
+        impl CommittedHeadResolver for Offered {
+            fn verdict(&self, _: B256, _: Option<B256>) -> Verdict {
+                Verdict::Allow
+            }
+            fn child_verdict(&self, _: B256) -> Verdict {
+                Verdict::Allow
+            }
+            fn enforced(&self) -> bool {
+                true
+            }
+            fn offer_commit(&self, qc: &QuorumCertificate) {
+                self.0.lock().unwrap().push(qc.clone());
+            }
+        }
+        let (mut engine, sks, vs, _rx) = swapj_engine(true);
+        let offered = std::sync::Arc::new(Offered::default());
+        engine.set_committed_head_resolver(offered.clone());
+        let (block, parent) = (B256::repeat_byte(0x55), B256::repeat_byte(0x44));
+        let prepare = am33_qc(&engine, 4, parent, false, &sks, &vs);
+        let commit = am33_qc(&engine, 4, parent, true, &sks, &vs);
+        swapj_send(&mut engine, 5, block, prepare, &sks);
+        assert!(offered.0.lock().unwrap().is_empty());
+        swapj_send(&mut engine, 5, block, commit.clone(), &sks);
+        assert_eq!(*offered.0.lock().unwrap(), [commit]);
     }
 
     /// n42-52 second review m1b: the swap target is judged by N4 against

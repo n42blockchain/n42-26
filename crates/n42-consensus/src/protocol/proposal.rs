@@ -388,6 +388,23 @@ impl ConsensusEngine {
         })
     }
 
+    /// Whether `qc` in a repeated copy of the pending proposal needs no check: it is
+    /// below the lock, or a justify for its block and view was verified and kept.
+    /// Its own signature is then unknown, so nothing may store it; the lock is not
+    /// below a kept justify and only a higher view replaces it. A certificate that
+    /// may be a commit not looked at yet is always checked.
+    fn repeats_checked_qc(&self, proposal: &Proposal, qc: &QuorumCertificate) -> bool {
+        let justify = (qc.block_hash, qc.view);
+        self.pending_proposal.as_ref().is_some_and(|pending| {
+            (pending.view, pending.block_hash) == (proposal.view, proposal.block_hash)
+                && (qc.view < self.round_state.locked_qc().view
+                    || qc.view > 0
+                        && ((pending.justify_block, pending.justify_view) == justify
+                            || pending.alt_justifies.contains(&justify)))
+        }) && !self.round_state.abstaining()
+            && !self.may_be_new_commit(qc)
+    }
+
     /// Processes a proposal from the leader.
     pub(super) fn process_proposal(&mut self, proposal: Proposal) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
@@ -491,15 +508,17 @@ impl ConsensusEngine {
         // Uses verify_qc_any_domain_or_known because justify_qc may be either a
         // prepare QC or commit QC. Exact locally persisted QCs remain usable after
         // restart even when their validator-changes signing-domain cache is empty.
-        self.verify_justify(&proposal.justify_qc).map_err(|e| {
-            tracing::warn!(target: "n42::cl::proposal",
-                view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
-                "rejecting proposal with invalid justify_qc: {e}"
-            );
-            e
-        })?;
-        if proposal.justify_qc.view > 0 {
-            self.note_verified_qc(&proposal.justify_qc);
+        if !self.repeats_checked_qc(&proposal, &proposal.justify_qc) {
+            self.verify_justify(&proposal.justify_qc).map_err(|e| {
+                tracing::warn!(target: "n42::cl::proposal",
+                    view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
+                    "rejecting proposal with invalid justify_qc: {e}"
+                );
+                e
+            })?;
+            if proposal.justify_qc.view > 0 {
+                self.note_verified_qc(&proposal.justify_qc);
+            }
         }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
@@ -518,7 +537,11 @@ impl ConsensusEngine {
         }
 
         // Chained mode: process piggybacked PrepareQC if present.
-        if let Some(ref piggybacked_qc) = proposal.prepare_qc {
+        if let Some(ref piggybacked_qc) = proposal.prepare_qc
+            && !self.repeats_checked_qc(&proposal, piggybacked_qc)
+        {
+            #[cfg(test)]
+            super::state_machine::count_verification();
             let verification = self
                 .resolve_qc_validator_set(piggybacked_qc)
                 .and_then(|set| {
