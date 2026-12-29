@@ -666,9 +666,10 @@ impl BlockJournal {
                 "block journal is large: execution-layer persistence is far behind the chain"
             );
         }
-        tracing::debug!(
+        // Read by the proof of a leg whose voters hold the bodies.
+        tracing::info!(
             target: "n42::cl::block_journal",
-            %hash,
+            hashes = ?chain.iter().map(|(hash, ..)| hash).collect::<Vec<_>>(),
             blocks = stats.blocks,
             bytes = stats.bytes,
             write_us,

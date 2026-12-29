@@ -415,6 +415,7 @@ impl ConsensusEngine {
         self.view_timing.commit_vote_count = commit_vote_count;
 
         tracing::info!(target: "n42::cl::voting", view, %block_hash,
+            signers = ?commit_qc.signers.iter_ones().collect::<Vec<_>>(),
             consensus_timing = %self.view_timing.summary(),
             "block committed!");
 

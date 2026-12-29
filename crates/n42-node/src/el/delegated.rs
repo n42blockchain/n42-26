@@ -126,7 +126,12 @@ fn body_fault(payload: &ExecutionData) -> Result<Option<String>, ElError> {
     let root = alloy_consensus::proofs::ordered_trie_root_encoded(payload.payload.transactions());
     metrics::histogram!("n42_delegated_el_body_check_ms")
         .record(started.elapsed().as_secs_f64() * 1000.0);
-    Ok((root != header.transactions_root).then(|| {
+    let right = root == header.transactions_root;
+    if right {
+        // Read by the proof of a leg whose voters hold the bodies.
+        tracing::info!(target: "n42::el::delegated", %hash, transactions = payload.payload.transactions().len(), "body checked against its header");
+    }
+    Ok((!right).then(|| {
         format!(
             "the body's transactions root is {root}, the header's is {}",
             header.transactions_root
