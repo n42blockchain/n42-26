@@ -55,6 +55,9 @@ const MAX_STAGED_BLOCKS: usize = 256;
 const MAX_ANCESTOR_WALK: usize = 4096;
 /// Dead space below which compaction is not worth a rewrite.
 const COMPACT_MIN_DEAD_BYTES: u64 = 64 << 20;
+/// The same with [`BlockJournal::keep_finalized`], where every block dies here
+/// and a rewrite holds up the next vote.
+const COMPACT_MIN_DEAD_BYTES_KEPT: u64 = 4 << 30;
 /// Live journal size above which every append warns: the execution layer's
 /// persistence is far behind the chain.
 const WARN_LIVE_BYTES: u64 = 4 << 30;
@@ -180,6 +183,8 @@ struct Inner {
     /// canonical). A journal entry at or below it whose height the
     /// execution layer persisted under another hash is a dead fork.
     finalized_number: Option<u64>,
+    /// See [`BlockJournal::keep_finalized`].
+    keep_finalized: Option<u64>,
 }
 
 /// The block journal. Shared between the vote log (appends before R2) and
@@ -349,6 +354,7 @@ impl BlockJournal {
                     staged_order: VecDeque::new(),
                     lineage: Lineage::default(),
                     finalized_number: None,
+                    keep_finalized: None,
                 }),
                 persisted: RwLock::new(None),
             },
@@ -403,6 +409,12 @@ impl BlockJournal {
         if let Some(number) = number {
             inner.finalized_number = Some(inner.finalized_number.unwrap_or(0).max(number));
         }
+    }
+
+    /// For a key whose execution layer is another node's and persists nothing
+    /// here: entries `blocks` or more below the finalized height are dropped.
+    pub fn keep_finalized(&self, blocks: u64) {
+        self.lock().keep_finalized = Some(blocks);
     }
 
     /// Whether the execution layer persisted `hash` as its canonical block
@@ -693,29 +705,36 @@ impl BlockJournal {
     /// - the entry is a dead fork: its height is at or below both the
     ///   persisted tip and the finalized height, and the persisted block
     ///   there has another hash. A finalized block is final, so no QC can
-    ///   ever extend a sibling below it.
+    ///   ever extend a sibling below it;
+    /// - with [`Self::keep_finalized`], the entry is that far below the
+    ///   finalized height.
     ///
     /// An entry at a persisted height under another hash but above the
     /// finalized height stays: reth may persist an early sibling, and the
     /// entry may still be the block consensus commits.
     fn prune(inner: &mut Inner, persisted: Option<&dyn PersistedChain>) -> usize {
-        let Some(chain) = persisted else {
-            return 0;
-        };
-        let Some(tip) = chain.persisted_number() else {
-            return 0;
-        };
         let finalized = inner.finalized_number;
+        let old = inner
+            .keep_finalized
+            .zip(finalized)
+            .and_then(|(keep, tip)| tip.checked_sub(keep));
+        let persisted = persisted.and_then(|chain| Some((chain, chain.persisted_number()?)));
+        if persisted.is_none() && old.is_none() {
+            return 0;
+        }
         let before = inner.durable.len();
         let mut freed = 0u64;
         inner.durable.retain(|hash, meta| {
-            if meta.number > tip {
-                return true;
-            }
-            let keep = match chain.persisted_hash(meta.number) {
-                Some(persisted) if persisted == *hash => false,
-                Some(_) => finalized.is_none_or(|finalized| meta.number > finalized),
-                None => true,
+            let keep = if old.is_some_and(|old| meta.number <= old) {
+                false
+            } else if let Some((chain, _)) = persisted.filter(|(_, tip)| meta.number <= *tip) {
+                match chain.persisted_hash(meta.number) {
+                    Some(persisted) if persisted == *hash => false,
+                    Some(_) => finalized.is_none_or(|finalized| meta.number > finalized),
+                    None => true,
+                }
+            } else {
+                true
             };
             if !keep {
                 freed += meta.len;
@@ -738,7 +757,12 @@ impl BlockJournal {
             inner.file.set_len(0)?;
             inner.file.sync_data()?;
             inner.len = 0;
-        } else if dead > COMPACT_MIN_DEAD_BYTES.max(inner.live_bytes) {
+        } else if dead
+            > inner.live_bytes.max(match inner.keep_finalized {
+                Some(_) => COMPACT_MIN_DEAD_BYTES_KEPT,
+                None => COMPACT_MIN_DEAD_BYTES,
+            })
+        {
             self.rewrite_live(&mut inner)?;
         }
         metrics::gauge!("n42_block_journal_live_bytes").set(inner.live_bytes as f64);
@@ -1001,6 +1025,33 @@ mod tests {
             journal.is_durable(&h(0x22)),
             "height 2 is above the persisted tip"
         );
+    }
+
+    #[test]
+    fn a_journal_without_an_execution_layer_keeps_the_newest_finalized_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = open(dir.path());
+        journal.set_persisted_chain(persisted(&[h(0)]));
+        for n in 1..=9u8 {
+            journal.stage_data(
+                h(n),
+                n.into(),
+                block_data(h(n - 1), h(n), n.into(), n.into()),
+            );
+            journal.ensure_durable(h(n)).unwrap();
+        }
+        journal.note_finalized(h(8));
+        assert_eq!(journal.maybe_compact().unwrap(), 0, "off without the call");
+        journal.keep_finalized(3);
+        assert_eq!(journal.maybe_compact().unwrap(), 5);
+        assert!((1..=5).all(|n| !journal.is_durable(&h(n))));
+        assert!((6..=9).all(|n| journal.is_durable(&h(n))));
+        // The next block still finds its ancestry.
+        journal.stage_data(h(10), 10, block_data(h(9), h(10), 10, 10));
+        assert!(matches!(
+            journal.ensure_durable(h(10)).unwrap(),
+            Durability::Durable(stats) if stats.blocks == 1
+        ));
     }
 
     #[test]

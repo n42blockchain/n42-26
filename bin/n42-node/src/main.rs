@@ -5446,6 +5446,9 @@ fn main() {
                             move |number| hash_provider.block_hash(number).ok().flatten(),
                         ),
                     ));
+                    if std::env::var_os("N42_EL_OWNER_RPC").is_some() {
+                        journal.keep_finalized(16);
+                    }
                     orchestrator = orchestrator.with_block_journal(Arc::clone(journal));
                 }
 
