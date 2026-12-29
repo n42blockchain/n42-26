@@ -34,7 +34,7 @@
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -186,6 +186,10 @@ struct Inner {
     finalized_number: Option<u64>,
     /// See [`BlockJournal::keep_finalized`].
     keep_finalized: Option<u64>,
+    /// See [`BlockJournal::append_on_arrival`].
+    on_arrival: bool,
+    /// Blocks appended on arrival whose import has not accepted them yet.
+    unchecked: HashSet<B256>,
 }
 
 /// The block journal. Shared between the vote log (appends before R2) and
@@ -228,7 +232,7 @@ impl Lineage {
     }
 }
 
-fn encode_frame(record: &JournalRecord) -> io::Result<Vec<u8>> {
+fn encode_frame(record: &JournalRecord, unchecked: bool) -> io::Result<Vec<u8>> {
     let payload = bincode::serialize(record)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let len = u32::try_from(payload.len())
@@ -238,7 +242,7 @@ fn encode_frame(record: &JournalRecord) -> io::Result<Vec<u8>> {
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
     frame.extend_from_slice(&FRAME_MAGIC);
     frame.push(FRAME_VERSION);
-    frame.extend_from_slice(&[0u8; 3]);
+    frame.extend_from_slice(&[u8::from(unchecked), 0, 0]);
     frame.extend_from_slice(&len.to_le_bytes());
     frame.extend_from_slice(blake3::hash(&payload).as_bytes());
     frame.extend_from_slice(&payload);
@@ -246,11 +250,12 @@ fn encode_frame(record: &JournalRecord) -> io::Result<Vec<u8>> {
 }
 
 /// Reads the frame at the reader's position. `Ok(None)` at a clean end of
-/// file; `Err` with a reason for a torn or damaged frame.
+/// file; `Err` with a reason for a torn or damaged frame. The last value says
+/// that the frame was written before its block was checked.
 fn read_frame(
     reader: &mut impl Read,
     remaining: u64,
-) -> Result<Option<(JournalRecord, u64)>, String> {
+) -> Result<Option<(JournalRecord, u64, bool)>, String> {
     if remaining == 0 {
         return Ok(None);
     }
@@ -287,7 +292,7 @@ fn read_frame(
     }
     let record: JournalRecord =
         bincode::deserialize(&payload).map_err(|e| format!("frame record: {e}"))?;
-    Ok(Some((record, frame_len)))
+    Ok(Some((record, frame_len, header[5] == 1)))
 }
 
 impl BlockJournal {
@@ -313,16 +318,20 @@ impl BlockJournal {
             let mut reader = BufReader::with_capacity(1 << 20, &mut file);
             loop {
                 match read_frame(&mut reader, file_len - offset) {
-                    Ok(Some((record, frame_len))) => {
-                        durable.insert(
-                            record.block_hash,
-                            DurableMeta {
-                                number: record.number,
-                                view: record.view,
-                                offset,
-                                len: frame_len,
-                            },
-                        );
+                    Ok(Some((record, frame_len, unchecked))) => {
+                        // Written before its import had an answer: it counts
+                        // only if its body is the one its header names.
+                        if !unchecked || crate::orchestrator::block_data_matches_header(&record) {
+                            durable.insert(
+                                record.block_hash,
+                                DurableMeta {
+                                    number: record.number,
+                                    view: record.view,
+                                    offset,
+                                    len: frame_len,
+                                },
+                            );
+                        }
                         offset += frame_len;
                         report.records += 1;
                     }
@@ -356,6 +365,8 @@ impl BlockJournal {
                     lineage: Lineage::default(),
                     finalized_number: None,
                     keep_finalized: None,
+                    on_arrival: false,
+                    unchecked: HashSet::new(),
                 }),
                 persisted: RwLock::new(None),
             },
@@ -418,6 +429,26 @@ impl BlockJournal {
         self.lock().keep_finalized = Some(blocks);
     }
 
+    /// Bench only (`N42_JOURNAL_ON_ARRIVAL=1`): a block is appended as soon as
+    /// its data is staged, beside its import instead of after it. The vote
+    /// waits for both as before.
+    pub fn append_on_arrival(&self) {
+        self.lock().on_arrival = true;
+        tracing::info!(target: "n42::cl::block_journal", "blocks are journalled on arrival, beside their import");
+    }
+
+    /// Whether the caller has to append `hash`, just staged, now. The entry
+    /// counts as unchecked until [`Self::note_checked`].
+    pub fn takes_on_arrival(&self, hash: B256) -> bool {
+        let mut inner = self.lock();
+        inner.on_arrival && inner.staged.contains_key(&hash) && inner.unchecked.insert(hash)
+    }
+
+    /// The import accepted `hash`: [`Self::unstage`] keeps its entry from now on.
+    pub fn note_checked(&self, hash: &B256) {
+        self.lock().unchecked.remove(hash);
+    }
+
     /// Whether the execution layer persisted `hash` as its canonical block
     /// at `number` (hash compared, not height alone).
     pub fn is_persisted(&self, hash: B256, number: u64) -> bool {
@@ -473,17 +504,24 @@ impl BlockJournal {
         inner.staged_order.push_back(hash);
     }
 
-    /// Forgets the staged data of `hash` (its import rejected the bytes).
+    /// Forgets the staged data of `hash` (its import rejected the bytes), and
+    /// its entry if that was appended on arrival and never accepted.
     pub fn unstage(&self, hash: &B256) {
         let mut inner = self.lock();
+        if inner.unchecked.remove(hash)
+            && let Some(meta) = inner.durable.remove(hash)
+        {
+            inner.live_bytes -= meta.len;
+        }
         if inner.staged.remove(hash).is_some() {
             inner.staged_order.retain(|candidate| candidate != hash);
         }
     }
 
-    /// Whether `hash` is durable in the journal.
+    /// Whether `hash` is durable in the journal, and checked.
     pub fn is_durable(&self, hash: &B256) -> bool {
-        self.lock().durable.contains_key(hash)
+        let inner = self.lock();
+        inner.durable.contains_key(hash) && !inner.unchecked.contains(hash)
     }
 
     /// Whether data for `hash` is staged or durable here.
@@ -501,7 +539,22 @@ impl BlockJournal {
     /// persisted head durable here, with one append and one `fdatasync`.
     /// Ancestors are matched by hash: an ancestor counts as persisted only if
     /// the persisted canonical block at its height has its hash.
+    ///
+    /// A block appended on arrival is unavailable until its import accepted
+    /// it, so a vote waits for both.
     pub fn ensure_durable(&self, hash: B256) -> io::Result<Durability> {
+        if self.lock().unchecked.contains(&hash) {
+            return Ok(Durability::Unavailable { missing: hash });
+        }
+        self.append(hash)
+    }
+
+    /// Appends `hash` after [`Self::takes_on_arrival`] said so.
+    pub fn append_arrived(&self, hash: B256) -> io::Result<Durability> {
+        self.append(hash)
+    }
+
+    fn append(&self, hash: B256) -> io::Result<Durability> {
         let started = Instant::now();
         let persisted = self.persisted_chain();
         let persisted_number = persisted
@@ -601,7 +654,7 @@ impl BlockJournal {
                     .map(|raw| raw.to_vec()),
                 block_data: Self::staged_block_data(block_hash, staged)?,
             };
-            let frame = encode_frame(&record)?;
+            let frame = encode_frame(&record, inner.unchecked.contains(&block_hash))?;
             frames.push((
                 block_hash,
                 number,
@@ -807,7 +860,7 @@ impl BlockJournal {
     fn read_at(inner: &mut Inner, meta: DurableMeta) -> io::Result<JournalRecord> {
         inner.file.seek(SeekFrom::Start(meta.offset))?;
         match read_frame(&mut inner.file, meta.len) {
-            Ok(Some((record, _))) => Ok(record),
+            Ok(Some((record, ..))) => Ok(record),
             Ok(None) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "empty journal frame",
@@ -819,6 +872,9 @@ impl BlockJournal {
     /// The durable record of `hash`, for serving peers.
     pub fn get(&self, hash: &B256) -> io::Result<Option<JournalRecord>> {
         let mut inner = self.lock();
+        if inner.unchecked.contains(hash) {
+            return Ok(None);
+        }
         let Some(meta) = inner.durable.get(hash).copied() else {
             return Ok(None);
         };
@@ -828,7 +884,12 @@ impl BlockJournal {
     /// Every live record in height order (then view), for restart replay.
     pub fn records(&self) -> io::Result<Vec<JournalRecord>> {
         let mut inner = self.lock();
-        let mut metas: Vec<DurableMeta> = inner.durable.values().copied().collect();
+        let mut metas: Vec<DurableMeta> = inner
+            .durable
+            .iter()
+            .filter(|(hash, _)| !inner.unchecked.contains(*hash))
+            .map(|(_, meta)| *meta)
+            .collect();
         metas.sort_by_key(|meta| (meta.number, meta.view, meta.offset));
         metas
             .into_iter()
@@ -1213,6 +1274,103 @@ mod tests {
             journal.ensure_durable(h(1)).unwrap(),
             Durability::Durable(_)
         ));
+    }
+
+    #[test]
+    fn a_block_appended_on_arrival_goes_if_its_import_rejects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = open(dir.path());
+        journal.set_persisted_chain(persisted(&[h(0)]));
+        let forged = block_data(h(0), h(1), 1, 7);
+        journal.stage_data(h(1), 1, Arc::clone(&forged));
+        assert!(!journal.takes_on_arrival(h(1)), "off without the call");
+        journal.append_on_arrival();
+        assert!(!journal.takes_on_arrival(h(9)), "nothing staged");
+        assert!(journal.takes_on_arrival(h(1)));
+        assert!(!journal.takes_on_arrival(h(1)), "one append is enough");
+        let held = |journal: &BlockJournal| {
+            matches!(
+                journal.ensure_durable(h(1)).unwrap(),
+                Durability::Unavailable { missing } if missing == h(1)
+            ) && !journal.is_durable(&h(1))
+                && journal.get(&h(1)).unwrap().is_none()
+                && journal.records().unwrap().is_empty()
+        };
+        assert!(held(&journal), "neither synced nor checked");
+        journal.append_arrived(h(1)).unwrap();
+        assert!(held(&journal), "synced, not checked: no vote, not served");
+        {
+            let (after_a_kill, report) = open(dir.path());
+            assert_eq!(report.records, 1);
+            assert!(!after_a_kill.is_durable(&h(1)), "no header vouches for it");
+        }
+        journal.unstage(&h(1));
+        assert!(!journal.is_durable(&h(1)), "rejected: no vote rests on it");
+
+        let real = block_data(h(0), h(1), 1, 1);
+        journal.stage_data(h(1), 1, Arc::clone(&real));
+        assert!(journal.takes_on_arrival(h(1)));
+        journal.note_checked(&h(1));
+        assert!(!journal.is_durable(&h(1)), "checked, not synced");
+        let Durability::Durable(stats) = journal.ensure_durable(h(1)).unwrap() else {
+            panic!("the vote's own call appends what is not there yet");
+        };
+        assert_eq!(stats.blocks, 1);
+        journal.unstage(&h(1));
+        assert!(
+            journal.is_durable(&h(1)),
+            "a later forged copy costs nothing"
+        );
+        drop(journal);
+        let (journal, _) = open(dir.path());
+        assert_eq!(journal.get(&h(1)).unwrap().unwrap().block_data, *real);
+    }
+
+    #[test]
+    fn a_start_checks_what_was_appended_before_its_import_answered() {
+        let transactions = execution(h(0), h(1), 1, 2);
+        let header = n42_consensus::Gov5NativeHeader {
+            header: alloy_consensus::Header {
+                parent_hash: h(0),
+                number: 1,
+                transactions_root: alloy_consensus::proofs::ordered_trie_root_encoded(
+                    transactions.payload.transactions(),
+                ),
+                base_fee_per_gas: Some(0),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                ..Default::default()
+            },
+            mobile_registry_root: None,
+        };
+        let hash = n42_consensus::remember_gov5_native_header(&header.encode());
+        let body = |txs| {
+            let payload_json = serde_json::to_vec(&execution(h(0), hash, 1, txs)).unwrap();
+            let broadcast = BlockDataBroadcast {
+                block_hash: hash,
+                view: 1,
+                payload_json,
+                timestamp: 1,
+                execution_output: None,
+                leader_ready_unix_ms: 0,
+                native_header_rlp: None,
+            };
+            Arc::new(bincode::serialize(&broadcast).unwrap())
+        };
+        for (txs, stays) in [(2, true), (1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (journal, _) = open(dir.path());
+            journal.append_on_arrival();
+            journal.set_persisted_chain(persisted(&[h(0)]));
+            journal.stage_data(hash, 1, body(txs));
+            assert!(journal.takes_on_arrival(hash));
+            journal.append_arrived(hash).unwrap();
+            drop(journal); // killed before the import answered
+            let (journal, report) = open(dir.path());
+            assert_eq!((report.records, report.truncated_bytes), (1, 0));
+            assert_eq!(journal.is_durable(&hash), stays, "{txs} transactions");
+            assert_eq!(journal.records().unwrap().len(), usize::from(stays));
+        }
     }
 
     /// Cost of AM35 on the R2 path: one append + `fdatasync` of a ~1200-tx

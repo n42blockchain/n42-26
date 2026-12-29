@@ -2247,6 +2247,7 @@ impl ConsensusService {
     ) {
         if let Some(journal) = self.block_journal.as_ref() {
             journal.note_lineage(hash, parent_hash, block_number);
+            journal.note_checked(&hash);
             // AM35: journal the validated block off the event loop now, so
             // the R2 path's own `ensure_durable` (which still gates the vote)
             // usually finds it durable instead of copying and syncing tens of
@@ -2263,6 +2264,8 @@ impl ConsensusService {
                 });
             }
         }
+        // A commit vote held for a block that was synced before it was checked.
+        self.retry_held_commit_vote();
         if self.h2_v4_identity.is_some() && block_number > self.head_block_number {
             // Gossip does not echo a leader's own body. Retain the height from
             // successful new_payload so its later Valid FCU advances both the

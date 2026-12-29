@@ -380,6 +380,32 @@ pub(crate) fn block_data_lineage(hash: B256, data: &[u8]) -> Option<(B256, u64)>
     ConsensusService::execution_parent_and_number(data)
 }
 
+/// Whether the body in `record` is the one its block's native header names:
+/// the header hashes to the block hash, and the parent, the number and the
+/// transactions are the header's.
+pub(crate) fn block_data_matches_header(record: &crate::block_journal::JournalRecord) -> bool {
+    let check = || {
+        let raw = record.native_header.as_deref()?;
+        if alloy_primitives::keccak256(raw) != record.block_hash {
+            return None;
+        }
+        let header = n42_consensus::Gov5NativeHeader::decode(raw).ok()?.header;
+        let broadcast = bincode::deserialize::<BlockDataBroadcast>(&record.block_data).ok()?;
+        let payload = decompress_payload(&broadcast.payload_json).ok()?;
+        let execution = decode_execution_payload_owned(payload).ok()?;
+        let root =
+            alloy_consensus::proofs::ordered_trie_root_encoded(execution.payload.transactions());
+        Some(
+            broadcast.block_hash == record.block_hash
+                && execution.block_hash() == record.block_hash
+                && (execution.parent_hash(), execution.block_number())
+                    == (header.parent_hash, header.number)
+                && root == header.transactions_root,
+        )
+    };
+    check().unwrap_or(false)
+}
+
 /// AM35 block journal: block data (bincode `BlockDataBroadcast`, payload in
 /// the uncompressed binary wire image) for a block held only as an execution
 /// payload, such as a catch-up import.
@@ -4977,6 +5003,18 @@ impl ConsensusService {
             return;
         };
         journal.stage_data(hash, view, Arc::clone(data));
+        if tokio::runtime::Handle::try_current().is_ok() && journal.takes_on_arrival(hash) {
+            // The header names the parent, so the append need not decode the body.
+            if let Some(header) = n42_consensus::remembered_gov5_native_header(&hash) {
+                journal.note_lineage(hash, header.header.parent_hash, header.header.number);
+            }
+            let journal = Arc::clone(journal);
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = journal.append_arrived(hash) {
+                    warn!(target: "n42::cl::block_journal", %hash, %error, "journal append on arrival failed; it is tried again after the import");
+                }
+            });
+        }
         self.retry_held_commit_vote();
     }
 

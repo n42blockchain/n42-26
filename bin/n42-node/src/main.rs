@@ -5448,6 +5448,9 @@ fn main() {
                     ));
                     if std::env::var_os("N42_EL_OWNER_RPC").is_some() {
                         journal.keep_finalized(16);
+                        if std::env::var("N42_JOURNAL_ON_ARRIVAL").is_ok_and(|v| v == "1") {
+                            journal.append_on_arrival();
+                        }
                     }
                     orchestrator = orchestrator.with_block_journal(Arc::clone(journal));
                 }
