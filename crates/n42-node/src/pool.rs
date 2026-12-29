@@ -1,8 +1,8 @@
 use crate::native_pool::N42PooledTransaction;
+use n42_execution::N42EvmConfig;
 use reth_chainspec::EthereumHardforks;
-use reth_evm::ConfigureEvm;
 use reth_node_builder::{
-    BuilderContext, PrimitivesTy,
+    BuilderContext,
     components::{PoolBuilder, TxPoolBuilder},
     node::{FullNodeTypes, NodeTypes},
 };
@@ -61,23 +61,20 @@ pub type N42TransactionPool<Provider, Evm> = reth_transaction_pool::Pool<
 #[non_exhaustive]
 pub struct N42PoolBuilder;
 
-impl<Types, Node, Evm> PoolBuilder<Node, Evm> for N42PoolBuilder
+impl<Types, Node> PoolBuilder<Node, N42EvmConfig> for N42PoolBuilder
 where
     Types: NodeTypes<
             ChainSpec: EthereumHardforks + reth_chainspec::EthChainSpec,
-            Primitives: reth_primitives_traits::NodePrimitives<
-                SignedTx = n42_tx_types::N42TxEnvelope,
-            >,
+            Primitives = n42_tx_types::N42Primitives,
         >,
     Node: FullNodeTypes<Types = Types>,
-    Evm: ConfigureEvm<Primitives = PrimitivesTy<Types>> + Clone + 'static,
 {
-    type Pool = N42TransactionPool<Node::Provider, Evm>;
+    type Pool = N42TransactionPool<Node::Provider, N42EvmConfig>;
 
     async fn build_pool(
         self,
         ctx: &BuilderContext<Node>,
-        evm_config: Evm,
+        mut evm_config: N42EvmConfig,
     ) -> eyre::Result<Self::Pool> {
         let blob_store = reth_node_builder::components::create_blob_store(ctx)?;
 
@@ -136,6 +133,16 @@ where
         );
         n42_tx_types::set_alt_sig_enabled(alt_sig);
         info!(target: "n42::pool", alt_sig, "native 0x50 transaction admission");
+
+        // Profile 1 has a block each `blockIntervalMs`; `amsterdamTime` is
+        // the only rule of the pool that depends on the next block's time.
+        let spec = ctx.chain_spec();
+        let genesis = reth_chainspec::EthChainSpec::genesis(&*spec);
+        if n42_chainspec::profile1::genesis_declares_profile(genesis) {
+            let config = n42_chainspec::profile1::Profile1Config::from_genesis(genesis)
+                .map_err(|error| eyre::eyre!("{error}"))?;
+            evm_config = evm_config.judging_next_block(config.block_interval_ms / 1000);
+        }
 
         let additional_tasks = ctx.config().txpool.additional_validation_tasks.max(16);
         let mut validator_builder =

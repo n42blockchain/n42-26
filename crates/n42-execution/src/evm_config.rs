@@ -205,6 +205,16 @@ impl N42EvmConfig {
             .is_some_and(|at| timestamp >= at)
     }
 
+    /// For the pool, which reads its rules from the head's time: the head
+    /// counts as Amsterdam when a block `interval` seconds later is, so
+    /// that the pool judges by the next block (AM51 rule 4).
+    pub fn judging_next_block(mut self, interval: u64) -> Self {
+        self.amsterdam_execution_at = self
+            .amsterdam_execution_at
+            .map(|at| at.saturating_sub(interval));
+        self
+    }
+
     /// Raises an environment to evm2's Amsterdam version for a block under
     /// the Profile-1 Amsterdam execution, with SLOTNUM = `slot` (EIP-7843;
     /// a Profile-1 header's slot number is its block number, B10).
