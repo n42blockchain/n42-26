@@ -49,7 +49,11 @@ impl DelegatedExecutionLayer {
         Ok(Some(Self {
             owner,
             wait: Duration::from_millis(wait),
-            committed: crate::frame_queue::frame_queue_enabled().then(Default::default),
+            // Where the leader pushes whole blocks this key is sent no frames,
+            // so its queue has nothing to drain.
+            committed: (crate::frame_queue::frame_queue_enabled()
+                && !std::env::var("N42_BLOCK_DIRECT_ONLY").is_ok_and(|value| value == "1"))
+            .then(Default::default),
         }))
     }
 
