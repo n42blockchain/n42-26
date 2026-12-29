@@ -551,6 +551,8 @@ impl BlockJournal {
                 ));
             }
             if is_persisted(current, number) {
+                // Read by the proof of a leg whose voters hold the bodies.
+                tracing::info!(target: "n42::cl::block_journal", hash = %current, "block already stored by the execution layer");
                 metrics::counter!("n42_block_journal_skipped_persisted_total").increment(1);
                 break;
             }
