@@ -32,9 +32,9 @@
 //! `block_size`) are checked before these, by the caller that has the
 //! header (`n42-node` `el/deferred.rs`). Every sum is computed without wrapping.
 //!
-//! The numbers are evm2's under `SpecId::AMSTERDAM` (rev 66687c18, vendored
-//! at `vendor/dependency-repairs/evm2-66687c18`); the rule models Profile 1's
-//! fork set only ([`IntrinsicRules::ALL`]).
+//! The numbers are evm2's under `SpecId::AMSTERDAM`, and under
+//! `SpecId::OSAKA` for a block before `amsterdamTime`
+//! ([`PlanHeader::amsterdam`]); the rule models Profile 1's fork set only.
 
 use alloy_primitives::{Address, B256, U256};
 
@@ -65,12 +65,19 @@ mod gas {
     pub const FLOOR_PER_CALLDATA_BYTE_EIP7976: u64 = 64;
     /// EIP-7981: 4 floor tokens per access-list byte at 16 gas.
     pub const FLOOR_PER_ACCESS_LIST_BYTE_EIP7981: u64 = 64;
+    /// EIP-7623 (before Amsterdam): 10 gas per zero calldata byte, 40 per other.
+    pub const FLOOR_PER_ZERO_BYTE_EIP7623: u64 = 10;
+    pub const FLOOR_PER_NON_ZERO_BYTE_EIP7623: u64 = 40;
 }
 
 /// EIP-7954 (Amsterdam): the largest top-level initcode, `2 * 0x10000`.
 pub const MAX_INITCODE_SIZE: usize = 131_072;
 
-/// EIP-8037: the regular-gas cap that binds `max(intrinsic, floor)`
+/// EIP-3860: the largest top-level initcode before Amsterdam.
+pub const MAX_INITCODE_SIZE_EIP3860: usize = 49_152;
+
+/// EIP-8037: the regular-gas cap that binds `max(intrinsic, floor)`; before
+/// Amsterdam it binds the gas limit itself (EIP-7825)
 /// (evm2 `MAX_TX_GAS_LIMIT_OSAKA`, `2^24`).
 pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
 
@@ -155,6 +162,15 @@ pub enum CheckId {
 }
 
 impl CheckId {
+    /// Whether the rule reads only the transaction and the fork's gas rules:
+    /// what it refuses, no later block of the fork can carry.
+    pub const fn is_gas_rule(self) -> bool {
+        matches!(
+            self,
+            Self::InitcodeSize | Self::IntrinsicGas | Self::FloorGas | Self::ExecutionGasCap
+        )
+    }
+
     /// Every id, in evaluation order.
     pub const ORDER: [Self; 28] = [
         Self::BlockSize,
@@ -287,6 +303,14 @@ impl IntrinsicRules {
         prague: true,
         glamsterdam: true,
     };
+
+    /// Whether these are Profile 1's: every rule on, Amsterdam's or not yet.
+    pub fn profile1(self) -> bool {
+        Self {
+            glamsterdam: true,
+            ..self
+        } == Self::ALL
+    }
 }
 
 /// What [`intrinsic_gas`] reads of a transaction.
@@ -394,6 +418,18 @@ pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u6
             .ok_or_else(overflow)?;
     }
     Ok(gas)
+}
+
+/// The calldata floor before Amsterdam (EIP-7623): 21,000 plus 10 gas per
+/// zero calldata byte and 40 per other, for a creation too.
+fn floor_gas_eip7623(data: &[u8]) -> Option<u64> {
+    let non_zero = data.iter().filter(|byte| **byte != 0).count() as u64;
+    let zero = data.len() as u64 - non_zero;
+    let zero = zero.checked_mul(gas::FLOOR_PER_ZERO_BYTE_EIP7623)?;
+    non_zero
+        .checked_mul(gas::FLOOR_PER_NON_ZERO_BYTE_EIP7623)?
+        .checked_add(zero)?
+        .checked_add(gas::TX)
 }
 
 /// The Amsterdam calldata floor (EIP-7623 as EIP-7976 and EIP-7981 set it;
@@ -565,6 +601,8 @@ pub struct PlanHeader {
     /// How many 0x05 transactions the block may hold
     /// ([`n42_chainspec::native::pq_tx_limit`]).
     pub pq_limit: u64,
+    /// Whether the block's own time is at or after `amsterdamTime` (AM51).
+    pub amsterdam: bool,
 }
 
 /// One sender of the block, in first-appearance order.
@@ -657,7 +695,12 @@ fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) ->
             format!("block {number} tx {index}: type-4 transaction without authorizations"),
         );
     }
-    if tx.to.is_none() && tx.input.len() > MAX_INITCODE_SIZE {
+    let max_initcode = if header.amsterdam {
+        MAX_INITCODE_SIZE
+    } else {
+        MAX_INITCODE_SIZE_EIP3860
+    };
+    if tx.to.is_none() && tx.input.len() > max_initcode {
         return at(
             CheckId::InitcodeSize,
             format!("block {number} tx {index}: initcode of {} bytes", tx.input.len()),
@@ -674,7 +717,13 @@ fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) ->
         has_value: !tx.value.is_zero(),
         self_transfer: tx.to == Some(from),
     };
-    let intrinsic = match intrinsic_gas(input, IntrinsicRules::ALL) {
+    let intrinsic = match intrinsic_gas(
+        input,
+        IntrinsicRules {
+            glamsterdam: header.amsterdam,
+            ..IntrinsicRules::ALL
+        },
+    ) {
         Ok(intrinsic) if intrinsic <= tx.gas_limit => intrinsic,
         intrinsic => {
             return at(
@@ -683,7 +732,12 @@ fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) ->
             );
         }
     };
-    let floor = match floor_gas(input) {
+    let floor = if header.amsterdam {
+        floor_gas(input)
+    } else {
+        floor_gas_eip7623(input.data)
+    };
+    let floor = match floor {
         Some(floor) if floor <= tx.gas_limit => floor,
         floor => {
             return at(
@@ -692,6 +746,15 @@ fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) ->
             );
         }
     };
+    if !header.amsterdam && tx.gas_limit > EXECUTION_GAS_CAP {
+        return at(
+            CheckId::ExecutionGasCap,
+            format!(
+                "block {number} tx {index}: gas limit {} exceeds 2^24",
+                tx.gas_limit
+            ),
+        );
+    }
     let needed = intrinsic.max(floor);
     if needed > EXECUTION_GAS_CAP {
         return at(
@@ -1131,6 +1194,7 @@ mod tests {
             base_fee: Some(base_fee),
             chain_id: CHAIN,
             pq_limit: 0,
+            amsterdam: true,
         }
     }
 

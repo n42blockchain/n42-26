@@ -1714,6 +1714,7 @@ async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
             base_fee: Some(BASE_FEE),
             chain_id: s.chain.id(),
             pq_limit: 0,
+            amsterdam: true,
         },
     );
     let sender = alloy_consensus::transaction::SignerRecoverable::recover_signer(&altsig)
@@ -2383,6 +2384,7 @@ impl<'a> Lane<'a> {
             base_fee: block.base_fee_per_gas,
             chain_id: self.chain.spec.chain.id(),
             pq_limit: 0,
+            amsterdam: true,
         });
         for tx in &txs {
             let sender = tx.try_recover().expect("sender");

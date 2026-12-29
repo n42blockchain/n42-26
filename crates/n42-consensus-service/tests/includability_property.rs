@@ -160,9 +160,9 @@ fn passes_vote_check(
 
 #[test]
 fn every_block_the_filter_builds_passes_the_pre_vote_check() {
-    // 5,000 seeds: without the in-block credit fewer transactions are
+    // 6,000 seeds: without the in-block credit fewer transactions are
     // included per seed, and the floors below stay as they were.
-    const SEEDS: u64 = 5_000;
+    const SEEDS: u64 = 6_000;
     let (mut included_total, mut refused_total, mut gas_refusals) = (0usize, 0usize, 0usize);
     for seed in 0..SEEDS {
         let mut rng = Rng(seed);
@@ -173,6 +173,7 @@ fn every_block_the_filter_builds_passes_the_pre_vote_check() {
             base_fee: Some(BASE_FEE),
             chain_id: CHAIN_ID,
             pq_limit: 0,
+            amsterdam: seed % 2 == 0,
         };
         let mut next_nonce: [u64; SENDERS] = std::array::from_fn(|i| (seed >> (i * 2)) & 1);
         let pool: Vec<PlanTx> = (0..rng.below(24) + 1)
@@ -241,6 +242,7 @@ fn three_170m_transfers_fit_two_per_block() {
         base_fee: Some(BASE_FEE),
         chain_id: CHAIN_ID,
         pq_limit: 0,
+        amsterdam: true,
     };
     let transfer = |i: usize| PlanTx {
         sender: Ok(sender(i)),
@@ -327,6 +329,7 @@ fn header480() -> PlanHeader {
         base_fee: Some(BASE_FEE),
         chain_id: CHAIN_ID,
         pq_limit: 0,
+        amsterdam: true,
     }
 }
 

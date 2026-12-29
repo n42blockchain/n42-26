@@ -332,7 +332,14 @@ async fn five_65536_byte_creates_build_a_block_of_four_that_imports() {
             txs.iter().map(|tx| Ok(plan_tx(tx, tx.recover_signer().map_err(|e| e.to_string())))).collect();
         let chain_id = chain.spec.chain().id();
         deferred_tx_plan(
-            PlanHeader { number: 1, gas_limit: header.gas_limit, base_fee: header.base_fee_per_gas, chain_id, pq_limit: 0 },
+            PlanHeader {
+                number: 1,
+                gas_limit: header.gas_limit,
+                base_fee: header.base_fee_per_gas,
+                chain_id,
+                pq_limit: 0,
+                amsterdam: true,
+            },
             &txs,
         )
     };

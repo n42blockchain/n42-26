@@ -329,11 +329,12 @@ impl DeferredChecker {
         if let Err(verdict) = self.check_binding(&header, payload) {
             return verdict;
         }
-        // The rules model Profile 1's fork set (every fork and Amsterdam's
-        // execution set from genesis); anything else waits for the import.
-        if self.rules(number, header.header.timestamp) != IntrinsicRules::ALL {
+        // The rules model Profile 1's fork set (Osaka from genesis, then
+        // Amsterdam's execution set); anything else waits for the import.
+        let rules = self.rules(number, header.header.timestamp);
+        if !rules.profile1() {
             return DeferredCheck::Retry(
-                "the includability rule models Profile 1's Amsterdam fork set only".into(),
+                "the includability rule models Profile 1's fork set only".into(),
             );
         }
 
@@ -404,6 +405,7 @@ impl DeferredChecker {
             base_fee: header.header.base_fee_per_gas,
             chain_id,
             pq_limit,
+            amsterdam: rules.glamsterdam,
         };
         let plan = deferred_tx_plan(plan_header, &block_txs);
         timings.plan_ms = elapsed_ms(plan_started);

@@ -84,6 +84,7 @@ fn run_txs(vector: &Value, raw: &Value, chain_id: u64) -> Option<(CheckId, Optio
         base_fee: quantity(&vector["header"]["baseFeePerGas"]),
         chain_id,
         pq_limit: 0,
+        amsterdam: true,
     };
     let state: HashMap<Address, SenderState> = vector["parentState"]
         .as_object()

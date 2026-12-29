@@ -660,6 +660,7 @@ fn rule_refusal(spec: &ChainSpec, tx: &N42TxEnvelope) -> Option<String> {
         base_fee: Some(base_fee),
         chain_id: spec.chain.id(),
         pq_limit: 0,
+        amsterdam: true,
     });
     let sender = tx.try_recover().map_err(|error| error.to_string());
     match filter.admit(&plan_tx(tx, sender), |_| {

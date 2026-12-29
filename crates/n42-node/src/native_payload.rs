@@ -420,24 +420,26 @@ where
     // The builder applies the same rules as it packs.
     // The rule models Profile 1's fork set; a block outside it is checked by
     // its import instead (the follower's check retries).
+    let rules = crate::el::intrinsic_rules(
+        chain_spec.as_ref(),
+        parent_header.number + 1,
+        attributes.timestamp(),
+    );
     let mut includability =
         (n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
-            && crate::el::intrinsic_rules(
-                chain_spec.as_ref(),
-                parent_header.number + 1,
-                attributes.timestamp(),
-            ) == n42_consensus_service::deferred_check::IntrinsicRules::ALL)
-            .then(|| {
-                n42_consensus_service::deferred_check::IncludabilityFilter::new(
-                    n42_consensus_service::deferred_check::PlanHeader {
-                        number: parent_header.number + 1,
-                        gas_limit,
-                        base_fee: Some(base_fee),
-                        chain_id: chain_spec.chain().id(),
-                        pq_limit: pq_left,
-                    },
-                )
-            });
+            && rules.profile1())
+        .then(|| {
+            n42_consensus_service::deferred_check::IncludabilityFilter::new(
+                n42_consensus_service::deferred_check::PlanHeader {
+                    number: parent_header.number + 1,
+                    gas_limit,
+                    base_fee: Some(base_fee),
+                    chain_id: chain_spec.chain().id(),
+                    pq_limit: pq_left,
+                    amsterdam: rules.glamsterdam,
+                },
+            )
+        });
 
     // Cross-transaction deferral (P1_INCLUDABILITY section 5.1 item 4): a
     // transaction an earlier build left out because one of its authorities
@@ -499,6 +501,11 @@ where
                             == n42_consensus_service::deferred_check::CheckId::AuthorityIsSender
                         {
                             deferrals.note(*pool_tx.hash());
+                        }
+                        // No later block can carry what Amsterdam's gas rules
+                        // refuse: a transaction admitted before it goes.
+                        if rules.glamsterdam && refusal.id.is_gas_rule() {
+                            pool.remove_transactions(vec![*pool_tx.hash()]);
                         }
                         metrics::counter!("n42_builder_not_includable_total").increment(1);
                         best_txs.mark_invalid(
