@@ -56,8 +56,9 @@ const MAX_ANCESTOR_WALK: usize = 4096;
 /// Dead space below which compaction is not worth a rewrite.
 const COMPACT_MIN_DEAD_BYTES: u64 = 64 << 20;
 /// The same with [`BlockJournal::keep_finalized`], where every block dies here
-/// and a rewrite holds up the next vote.
-const COMPACT_MIN_DEAD_BYTES_KEPT: u64 = 4 << 30;
+/// and a rewrite holds up the next vote. Above what one measured run writes, so
+/// that none falls into it; the space goes with the run's directory.
+const COMPACT_MIN_DEAD_BYTES_KEPT: u64 = 64 << 30;
 /// Live journal size above which every append warns: the execution layer's
 /// persistence is far behind the chain.
 const WARN_LIVE_BYTES: u64 = 4 << 30;
