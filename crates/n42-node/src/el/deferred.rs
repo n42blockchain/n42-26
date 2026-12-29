@@ -329,6 +329,13 @@ impl DeferredChecker {
         if let Err(verdict) = self.check_binding(&header, payload) {
             return verdict;
         }
+        if let Err(error) = n42_chainspec::profile1::check_profile1_block_time(
+            self.chain_spec.genesis(),
+            header.header.timestamp,
+        ) {
+            let refusal = Refusal::new(CheckId::HeaderForm, None, error.to_string());
+            return DeferredCheck::Refused(refusal.to_string());
+        }
         // The rules model Profile 1's fork set (Osaka from genesis, then
         // Amsterdam's execution set); anything else waits for the import.
         let rules = self.rules(number, header.header.timestamp);

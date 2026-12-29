@@ -66,7 +66,7 @@ pub const COMMITTEE_POOL_KEYS: &[&str] = &["committeeSize", "poolSize", "rampBlo
 pub const VALIDATOR_KEYS: &[&str] = &["address", "blsKey"];
 
 /// Ethereum fork fields that name the EVM rule set; each must be the JSON
-/// number 0 (A4: everything from genesis, no block-number or later forks).
+/// number 0 (A4: from genesis).
 const ZERO_FORK_FIELDS: &[&str] = &[
     "homesteadBlock",
     "eip150Block",
@@ -80,12 +80,10 @@ const ZERO_FORK_FIELDS: &[&str] = &[
     "londonBlock",
     "mergeNetsplitBlock",
     "terminalTotalDifficulty",
-    "shanghaiTime",
-    "cancunTime",
-    "pragueTime",
-    "osakaTime",
-    "amsterdamTime",
 ];
+/// The fork times that must be equal: blocks run under Osaka from there on
+/// (AM51 rule 12).
+const OSAKA_FORK_FIELDS: [&str; 4] = ["shanghaiTime", "cancunTime", "pragueTime", "osakaTime"];
 
 /// The only `deferredExecutionDepth` this client accepts (A10, O4).
 pub const PROFILE1_DEFERRED_EXECUTION_DEPTH: u64 = 1;
@@ -377,6 +375,22 @@ impl Profile1Config {
                 Some(Value::Number(number)) if number.as_u64() == Some(0) => {}
                 _ => return Err(Error(format!("config.{key} must be the JSON number 0"))),
             }
+        }
+        // AM51: times in whole seconds; 0 is from genesis.
+        let osaka = json_u64(config, "config", "osakaTime")?;
+        for key in OSAKA_FORK_FIELDS {
+            let time = json_u64(config, "config", key)?;
+            if time != osaka {
+                return Err(Error(format!(
+                    "config.{key} {time} must equal config.osakaTime {osaka}"
+                )));
+            }
+        }
+        let amsterdam = json_u64(config, "config", "amsterdamTime")?;
+        if osaka > amsterdam {
+            return Err(Error(format!(
+                "config.osakaTime {osaka} is after config.amsterdamTime {amsterdam}"
+            )));
         }
         if config.get("terminalTotalDifficultyPassed") != Some(&Value::Bool(true)) {
             return Err(Error(

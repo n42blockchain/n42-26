@@ -434,6 +434,95 @@ fn profile1_chain_spec_carries_no_reth_amsterdam() {
     assert!(spec.genesis_header().block_access_list_hash.is_none());
 }
 
+/// AM51: `amsterdamTime` is a whole number of seconds, 0 or later. The spec
+/// and the genesis header are those of 0 but for the configDigest.
+#[test]
+fn amsterdam_time_is_a_time() {
+    const T: u64 = 2_000_000_000;
+    let mut genesis = genesis_8s();
+    let digest = |genesis: &Value| {
+        n42_chainspec::profile1::am39::profile1_config_digest(
+            genesis["config"].as_object().unwrap(),
+        )
+        .unwrap()
+        .1
+    };
+    let (from_genesis, _, header) = profile1_chain_spec(&genesis).unwrap();
+    let encoded = digest(&genesis);
+    genesis["config"]["amsterdamTime"] = Value::from(T);
+    let (later, _, later_header) = profile1_chain_spec(&genesis).unwrap();
+    assert_eq!(later_header.header, header.header);
+    assert_eq!(later.genesis.config.amsterdam_time, Some(T));
+    let forks = |spec: &reth_chainspec::ChainSpec| {
+        spec.hardforks
+            .forks_iter()
+            .map(|(fork, at)| (fork.name(), at))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(forks(&later), forks(&from_genesis));
+    // The digest's pre-image differs in the field's 8 bytes only.
+    let later_encoded = digest(&genesis);
+    assert_eq!(later_encoded.len(), encoded.len());
+    let at = encoded
+        .iter()
+        .zip(&later_encoded)
+        .position(|(a, b)| a != b)
+        .unwrap();
+    // T's first non-zero byte is the field's fifth.
+    assert_eq!(later_encoded[at - 4..at + 4], T.to_be_bytes());
+    assert_eq!(encoded[at - 4..at + 4], [0; 8]);
+    assert_eq!(encoded[at + 4..], later_encoded[at + 4..]);
+
+    for bad in [
+        Value::Null,
+        Value::from("0"),
+        Value::from(-1),
+        Value::from(1.5),
+        Value::from(true),
+    ] {
+        genesis["config"]["amsterdamTime"] = bad.clone();
+        assert!(profile1_chain_spec(&genesis).is_err(), "{bad}");
+    }
+    // Osaka's time: four equal fields, not after Amsterdam's. No fork of the
+    // spec moves, and no block before it is taken.
+    genesis["config"]["amsterdamTime"] = Value::from(T);
+    let four = ["shanghaiTime", "cancunTime", "pragueTime", "osakaTime"];
+    for (osaka, taken) in [(T, true), (T - 1, true), (T + 1, false)] {
+        for key in four {
+            genesis["config"][key] = Value::from(osaka);
+        }
+        assert_eq!(profile1_chain_spec(&genesis).is_ok(), taken, "{osaka}");
+    }
+    for key in four {
+        genesis["config"][key] = Value::from(T - 16);
+    }
+    let (spec, _, osaka_header) = profile1_chain_spec(&genesis).unwrap();
+    assert_eq!(osaka_header.header, header.header);
+    assert_eq!(forks(&spec), forks(&from_genesis));
+    assert_eq!(spec.genesis.config.osaka_time, Some(T - 16));
+    assert!(n42_chainspec::profile1::check_profile1_block_time(&spec.genesis, T - 17).is_err());
+    assert!(n42_chainspec::profile1::check_profile1_block_time(&spec.genesis, T - 16).is_ok());
+    assert!(n42_chainspec::profile1::check_profile1_block_time(&from_genesis.genesis, 0).is_ok());
+    for key in four {
+        let mut one = genesis.clone();
+        one["config"][key] = Value::from(T - 15);
+        assert!(profile1_chain_spec(&one).is_err(), "{key} alone");
+    }
+    for key in four {
+        genesis["config"][key] = Value::from(0);
+    }
+
+    genesis["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("amsterdamTime");
+    assert!(profile1_chain_spec(&genesis).is_err(), "missing");
+    genesis["config"]["glamsterdamTime"] = Value::from(T);
+    assert!(profile1_chain_spec(&genesis).is_err(), "the other name");
+    genesis["config"]["amsterdamTime"] = Value::from(T);
+    assert!(profile1_chain_spec(&genesis).is_err(), "both names");
+}
+
 /// The full hardfork list of a Profile-1 chain spec, as reth holds it: every
 /// fork a Profile-1 genesis names, active from block 0 or timestamp 0, in
 /// reth's order, and nothing else. Not present (so never active): Dao,

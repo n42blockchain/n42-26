@@ -681,6 +681,21 @@ pub fn check_profile1_stored_genesis(
     Ok(())
 }
 
+/// AM51 rule 16: this client doesn't run a Profile-1 block earlier than the
+/// genesis's `osakaTime` (built, imported or voted for). Other chains pass.
+pub fn check_profile1_block_time(
+    genesis: &Genesis,
+    timestamp: u64,
+) -> Result<(), Profile1GenesisError> {
+    let osaka = genesis.config.osaka_time.unwrap_or_default();
+    if timestamp < osaka && genesis_declares_profile(genesis) {
+        return Err(Profile1GenesisError(format!(
+            "block time {timestamp} is before config.osakaTime {osaka}: this client runs no block before it"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_profile1_genesis(
     raw: &serde_json::Value,
     config: &Profile1Config,
@@ -697,11 +712,19 @@ fn parse_profile1_genesis(
 }
 
 fn profile1_spec_of(
-    genesis: Genesis,
+    mut genesis: Genesis,
     config: Profile1Config,
 ) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
     let header = profile1_genesis_header(&genesis, &config)?;
+    // The forks up to Osaka decide the header's and the body's form, which
+    // Profile 1 has from block 0 whatever `osakaTime` says (AM51 rule 15).
+    let written = genesis.config.clone();
+    genesis.config.shanghai_time = Some(0);
+    genesis.config.cancun_time = Some(0);
+    genesis.config.prague_time = Some(0);
+    genesis.config.osaka_time = Some(0);
     let mut spec = ChainSpec::from(genesis);
+    spec.genesis.config = written;
     // AM1: `amsterdamTime` switches on the Amsterdam *execution* set only
     // (raised in the EVM configuration, `n42-execution`
     // `profile1_amsterdam_execution_at`). reth's Amsterdam hardfork stays off,

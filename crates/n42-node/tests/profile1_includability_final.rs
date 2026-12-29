@@ -1356,6 +1356,27 @@ fn binding_payload_header_every_field_class() {
     }
 }
 
+/// No vote for a block before `osakaTime`; one at that time is judged.
+#[test]
+fn a_block_before_osaka_time_is_refused() {
+    let mut chain = chain();
+    let transfer = [send(
+        &chain.spec,
+        PAYER,
+        0,
+        RECIPIENT,
+        U256::from(1),
+        21_000,
+    )];
+    let proposal = proposal(&chain, &encode(&transfer), Shape::default());
+    let time = proposal.payload.timestamp();
+    let model = genesis_model(&chain.spec);
+    for (osaka_time, id) in [(time, None), (time + 1, Some(CheckId::HeaderForm))] {
+        Arc::make_mut(&mut chain.spec).genesis.config.osaka_time = Some(osaka_time);
+        assert_eq!(refused(&checker(&chain, &model).check(&proposal)), id);
+    }
+}
+
 /// `committee_evidence`: genesis's child must carry a zero
 /// `parentBeaconBlockRoot` (no evidence over genesis); any other root fails
 /// import's committee-evidence link, and the check refuses it with the

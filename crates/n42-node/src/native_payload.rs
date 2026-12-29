@@ -303,6 +303,11 @@ where
             .unwrap_or(&evm_state_provider),
     );
     let chain_spec = client.chain_spec();
+    n42_chainspec::profile1::check_profile1_block_time(
+        chain_spec.genesis(),
+        attributes.timestamp(),
+    )
+    .map_err(PayloadBuilderError::other)?;
     let is_amsterdam = chain_spec.is_amsterdam_active_at_timestamp(attributes.timestamp());
     let gas_limit = builder_config
         .gas_limit_with_target(parent_header.gas_limit, attributes.target_gas_limit());

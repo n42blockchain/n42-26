@@ -331,7 +331,15 @@ where
     /// number. The Profile-1 decoders and header gate enforce it on the
     /// orchestrator's paths; this is the same rule for every reth import
     /// path (engine block insert, downloaders, file import, p2p fetch).
+    /// No block but genesis is earlier than `osakaTime` (AM51).
     fn check_profile1_slot(&self, header: &Header) -> Result<(), ConsensusError> {
+        if header.number > 0 {
+            n42_chainspec::profile1::check_profile1_block_time(
+                self.chain_spec.genesis(),
+                header.timestamp,
+            )
+            .map_err(|error| ConsensusError::other(std::io::Error::other(error.to_string())))?;
+        }
         if !self.is_profile1_chain() || header.slot_number == Some(header.number) {
             return Ok(());
         }
@@ -1567,7 +1575,7 @@ mod tests {
                 "/config",
                 "shanghaiTime",
                 Some(json!(1)),
-                "config.shanghaiTime must be the JSON number 0",
+                "config.shanghaiTime 1 must equal config.osakaTime 0",
             ),
         ];
         let listed: Vec<(&str, &str)> = file["refusedConfigs"]
