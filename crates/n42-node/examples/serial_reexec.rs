@@ -235,6 +235,7 @@ fn main() -> eyre::Result<()> {
     };
     let loaded_min_txs = env_u64("N42_REEXEC_LOADED_MIN_TXS", 1000)?;
     let min_loaded = env_u64("N42_REEXEC_MIN_LOADED", 256)?;
+    let mut successful = 0u64;
     let (mut min_txs, mut loaded, mut loaded_txs, mut loaded_min) =
         (u64::MAX, 0u64, 0u64, u64::MAX);
     let min_changed: f64 =
@@ -445,6 +446,7 @@ fn main() -> eyre::Result<()> {
         blocks += 1;
         let count = block.body().transactions.len() as u64;
         txs += count;
+        successful += output.result.receipts.iter().filter(|r| r.success).count() as u64;
         min_txs = min_txs.min(count);
         if count >= loaded_min_txs {
             loaded += 1;
@@ -467,6 +469,14 @@ fn main() -> eyre::Result<()> {
         "checks: senders recomputed {senders_checked}; deferred depth {depth} (execution fields of the \
          last {} blocks not compared: their carrying headers are past {to}); warm-up blocks {warm_up}",
         pending.len()
+    );
+    println!(
+        "successful / included: {successful} / {txs}{}",
+        if successful == txs {
+            ""
+        } else {
+            " NOT ALL SUCCESSFUL"
+        }
     );
     let mean = |sum: u64, n: u64| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
     println!(
