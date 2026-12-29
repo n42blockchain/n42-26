@@ -270,24 +270,24 @@ pub fn gov5_qmdb_operations_with_restored(
 }
 
 /// Whether a block at `timestamp` writes the system caller's leaf
-/// ([`with_gov5_prague_system_caller`]): from Prague on, but not under the
-/// Profile-1 Amsterdam execution (D3: the system caller is written only when
-/// its account changed, and under Glamsterdam it never does).
+/// ([`with_gov5_prague_system_caller`]): from Prague on, but not on Profile 1
+/// (D3: the system caller is written only when its account changed).
 pub fn gov5_system_caller_leaf_at<C>(chain_spec: &C, timestamp: u64) -> bool
 where
     C: reth_chainspec::EthChainSpec + reth_chainspec::EthereumHardforks + ?Sized,
 {
     reth_chainspec::EthereumHardforks::is_prague_active_at_timestamp(chain_spec, timestamp)
-        && !profile1_write_rules_at(chain_spec, timestamp)
+        && !profile1_write_rules(chain_spec)
 }
 
-/// Whether a block at `timestamp` takes the Profile-1 write-set rules (A9,
-/// D3, D5): a Profile-1 chain under its Amsterdam execution (AM1).
-pub fn profile1_write_rules_at<C>(chain_spec: &C, timestamp: u64) -> bool
+/// Whether the chain's blocks take the Profile-1 write-set rules (A9, D3,
+/// D5): every block of a Profile-1 chain, before `amsterdamTime` too (AM51
+/// rule 3).
+pub fn profile1_write_rules<C>(chain_spec: &C) -> bool
 where
     C: reth_chainspec::EthChainSpec + ?Sized,
 {
-    n42_execution::profile1_amsterdam_execution_at(chain_spec).is_some_and(|at| timestamp >= at)
+    n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
 }
 
 /// The QMDB operations of one executed block, unsorted, exactly as this
@@ -297,7 +297,7 @@ where
 /// rule) plus the system caller's leaf where [`gov5_system_caller_leaf_at`]
 /// says so.
 ///
-/// Profile 1 ([`profile1_write_rules_at`]): a key is written only when its
+/// Profile 1 ([`profile1_write_rules`]): a key is written only when its
 /// post-block value differs from its pre-block value.
 /// - A9: an account touched and left as it was (the existing recipient of a
 ///   zero-value transfer) gets no op. An account with a storage op keeps its
@@ -315,7 +315,7 @@ pub fn gov5_block_operations<C>(
 where
     C: reth_chainspec::EthChainSpec + reth_chainspec::EthereumHardforks + ?Sized,
 {
-    if profile1_write_rules_at(chain_spec, timestamp) {
+    if profile1_write_rules(chain_spec) {
         let mut operations = gov5_qmdb_operations(state);
         let unchanged: HashSet<_> = state
             .state

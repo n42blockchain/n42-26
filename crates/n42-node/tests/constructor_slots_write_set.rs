@@ -28,7 +28,7 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use evm2::evm::{AccountInfo, CacheDB, EmptyDB};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, profile1_chain_spec};
 use n42_execution::N42EvmConfig;
-use n42_node::qmdb_state::{gov5_block_operations, profile1_write_rules_at};
+use n42_node::qmdb_state::{gov5_block_operations, profile1_write_rules};
 use n42_twig_core::qmdb_compat::QmdbOperation;
 use n42_twig_core::qmdb_compat::{encode_gov5_account_value, gov5_account_key, gov5_storage_key};
 use n42_twig_core::qmdb_leaf_tree::QmdbLeafTree;
@@ -129,10 +129,7 @@ fn execute() -> Executed {
     let spec = Arc::new(spec);
     let chain_id = spec.chain.id();
     let timestamp = u64_of(&env["timestamp"]);
-    assert!(
-        profile1_write_rules_at(&*spec, timestamp),
-        "Profile-1 write rules"
-    );
+    assert!(profile1_write_rules(&*spec), "Profile-1 write rules");
 
     let key = Keypair::from_secret_key(&SecretKey::from_secret_bytes([0x42; 32]).unwrap());
     let sender = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
