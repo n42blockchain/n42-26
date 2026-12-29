@@ -104,7 +104,7 @@ fn main() -> eyre::Result<()> {
             }
         }
         let mut drawn: Vec<u64> =
-            rand::seq::IndexedRandom::choose_multiple(loaded.as_slice(), &mut rand::rng(), count)
+            rand::seq::IndexedRandom::sample(loaded.as_slice(), &mut rand::rng(), count)
                 .copied()
                 .collect();
         drawn.sort_unstable();
