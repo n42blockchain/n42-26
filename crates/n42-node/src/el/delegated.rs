@@ -127,7 +127,11 @@ fn body_fault(payload: &ExecutionData) -> Result<Option<String>, ElError> {
         ));
     }
     let started = std::time::Instant::now();
-    let root = alloy_consensus::proofs::ordered_trie_root_encoded(payload.payload.transactions());
+    let transactions = payload.payload.transactions();
+    let root =
+        n42_execution::ordered_root::ordered_trie_root_parallel(transactions.len(), |i, out| {
+            out.extend_from_slice(&transactions[i])
+        });
     metrics::histogram!("n42_delegated_el_body_check_ms")
         .record(started.elapsed().as_secs_f64() * 1000.0);
     let right = root == header.transactions_root;
