@@ -72,6 +72,9 @@ use reth_chainspec::{
 };
 use reth_ethereum_cli::Cli;
 use reth_node_core::args::{DefaultEngineValues, DefaultRpcServerArgs, RpcStateCacheArgs};
+use reth_node_core::version::{
+    RethCliVersionConsts, try_init_version_metadata, unknown_version_metadata,
+};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::{BlockHashReader, BlockNumReader, BlockReader, HeaderProvider};
 use reth_transaction_pool::TransactionPool;
@@ -2270,6 +2273,11 @@ fn main() {
         // SAFETY: as above, no other thread runs yet.
         unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
     }
+    // What `engine_getClientVersionV1` names as commit.
+    let _ = try_init_version_metadata(RethCliVersionConsts {
+        vergen_git_sha: env!("N42_COMMIT").into(),
+        ..unknown_version_metadata()
+    });
 
     // Reads one directory and starts no node.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == handover_export::COMMAND) {
