@@ -5385,6 +5385,7 @@ fn main() {
                 let consensus_event_rx = n42_consensus_service::coded::start(
                     consensus_event_rx,
                     std::sync::Arc::new(net_handle.clone()),
+                    full_node.provider.chain_spec().chain().id(),
                     profile1_seal_key.clone(),
                     my_index,
                     startup_validator_set.clone(),

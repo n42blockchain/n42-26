@@ -3668,7 +3668,7 @@ async fn broadcast_block_data(
     let send_start = std::time::Instant::now();
     let coded = direct_only_active && crate::coded::enabled();
     if coded {
-        crate::coded::send(network.as_ref(), current_view, Arc::clone(&encoded)).await;
+        crate::coded::send(network.as_ref(), current_view, hash.0, Arc::clone(&encoded)).await;
     }
     for (idx, peer_id) in validator_peers.iter().filter(|_| !coded) {
         if let Err(error) = network
