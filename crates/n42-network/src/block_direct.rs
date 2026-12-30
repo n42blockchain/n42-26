@@ -84,6 +84,7 @@ fn lines() -> Option<&'static [Line; 2]> {
 }
 
 async fn write_body<T: AsyncWrite + Unpin>(io: &mut T, body: &[u8]) -> io::Result<()> {
+    metrics::counter!("n42_block_direct_body_bytes_sent_total").increment(body.len() as u64);
     let Some([out, _]) = lines() else {
         return io.write_all(body).await;
     };
