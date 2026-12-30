@@ -701,8 +701,6 @@ where
             0
         };
 
-        // There's only limited amount of blob space available per block, so we need to check if
-        // the EIP-4844 can still fit in the block
         let is_pq = tx.ty() == n42_tx_types::FALCON_TX_TYPE_ID;
         if is_pq && pq_left == 0 {
             // It stays in the pool for a later block.
@@ -713,6 +711,8 @@ where
             continue;
         }
 
+        // There's only limited amount of blob space available per block, so we need to check if
+        // the EIP-4844 can still fit in the block
         let mut blob_tx_sidecar = None;
         let tx_blob_count = tx.blob_count();
         if let Some(tx_blob_count) = tx_blob_count {
