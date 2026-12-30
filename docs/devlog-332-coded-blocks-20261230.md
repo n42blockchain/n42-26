@@ -95,6 +95,39 @@ own shard made after a rebuild); a test was added for each.
 - [x] Functional runs with seven members: blocks arrive with two members silent and
       with two sending garbage; a leader that mixes encodings is refused by all, and
       no block follows.
-- [ ] Measured legs: full copies and shards at 1 Gbit/s and without a limit.
-- [ ] If the shards are slower without a limit: the coding of the whole block comes
-      before the first shard (one thread hashes the whole envelope).
+- [x] Measured legs: full copies and shards at 1 Gbit/s and without a limit
+      (section 9).
+- [x] Bytes per member measured from a counter; the cheating-leader runs (section 9).
+- [ ] Old clippy lints of this perf branch under Rust 1.100 (not in `coded.rs`) stay
+      as they are.
+
+## 9. Measured legs and functional runs
+
+Seven members on one host (loopback), E=1, mean block 33.9 MiB. The rate counts
+block bytes only; the latency is loopback's. Time is from the seal to the fifth
+member that holds the whole block.
+
+| Form | Fifth whole block, median / worst (ms) | TPS | Blocks |
+|---|---|---|---|
+| full copies, 1 Gbit/s | 3716 / 3784 | 160,800 | 368 |
+| shards, 1 Gbit/s | 1148 / 1249 | 445,301 | 678 |
+| full copies, no limit | 404 / 618 | 901,648 | 692 |
+| shards, no limit | 359 / 482 | 900,679 | 692 |
+
+At 1 Gbit/s the shards are 3.24 times as fast to the fifth whole block. Without a
+limit they are 11 % faster there and the rate is the same within 0.1 %, so the open
+point about the coding before the first shard is not needed.
+
+Bytes per member come from a new counter, `n42_block_direct_body_bytes_sent_total`
+(each body written on the direct line), scraped from each member, against 496.3 MiB
+of blocks per run:
+- full copies: the leader sends 6.005 times the blocks, the voters nothing;
+- shards: the leader 1.503 times, each voter 1.253 times; a loaded block costs the
+  leader 50.7 MiB and each voter 42.2 MiB.
+
+Cheating leaders (`N42_CODED_FAULT=bad|withhold` on the leader only):
+- `bad`: one byte of place 0 flipped. Its owner refused the shards ("doesn't fit
+  the root") and all six voters still rebuilt every block from the other places.
+- `withhold`: places 0 and 1 are never sent, nor answered when asked. All six voters
+  rebuilt every block from four places; the leader sent 1.002 times the blocks.
+- `mix` (earlier): every voter refused every root, and no block was made.
