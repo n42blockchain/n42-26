@@ -73,15 +73,18 @@ fn any_four_shards_rebuild_the_block() {
             let mut voter = voter(0);
             let mut out = Vec::new();
             for messages in &frames {
+                let mut made = false;
                 for place in &four {
                     let rebuilt = give_one(&mut voter, &messages[*place]).unwrap();
                     // Its own shard is made here when the leader kept it back.
                     if let Some(own) = rebuilt.own {
                         assert!(late.contains(&0), "place 0 is this voter's");
                         assert_eq!(own, messages[0]);
+                        made = true;
                     }
                     out.extend(rebuilt.block);
                 }
+                assert_eq!(made, late.contains(&0));
                 // The late ones are of no use any more.
                 for place in &late {
                     let refused = give_one(&mut voter, &messages[*place]).err();
@@ -222,6 +225,15 @@ fn what_the_seats_and_the_signature_dont_allow_is_refused() {
     for message in malformed {
         assert_eq!(refused(1, &message, V), Some("malformed"));
     }
+    // A block over the limit, though all else fits: its last frame of one byte.
+    let len = MAX_BLOCK_DIRECT_SIZE + 1;
+    let frames = len.div_ceil(FRAME);
+    let mut large = good[1][..PATH].to_vec();
+    large[88..96].copy_from_slice(&(len as u64).to_le_bytes());
+    large[96..100].copy_from_slice(&(frames as u32).to_le_bytes());
+    large[HEAD..HEAD + 4].copy_from_slice(&(frames as u32 - 1).to_le_bytes());
+    large.resize(PATH + 32 * depth(frames) + shard_len(len, frames - 1), 0);
+    assert_eq!(refused(1, &large, V), Some("malformed"));
     // Another chain, and what the leader didn't sign.
     assert_eq!(
         refused(1, &changed(8, &1u64.to_le_bytes()), V),
