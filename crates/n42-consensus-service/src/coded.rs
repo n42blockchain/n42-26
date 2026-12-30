@@ -116,7 +116,9 @@ pub(crate) fn at_view(view: u64) {
 
 /// Bench fault of this member (`N42_CODED_FAULT`): `silent` passes nothing
 /// on, `garbage` passes changed bytes on, `mix` signs a shard of another
-/// encoding as leader.
+/// encoding as leader, `bad` sends changed bytes as leader to the first
+/// place, `withhold` sends nothing as leader to the first two places and
+/// answers no request.
 fn fault() -> &'static str {
     static FAULT: OnceLock<String> = OnceLock::new();
     FAULT.get_or_init(|| std::env::var("N42_CODED_FAULT").unwrap_or_default())
@@ -351,6 +353,16 @@ pub(crate) async fn send(
     let peers = network.all_validator_peers();
     for messages in frames {
         for (place, message) in messages.into_iter().enumerate() {
+            if fault() == "withhold" && place < 2 {
+                continue;
+            }
+            let mut message = message;
+            if fault() == "bad"
+                && place == 0
+                && let Some(last) = Arc::make_mut(&mut message).last_mut()
+            {
+                *last ^= 1;
+            }
             let seat = owner(place, setup.me);
             let Some((_, peer)) = peers.iter().find(|(of, _)| *of == seat) else {
                 continue;
@@ -869,7 +881,7 @@ fn run(
             && let Some(from) = seat(source)
         {
             if message.starts_with(&ASK_TAG) {
-                if message.len() == ASK {
+                if message.len() == ASK && fault() != "withhold" {
                     let mut answers = answer_as_leader(from, &message);
                     answers.extend(shards.answer(from, &message));
                     info!(target: "n42::cl::coded", from, shards = answers.len(), "N42_CODED_ANSWER");
