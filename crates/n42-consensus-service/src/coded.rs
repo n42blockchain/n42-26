@@ -804,6 +804,7 @@ pub fn start(
             validators,
         })
         .map_err(|_| format!("{SWITCH}: started twice"))?;
+    info!(target: "n42::cl::coded", me, fault = fault(), "N42_CODED_ON: blocks go as shards");
     let (out, node) = mpsc::channel(events.max_capacity());
     let (work, shards) = std::sync::mpsc::channel();
     let runtime = tokio::runtime::Handle::current();
@@ -859,6 +860,7 @@ fn run(
             of.map(|(seat, _)| *seat)
         };
         let pass_on = |message: &Message, leader: u32| {
+            metrics::counter!("n42_coded_shards_passed_on_total").increment(1);
             for (_, peer) in peers.iter().filter(|(seat, _)| *seat != leader) {
                 send(*peer, Arc::clone(message));
             }
