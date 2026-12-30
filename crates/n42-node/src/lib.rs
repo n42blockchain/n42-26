@@ -10,6 +10,7 @@ pub mod el;
 pub mod engine_types;
 pub mod engine_validator;
 pub mod eof_guard;
+pub mod ethereum_rpc;
 pub mod exec_cache;
 pub mod frame_order;
 pub mod frame_queue;

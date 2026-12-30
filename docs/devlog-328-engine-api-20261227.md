@@ -81,3 +81,22 @@ forks, 83,559 of `state_tests`, 104,901 of `blockchain_tests`, 83,694 of `blockc
 and it must be refused. The results are of the program and in process; none is a Hive result.
 
 Next: older forks from release v5.4.0, then Hive with a client of our own (G4).
+
+## RPC answers (2026-12-30)
+
+Hive's `rpc-compat` found 13 of 471 answers that differ from the execution API's own tests. Six are mended here,
+on an Ethereum chain (`N42_ETHEREUM_EL`) only; every other chain keeps reth's answers.
+
+- The patch `reth-ethereum-rpc-answers` holds five of them behind the switch `use_ethereum_answers`, which the
+  node turns on. It changes RPC crates only. `eth_getStorageValues` refuses a request without a slot (reth's main
+  does so too; the condition goes with the next release). `eth_simulateV1` refuses a block override it does not
+  know and a difficulty after the merge, lets code that is set on a precompile replace it, and shows the block's
+  blob base fee without validation.
+- The blob base fee belongs to the block in the EVM. A blob call without a cap pays none, so one such call makes
+  the fee zero for its whole simulated block, as it was for every block before. A fee per call would need a new
+  method on reth's `Evm` trait, which also serves the blocks of the chain.
+- reth can only move a precompile. A replaced one is moved to the hash of its address.
+- `debug_getRawTransaction` refuses a hash without `0x` (`n42_node::ethereum_rpc`).
+
+The other seven are receipts of blocks before Byzantium. They want the state root after each transaction, which
+reth does not store: a named difference, counted as failed.

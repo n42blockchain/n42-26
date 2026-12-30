@@ -2590,7 +2590,24 @@ fn main() {
         if env_bool("N42_ETHEREUM_EL") {
             reth_rpc_eth_types::simulate::use_ethereum_answers();
             let unused = SharedConsensusState::new(n42_consensus::ValidatorSet::new(&[], 0));
-            let handle = builder.node(N42Node::new(Arc::new(unused))).launch().await?;
+            let handle = builder
+                .node(N42Node::new(Arc::new(unused)))
+                .extend_rpc_modules(|ctx| {
+                    let debug = ctx.registry.debug_api();
+                    let raw = n42_node::ethereum_rpc::raw_transaction_module(move |hash| {
+                        let debug = debug.clone();
+                        async move {
+                            reth_rpc_api::DebugApiServer::raw_transaction(&debug, hash).await
+                        }
+                    });
+                    ctx.modules.add_or_replace_if_module_configured(
+                        reth_rpc_server_types::RethRpcModule::Debug,
+                        raw,
+                    )?;
+                    Ok(())
+                })
+                .launch()
+                .await?;
             return tokio::select! {
                 end = handle.wait_for_node_exit() => end,
                 () = guard.stopped() => Ok(()),
