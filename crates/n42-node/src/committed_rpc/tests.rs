@@ -59,6 +59,13 @@ impl ChainLookup for MockChain {
     fn finalized_number(&self) -> Option<u64> {
         self.tags.lock().unwrap().map(|(_, finalized)| finalized)
     }
+
+    fn header_of(&self, hash: B256) -> Option<alloy_consensus::Header> {
+        self.number_of(hash).map(|number| alloy_consensus::Header {
+            number,
+            ..Default::default()
+        })
+    }
 }
 
 fn not_found(number: u64) -> ErrorObjectOwned {
@@ -601,6 +608,18 @@ async fn every_entry_answers_at_the_committed_head_until_the_next_commit() {
     );
     let logs = result(&url, "eth_getLogs", json!([{}])).await;
     assert_eq!(logs, json!([{"blockNumber": "0xb", "blockHash": h(11)}]));
+}
+
+/// The mock reth has no `eth_getHeaderByHash`: an answer comes from the header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_by_hash_is_answered_without_its_block() {
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    let answer = result(&url, "eth_getHeaderByHash", json!([h(11)])).await;
+    assert_eq!(answer["number"], quantity(11));
+    assert_eq!(answer["hash"], json!(h(11)));
+    let unknown = post(&url, call(1, "eth_getHeaderByHash", json!([h(12)]))).await;
+    assert_eq!(unknown["error"]["code"], -32601, "left to reth: {unknown}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

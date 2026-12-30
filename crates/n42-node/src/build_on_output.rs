@@ -90,7 +90,7 @@ pub fn header_answer(hash: B256) -> Option<serde_json::Value> {
 
 /// `header`'s `eth_getHeaderByHash` result: reth's answer for the same
 /// block, without the block size.
-fn header_answer_of(header: &SealedHeader) -> Option<serde_json::Value> {
+pub(crate) fn header_answer_of(header: &SealedHeader) -> Option<serde_json::Value> {
     let sealed = alloy_consensus::Sealed::new_unchecked(header.header().clone(), header.hash());
     serde_json::to_value(alloy_rpc_types_eth::Header::from_sealed(sealed)).ok()
 }

@@ -85,6 +85,10 @@ pub trait ChainLookup: Send + Sync + 'static {
     fn finalized_number(&self) -> Option<u64> {
         None
     }
+    /// The header of the canonical block `hash`, without loading its body.
+    fn header_of(&self, _hash: B256) -> Option<alloy_consensus::Header> {
+        None
+    }
 }
 
 /// [`ChainLookup`] over a reth provider.
@@ -96,6 +100,7 @@ where
     P: reth_storage_api::BlockNumReader
         + reth_storage_api::BlockHashReader
         + reth_storage_api::BlockIdReader
+        + reth_storage_api::HeaderProvider<Header = alloy_consensus::Header>
         + Send
         + Sync
         + 'static,
@@ -118,6 +123,10 @@ where
 
     fn finalized_number(&self) -> Option<u64> {
         self.0.finalized_block_number().ok().flatten()
+    }
+
+    fn header_of(&self, hash: B256) -> Option<alloy_consensus::Header> {
+        self.0.header(hash).ok().flatten()
     }
 }
 
@@ -356,6 +365,7 @@ impl CommittedTip {
         P: reth_storage_api::BlockNumReader
             + reth_storage_api::BlockHashReader
             + reth_storage_api::BlockIdReader
+            + reth_storage_api::HeaderProvider<Header = alloy_consensus::Header>
             + Send
             + Sync
             + 'static,
@@ -1068,14 +1078,22 @@ fn response(id: Id<'_>, answer: Result<Value, ErrorObjectOwned>) -> MethodRespon
 
 impl<S> CommittedLatest<S> {
     fn action(&self, request: &Request<'_>) -> Action {
-        // RB-1b: an own block's header from its publication at seal.
+        // An own block's header from its publication at seal (RB-1b), else the
+        // canonical header read alone: the execution layer's own answer, the
+        // same one, loads the whole block first.
         if request.method == "eth_getHeaderByHash"
-            && crate::build_on_output::header_at_seal()
             && let Some(answer) = request
                 .params
                 .as_deref()
                 .and_then(|params| serde_json::from_str::<(B256,)>(params.get()).ok())
-                .and_then(|(hash,)| crate::build_on_output::header_answer(hash))
+                .and_then(|(hash,)| {
+                    crate::build_on_output::header_answer(hash).or_else(|| {
+                        let header = self.tip.inner.chain.get()?.header_of(hash)?;
+                        crate::build_on_output::header_answer_of(
+                            &reth_primitives_traits::SealedHeader::new(header, hash),
+                        )
+                    })
+                })
         {
             return Action::Answer(Ok(answer));
         }
