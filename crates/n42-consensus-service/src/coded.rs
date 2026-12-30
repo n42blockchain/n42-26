@@ -631,8 +631,8 @@ impl Shards<'_> {
         rebuilt.own = (0..SHARDS)
             .find(|place| owner(*place, leader) == me && entry.seen & (1 << place) == 0)
             .map(&make);
-        for place in 0..DATA {
-            entry.shards[place].get_or_insert_with(|| make(place));
+        for (place, shard) in entry.shards.iter_mut().take(DATA).enumerate() {
+            shard.get_or_insert_with(|| make(place));
         }
         entry.shards[DATA..].fill(None);
         entry.seen = (1 << SHARDS) - 1;
