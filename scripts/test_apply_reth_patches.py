@@ -37,6 +37,7 @@ PATCH_NAMES = (
     "reth-static-file-unfinished",
     "reth-ethereum-head-moves-back",
     "reth-rpc-cache-canonical-transaction",
+    "reth-ethereum-rpc-answers",
 )
 
 

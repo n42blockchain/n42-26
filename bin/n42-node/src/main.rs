@@ -2588,6 +2588,7 @@ fn main() {
         // The execution layer alone, for an Ethereum chain: a consensus client
         // drives it over the Engine API, and no consensus of ours starts.
         if env_bool("N42_ETHEREUM_EL") {
+            reth_rpc_eth_types::simulate::use_ethereum_answers();
             let unused = SharedConsensusState::new(n42_consensus::ValidatorSet::new(&[], 0));
             let handle = builder.node(N42Node::new(Arc::new(unused))).launch().await?;
             return tokio::select! {
