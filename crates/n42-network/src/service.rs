@@ -4220,8 +4220,10 @@ impl NetworkService {
                             let total_bytes = data.len();
                             metrics::counter!("n42_block_direct_bytes_received_total")
                                 .increment(total_bytes as u64);
-                            let is_duplicate =
-                                self.observe_block_announcement(&data, "block_direct_v3");
+                            // Each shard comes once from its owner; the shards' part
+                            // passes over a repeated one.
+                            let is_duplicate = !crate::coded_block_tag::is(&data)
+                                && self.observe_block_announcement(&data, "block_direct_v3");
                             if is_duplicate {
                                 tracing::info!(
                                     %peer,

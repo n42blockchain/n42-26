@@ -5381,6 +5381,15 @@ fn main() {
                         }
                     };
                 let participant_replay_el = Arc::clone(&el);
+                // Bench only (`N42_CODED_BLOCKS=1`): blocks as coded shards.
+                let consensus_event_rx = n42_consensus_service::coded::start(
+                    consensus_event_rx,
+                    std::sync::Arc::new(net_handle.clone()),
+                    profile1_seal_key.clone(),
+                    my_index,
+                    startup_validator_set.clone(),
+                )
+                .map_err(|refusal| eyre::eyre!(refusal))?;
                 let mut orchestrator = ConsensusOrchestrator::with_execution_layer(
                     consensus_engine,
                     std::sync::Arc::new(net_handle),

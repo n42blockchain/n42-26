@@ -36,6 +36,8 @@ bincode.workspace = true
 rmp-serde.workspace = true
 rayon.workspace = true
 hex.workspace = true
+# Coded blocks, bench only: a small table-and-SIMD code over GF(2^8).
+rustfs-erasure-codec = { version = "=9.3.0", default-features = false, features = ["simd-ssse3", "simd-avx2", "simd-gfni"] }
 bytes.workspace = true
 zstd.workspace = true
 eyre.workspace = true

@@ -9,6 +9,7 @@
 //! execution-domain type deps. See `docs/task-caplin-stage6-clean-extraction.md`.
 
 pub mod blob_port;
+pub mod coded;
 pub mod committed_head;
 pub mod committed_head_resolver;
 pub mod block_journal;

@@ -957,7 +957,7 @@ dependencies = [
  "proptest",
  "proptest-derive 0.7.0",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3465,7 +3465,7 @@ dependencies = [
  "multiaddr",
  "parking_lot 0.12.5",
  "rand 0.10.4",
- "smallvec",
+ "smallvec 1.16.6",
  "socket2",
  "tokio",
  "tracing",
@@ -3868,7 +3868,7 @@ dependencies = [
  "itertools 0.14.0",
  "serde",
  "serde_derive",
- "smallvec",
+ "smallvec 1.16.6",
  "typenum",
 ]
 
@@ -3991,7 +3991,7 @@ checksum = "1b8874945f036109c72242964c1174cf99434e30cfa45bf45fedc983f50046f8"
 dependencies = [
  "hashbag",
  "left-right",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -4839,7 +4839,7 @@ dependencies = [
  "rand 0.10.4",
  "resolv-conf",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "system-configuration 0.8.0",
  "thiserror 2.0.21",
  "tokio",
@@ -4968,7 +4968,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
  "want",
 ]
@@ -5096,7 +5096,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -5155,7 +5155,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -6158,7 +6158,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "parking_lot 0.12.5",
- "smallvec",
+ "smallvec 1.16.6",
  "tracing",
 ]
 
@@ -6206,7 +6206,7 @@ dependencies = [
  "libp2p-swarm",
  "prost 0.14.6",
  "prost-codec",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -6250,7 +6250,7 @@ dependencies = [
  "prost-codec",
  "rand 0.10.4",
  "sha2 0.11.2",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tracing",
  "uint 0.10.2",
@@ -6269,7 +6269,7 @@ dependencies = [
  "libp2p-identity",
  "libp2p-swarm",
  "rand 0.10.4",
- "smallvec",
+ "smallvec 1.16.6",
  "socket2",
  "tokio",
  "tracing",
@@ -6347,7 +6347,7 @@ dependencies = [
  "libp2p-identity",
  "libp2p-swarm",
  "rand 0.10.4",
- "smallvec",
+ "smallvec 1.16.6",
  "tracing",
 ]
 
@@ -6367,7 +6367,7 @@ dependencies = [
  "libp2p-swarm-derive",
  "multistream-select",
  "rand 0.10.4",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
  "tracing",
  "wasm-bindgen-futures",
@@ -6867,7 +6867,7 @@ dependencies = [
  "equivalent",
  "parking_lot 0.12.5",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.6",
  "tagptr",
  "uuid",
 ]
@@ -6933,7 +6933,7 @@ dependencies = [
  "bytes",
  "futures",
  "pin-project",
- "smallvec",
+ "smallvec 1.16.6",
  "tracing",
  "unsigned-varint",
 ]
@@ -7043,6 +7043,7 @@ dependencies = [
  "rayon",
  "reth-ethereum-primitives",
  "rmp-serde",
+ "rustfs-erasure-codec",
  "secp256k1 0.33.1",
  "serde",
  "serde_json",
@@ -7979,7 +7980,7 @@ dependencies = [
  "proptest",
  "ruint",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -8529,7 +8530,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -8541,7 +8542,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -8907,7 +8908,7 @@ dependencies = [
  "prost-build",
  "prost-derive 0.12.6",
  "sha2 0.10.9",
- "smallvec",
+ "smallvec 1.16.6",
  "spin 0.10.1",
  "symbolic-demangle",
  "tempfile",
@@ -8933,7 +8934,7 @@ dependencies = [
  "either",
  "ipnet",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -10909,7 +10910,7 @@ dependencies = [
  "derive_more 2.1.1",
  "parking_lot 0.12.5",
  "reth-mdbx-sys",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -11012,7 +11013,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "secp256k1 0.33.1",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -11105,7 +11106,7 @@ dependencies = [
  "memmap2",
  "reth-fs-util",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tracing",
  "zstd",
@@ -11532,7 +11533,7 @@ dependencies = [
  "reth-trie",
  "reth-trie-db",
  "rocksdb",
- "smallvec",
+ "smallvec 1.16.6",
  "strum 0.27.2",
  "tokio",
  "tracing",
@@ -12225,7 +12226,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -12332,7 +12333,7 @@ dependencies = [
  "reth-metrics",
  "reth-primitives-traits",
  "reth-trie-common",
- "smallvec",
+ "smallvec 1.16.6",
  "strum 0.27.2",
  "tracing",
 ]
@@ -12585,6 +12586,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver 1.0.28",
+]
+
+[[package]]
+name = "rustfs-erasure-codec"
+version = "9.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c0833df68f1e743720b9ddd0361d9f0e452a1a3ccc05c7dba1689cb0ba14778"
+dependencies = [
+ "cfg_aliases",
+ "hashlink",
+ "libm",
+ "smallvec 2.0.0",
+ "spin 0.12.3",
 ]
 
 [[package]]
@@ -13404,6 +13418,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "smolgen"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13913,6 +13933,12 @@ checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 dependencies = [
  "lock_api 0.4.14",
 ]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "spki"
@@ -14778,7 +14804,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee40835db14ddd1e3ba414292272eddde9dad04d3d4b65509656414d1c42592f"
 dependencies = [
  "ansi_term",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
@@ -14839,7 +14865,7 @@ dependencies = [
  "libc",
  "mach2 0.5.0",
  "memmap2",
- "smallvec",
+ "smallvec 1.16.6",
  "tracing-core",
  "tracing-subscriber",
 ]
@@ -14867,7 +14893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.6",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -14884,7 +14910,7 @@ dependencies = [
  "alloy-primitives",
  "ethereum_hashing",
  "ethereum_ssz",
- "smallvec",
+ "smallvec 1.16.6",
  "typenum",
 ]
 
