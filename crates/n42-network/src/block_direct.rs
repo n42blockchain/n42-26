@@ -39,6 +39,72 @@ pub fn block_direct_chunk_size() -> usize {
     })
 }
 
+/// One direction of this member's line, held at a rate for the block bytes
+/// (bench only). All streams of the direction share it.
+struct Line {
+    free_at: std::sync::Mutex<tokio::time::Instant>,
+    nanos_per_byte: f64,
+}
+
+impl Line {
+    /// What may go ahead of the rate: the timer wakes to the millisecond.
+    const BURST: std::time::Duration = std::time::Duration::from_millis(2);
+
+    fn new(mbit: u64) -> Self {
+        Self {
+            free_at: std::sync::Mutex::new(tokio::time::Instant::now()),
+            nanos_per_byte: 8_000.0 / mbit as f64,
+        }
+    }
+
+    async fn pass(&self, bytes: usize) {
+        let now = tokio::time::Instant::now();
+        let free_at = {
+            let mut free_at = self.free_at.lock().unwrap_or_else(|e| e.into_inner());
+            let time = std::time::Duration::from_nanos((bytes as f64 * self.nanos_per_byte) as u64);
+            *free_at = (*free_at).max(now) + time;
+            *free_at
+        };
+        if free_at > now + Self::BURST {
+            tokio::time::sleep_until(free_at - Self::BURST).await;
+        }
+    }
+}
+
+/// The lines out and in, when `N42_BLOCK_DIRECT_MBIT` sets a rate.
+fn lines() -> Option<&'static [Line; 2]> {
+    static LINES: std::sync::OnceLock<Option<[Line; 2]>> = std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let rate = std::env::var("N42_BLOCK_DIRECT_MBIT").ok()?;
+            let rate = rate.parse().ok().filter(|rate| *rate > 0)?;
+            Some([Line::new(rate), Line::new(rate)])
+        })
+        .as_ref()
+}
+
+async fn write_body<T: AsyncWrite + Unpin>(io: &mut T, body: &[u8]) -> io::Result<()> {
+    let Some([out, _]) = lines() else {
+        return io.write_all(body).await;
+    };
+    for step in body.chunks(READ_STEP) {
+        out.pass(step.len()).await;
+        io.write_all(step).await?;
+    }
+    Ok(())
+}
+
+async fn read_body<T: AsyncRead + Unpin>(io: &mut T, body: &mut [u8]) -> io::Result<()> {
+    let Some([_, inward]) = lines() else {
+        return io.read_exact(body).await;
+    };
+    for step in body.chunks_mut(READ_STEP) {
+        io.read_exact(step).await?;
+        inward.pass(step.len()).await;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockDirectManifest {
     pub transfer_id: [u8; 32],
@@ -176,7 +242,7 @@ impl request_response::Codec for BlockDirectCodec {
                 while data.len() < chunk_end {
                     let offset = data.len();
                     data.resize(offset + READ_STEP.min(chunk_end - offset), 0);
-                    io.read_exact(&mut data[offset..]).await?;
+                    read_body(io, &mut data[offset..]).await?;
                 }
             }
             if blake3::hash(&data).as_bytes() != &manifest.transfer_id {
@@ -205,7 +271,7 @@ impl request_response::Codec for BlockDirectCodec {
             )));
         }
         let mut encoded = vec![0u8; len];
-        io.read_exact(&mut encoded).await?;
+        read_body(io, &mut encoded).await?;
         let tag = encoded[0];
         let frame = match tag {
             FRAME_COMPLETE => {
@@ -312,7 +378,7 @@ impl request_response::Codec for BlockDirectCodec {
             io.write_all(&manifest.chunk_count.to_be_bytes()).await?;
             for chunk in data.chunks(manifest.chunk_size as usize) {
                 io.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
-                io.write_all(chunk).await?;
+                write_body(io, chunk).await?;
             }
             io.flush().await?;
             metrics::counter!("n42_block_direct_chunks_sent_total")
@@ -335,7 +401,7 @@ impl request_response::Codec for BlockDirectCodec {
         match req.frame {
             BlockDirectFrame::Complete { data } => {
                 io.write_all(&[FRAME_COMPLETE]).await?;
-                io.write_all(data.as_slice()).await?;
+                write_body(io, data.as_slice()).await?;
             }
             BlockDirectFrame::Manifest(manifest) => {
                 io.write_all(&[FRAME_MANIFEST]).await?;
