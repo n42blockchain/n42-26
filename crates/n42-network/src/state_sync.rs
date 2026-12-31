@@ -151,6 +151,7 @@ impl request_response::Codec for StateSyncCodec {
 mod tests {
     use super::*;
     use alloy_primitives::B256;
+    use libp2p::request_response::Codec;
     use n42_primitives::consensus::QuorumCertificate;
 
     fn test_key(seed: u8) -> n42_primitives::BlsSecretKey {
@@ -277,6 +278,65 @@ mod tests {
         };
 
         assert!(req.validate().unwrap_err().contains("too large"));
+    }
+
+    /// Writes boundary integers at every offset of an encoded request and response:
+    /// each result is refused by the codec, or decodes to a range that is judged
+    /// by its exact length.
+    #[tokio::test]
+    async fn test_codec_boundary_integers_at_every_offset() {
+        const VALUES: [u64; 8] = [
+            0,
+            1,
+            u32::MAX as u64,
+            1 << 31,
+            1 << 63,
+            (1 << 63) - 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let request = BlockSyncRequest {
+            from_view: 0,
+            to_view: 0,
+            local_committed_view: 0,
+        };
+        let response = BlockSyncResponse {
+            blocks: vec![sample_sync_block()],
+            peer_committed_view: 20,
+            execution_lineage: vec![],
+        };
+        let mut encoded = [vec![], vec![]];
+        codec::write_length_prefixed(&mut encoded[0], &request, MAX_SYNC_MESSAGE_SIZE)
+            .await
+            .unwrap();
+        codec::write_length_prefixed(&mut encoded[1], &response, MAX_SYNC_MESSAGE_SIZE)
+            .await
+            .unwrap();
+
+        let protocol = StreamProtocol::new("/test");
+        let mut whole_view_space = false;
+        for (kind, message) in encoded.iter().enumerate() {
+            for at in 0..=message.len() - 8 {
+                for value in VALUES {
+                    for bytes in [value.to_le_bytes(), value.to_be_bytes()] {
+                        let mut changed = message.clone();
+                        changed[at..at + 8].copy_from_slice(&bytes);
+                        let mut io = futures::io::Cursor::new(changed);
+                        if kind == 1 {
+                            let _ = StateSyncCodec.read_response(&protocol, &mut io).await;
+                        } else if let Ok(req) =
+                            StateSyncCodec.read_request(&protocol, &mut io).await
+                        {
+                            let count = i128::from(req.to_view) - i128::from(req.from_view) + 1;
+                            let allowed = 1..=i128::from(MAX_BLOCKS_PER_SYNC_REQUEST);
+                            assert_eq!(req.validate().is_ok(), allowed.contains(&count), "{req:?}");
+                            whole_view_space |= (req.from_view, req.to_view) == (0, u64::MAX);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(whole_view_space, "the longest range is among the cases");
     }
 
     #[tokio::test]
