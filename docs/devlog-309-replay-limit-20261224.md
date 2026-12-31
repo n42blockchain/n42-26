@@ -132,3 +132,21 @@ with a record that must not be there, which is refused. It is now taken out only
 **State.** Done, with tests for a kill at each step, a full disk, a damaged export and a single export
 (`qmdb_state_root/exports_tests.rs`). The log of a node that is never started again still grows; that is bounded by the
 limit above.
+
+# The replay base is a second name of the base file (2026-12-31)
+
+**Decision.** Every start wrote the tree of its base once more, to `<path>.replay.base.qmdb`, so that the running node has a
+file that no export replaces. A hard link does the same without writing the tree: the file stays as long as one of its
+names does.
+
+**Why the shared file cannot change.** Whoever writes a base file or an export makes a new file under a temporary name and
+gives it the name afterwards; nothing opens either name for writing or shortens it in place. This holds for the program
+before this one too. Removing an old export takes one name away and leaves the other.
+
+**Steps.** The header of the base file must name the block and root of this start. The link is made as `.qmdb.link`, takes
+the name of the replay base, and the folder is synced. After a `kill -9` between the steps the next start makes the link
+again. Where no link can be made (another file system, one without links, a full folder) the tree is written as before,
+with a line in the log.
+
+**State.** Done, with tests for the shared file, the way back to writing, and a kill after the link and after the rename.
+A start with 2,000,000 live entries writes 219 MB less.
