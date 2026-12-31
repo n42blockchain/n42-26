@@ -44,6 +44,13 @@ block read, with the values before the block. Phones can still verify this form
 read log of `mobile_packet.rs`. `tests/stream_v2_pipeline.rs` collects, encodes
 and verifies both forms of the same blocks.
 
+An account that the block changes without reading it, such as the receiver of a
+reward, is in the state diff but not in the witness. A phone can still check
+such a block: it executes the transactions and compares the receipts root, and
+rewards are paid after the last transaction. An account that a transaction reads
+is in the witness. The phone doesn't check the reward itself or the state root;
+neither packet carries the block's withdrawals.
+
 ### `mobile_packet.rs`
 
 Collects the `StreamPacket` (V2) that phones receive, and broadcasts it.

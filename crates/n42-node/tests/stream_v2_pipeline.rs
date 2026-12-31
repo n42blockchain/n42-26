@@ -8,6 +8,10 @@
 
 use alloy_consensus::{Header, TxLegacy};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountInfo, CacheDB, EmptyDB},
+};
 use n42_execution::{
     read_log::{ReadLogDatabase, ReadLogEntry, encode_read_log},
     state_diff::{AccountChangeType, StateDiff},
@@ -20,10 +24,6 @@ use reth_evm_ethereum::EthEvmConfig;
 use reth_execution_types::BlockExecutionOutput;
 use reth_primitives_traits::RecoveredBlock;
 use reth_testing_utils::generators::sign_tx_with_key_pair;
-use evm2::{
-    bytecode::Bytecode,
-    evm::{AccountInfo, CacheDB, EmptyDB},
-};
 use secp256k1::{Keypair, SecretKey};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,7 +130,8 @@ fn encode_transfer_call(to: Address, amount: U256) -> Bytes {
 }
 
 fn test_key_pair(seed: u8) -> Keypair {
-    let secret_key = SecretKey::from_secret_bytes([seed; 32]).expect("test secret key should be valid");
+    let secret_key =
+        SecretKey::from_secret_bytes([seed; 32]).expect("test secret key should be valid");
     Keypair::from_secret_key(&secret_key)
 }
 
@@ -864,7 +865,10 @@ fn test_v2_selfdestruct_cancun_same_tx_delete_vs_pre_cancun() {
 //     → decode_stream_packet → verify_block_stream → receipts_root match
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use alloy_eips::{Decodable2718, Encodable2718};
+use alloy_eips::{
+    Decodable2718, Encodable2718,
+    eip4895::{Withdrawal, Withdrawals},
+};
 use alloy_rlp::{Decodable, Encodable};
 use n42_execution::{N42EvmConfig, execute_block_full};
 use n42_mobile::code_cache::CodeCache;
@@ -876,6 +880,16 @@ use n42_mobile::verifier::{verify_block, verify_block_stream};
 use n42_node::packet_builder::build_verification_packet;
 use n42_tx_types::N42TxEnvelope;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
+
+/// The block's reward, to an account that no transaction reads.
+fn reward() -> Withdrawals {
+    vec![Withdrawal {
+        address: Address::repeat_byte(0x4E),
+        amount: 7,
+        ..Default::default()
+    }]
+    .into()
+}
 
 /// Execute on IDC with ReadLogDatabase, build StreamPacket, encode to wire format,
 /// compress with zstd, decompress, decode, verify with verify_block_stream.
@@ -904,7 +918,7 @@ fn run_full_v2_packet_test(
                 body: BlockBody {
                     transactions: transactions.clone(),
                     ommers: vec![],
-                    withdrawals: None,
+                    withdrawals: Some(reward()),
                 },
             },
             senders.clone(),
@@ -929,7 +943,7 @@ fn run_full_v2_packet_test(
             body: BlockBody {
                 transactions: transactions.clone(),
                 ommers: vec![],
-                withdrawals: None,
+                withdrawals: Some(reward()),
             },
         },
         senders,
@@ -1088,15 +1102,24 @@ fn collect_keyed_packet(base_db: CacheDB<EmptyDB>, packet: &StreamPacket) -> Ver
                 .map(|tx| N42TxEnvelope::decode_2718(&mut &tx[..]).expect("transaction decodes"))
                 .collect(),
             ommers: vec![],
-            withdrawals: None,
+            withdrawals: Some(reward()),
         },
     };
-    let block = RecoveredBlock::try_recover_sealed(SealedBlock::seal_slow(block))
-        .expect("senders recover");
+    let block =
+        RecoveredBlock::try_recover_sealed(SealedBlock::seal_slow(block)).expect("senders recover");
     let executed = execute_block_full(&N42EvmConfig::new(test_chain_spec()), base_db, &block)
         .expect("recording execution should succeed");
-    build_verification_packet(&executed.witness, block.sealed_block(), &[])
-        .expect("packet should build")
+    let paid = reward()[0].address;
+    assert!(executed.diff.accounts.contains_key(&paid));
+    let packet = build_verification_packet(&executed.witness, block.sealed_block(), &[])
+        .expect("packet should build");
+    assert!(
+        packet
+            .witness_accounts
+            .iter()
+            .all(|account| account.address != paid)
+    );
+    packet
 }
 
 // ─── Test: Full V2 packet path — ETH transfer ──────────────────────────────
