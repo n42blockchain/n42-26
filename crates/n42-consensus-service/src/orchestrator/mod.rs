@@ -1610,6 +1610,8 @@ pub struct ConsensusService {
     body_ahead: bool,
     /// Bodies held until their proposal names them.
     bodies_ahead: Vec<body_ahead::Held>,
+    /// The last body ahead that was refused.
+    body_ahead_refused: Option<B256>,
     /// V14-1 signed view report (Profile-1 validators): `None` disables it.
     view_report: Option<view_report::ViewReportNode>,
     /// TC gap `/rpc/view_cert/1` (Profile-1 validators): `None` disables it.
@@ -4284,6 +4286,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             body_ahead: body_ahead::enabled(),
             bodies_ahead: Vec::new(),
+            body_ahead_refused: None,
             view_report: None,
             view_cert: None,
             consensus_msg: consensus_msg::ConsensusMsgNode::default(),
@@ -4595,6 +4598,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             body_ahead: body_ahead::enabled(),
             bodies_ahead: Vec::new(),
+            body_ahead_refused: None,
             view_report: None,
             view_cert: None,
             consensus_msg: consensus_msg::ConsensusMsgNode::default(),
@@ -6771,10 +6775,7 @@ impl ConsensusService {
             self.remember_h2_v4_block_view(block_hash, view);
             // T1: without the Gov5 copy the frame-reference block data
             // carries the proposed block; do not fetch a copy that is not sent.
-            if !self.pending_block_data.contains_key(&block_hash)
-                && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
-                && !execution_bridge::gov5_copy_off_enabled()
-            {
+            if self.wants_proposed_block(block_hash, execution_bridge::gov5_copy_off_enabled()) {
                 self.request_h2_v4_gov5_block(source, block_hash);
             }
         }

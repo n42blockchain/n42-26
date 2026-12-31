@@ -5,9 +5,11 @@ use n42_network::PeerId;
 
 const TRAILER: &[u8] = b"N42BHA02";
 
+const PARENT: B256 = B256::repeat_byte(0x01);
+
 fn block(view: u64, byte: u8) -> (B256, BlockDataBroadcast) {
     let hash = B256::repeat_byte(byte);
-    let payload = test_execution_data(B256::repeat_byte(0x01), hash);
+    let payload = test_execution_data(PARENT, hash);
     let block = BlockDataBroadcast {
         block_hash: hash,
         view,
@@ -126,6 +128,42 @@ async fn a_body_behind_its_proposal_is_not_held() {
     arrive(&mut orch, lead, body).await;
     assert!(orch.bodies_ahead.is_empty());
     assert_eq!(imports(&mock, 1).await, [hash]);
+}
+
+/// A body refused before its proposal is asked for when the proposal comes,
+/// also where the voter otherwise waits for the push, and its voter still
+/// votes in that view. A body that is held is not asked for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_voter_that_refused_the_body_still_votes_in_its_view() {
+    let (hash, body) = ahead(2, 0x71);
+    let mut orch = super::native_vote_extends_justify::follower_with_proposal(hash, PARENT);
+    let mock =
+        Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    orch.el = Some(mock);
+    orch.head_block_hash = PARENT;
+    orch.body_ahead = true;
+    assert!(orch.wants_proposed_block(hash, false));
+    assert!(!orch.wants_proposed_block(hash, true), "its push may still come");
+    arrive(&mut orch, PeerId::random(), body.clone()).await;
+    assert!(orch.bodies_ahead.is_empty());
+    assert!(orch.wants_proposed_block(hash, true));
+    assert_eq!(super::native_vote_extends_justify::votes(&mut orch), 0);
+
+    orch.handle_block_data(body[..body.len() - TRAILER.len()].to_vec()).await;
+    assert!(!orch.wants_proposed_block(hash, true), "it is here");
+    let done = tokio::time::timeout(Duration::from_secs(5), orch.eager_import_done_rx.recv())
+        .await
+        .expect("imported")
+        .expect("open");
+    let (done_hash, timestamp, parent, number, wire, staking) = done;
+    orch.handle_eager_import_done(done_hash, timestamp, parent, number, wire, staking).await;
+    assert_eq!(orch.engine.current_view(), 2);
+    assert_eq!(super::native_vote_extends_justify::votes(&mut orch), 1);
+
+    let (mut orch, _, lead, _, view) = voter();
+    let (hash, body) = ahead(view + 1, 0x72);
+    arrive(&mut orch, lead, body).await;
+    assert!(!orch.wants_proposed_block(hash, false), "held");
 }
 
 /// What the leader sends is the ordinary block data and the trailer; the copy

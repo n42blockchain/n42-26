@@ -96,8 +96,13 @@ impl ConsensusService {
         let current = self.engine.current_view();
         let refused = match named {
             _ if self.profile1.is_some() => "off",
-            _ if oversized => "size",
             Err(_) => "malformed",
+            _ if oversized => "size",
+            Ok((hash, view)) if self.pending_executions.contains(&hash) => {
+                info!(target: "n42::cl::exec_bridge", %hash, view, named = true, "body ahead arrived");
+                self.handle_block_data(data).await;
+                return;
+            }
             Ok((_, view)) if view != current && Some(view) != current.checked_add(1) => "view",
             Ok((_, view))
                 if !self
@@ -107,19 +112,27 @@ impl ConsensusService {
             {
                 "not_leader"
             }
-            Ok((hash, _)) if self.pending_executions.contains(&hash) => {
-                self.handle_block_data(data).await;
-                return;
-            }
             Ok((hash, _)) if self.bodies_ahead.iter().any(|held| held.hash == hash) => "held",
             Ok(_) if self.bodies_ahead.len() >= MAX_HELD => "full",
             Ok((hash, view)) => {
+                info!(target: "n42::cl::exec_bridge", %hash, view, named = false, "body ahead arrived");
                 self.bodies_ahead.push(Held { view, hash, data });
                 return;
             }
         };
+        self.body_ahead_refused = named.ok().map(|(hash, _)| hash);
         metrics::counter!("n42_body_ahead_refused_total", "reason" => refused).increment(1);
-        debug!(target: "n42::cl::exec_bridge", %source, refused, "body ahead not taken");
+        info!(target: "n42::cl::exec_bridge", %source, refused, "body ahead not taken");
+    }
+
+    /// Whether the proposed block `hash` is to be asked for. With the Gov5 copy
+    /// off (`copy_off`) the leader's push is awaited instead, but a body that
+    /// was refused here is not pushed again.
+    pub(super) fn wants_proposed_block(&self, hash: B256, copy_off: bool) -> bool {
+        !self.pending_block_data.contains_key(&hash)
+            && !self.h2_v4_unbound_blocks.contains_key(&hash)
+            && !self.bodies_ahead.iter().any(|held| held.hash == hash)
+            && (!copy_off || self.body_ahead_refused == Some(hash))
     }
 
     /// The body of the block a proposal named. The others of its view go.

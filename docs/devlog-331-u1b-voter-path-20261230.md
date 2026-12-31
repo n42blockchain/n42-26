@@ -65,3 +65,11 @@ view 结束或提案点了别的哈希，就丢掉。leader 已发过的节点�
 
 **限制。** 只在整块直推且 fanout 覆盖全部投票节点、提前建一块时使用；Profile 1 拒绝这个变量名。落后一个 view 以上的投票节点
 不收提前的正文，要靠原有的补块途径。
+
+**被拒收的正文。** leader 不会重发已发过的节点；测试设置 `N42_GOV5_COPY_OFF=1` 又不让投票节点在提案到达时补取。
+所以记下最后一份被拒收的哈希，提案点名它就立刻补取，该节点仍在本 view 投票（有测试）。提案已点名的正文一律不拒收。
+
+**发送何时返回。** `send_block_direct_reliable` 在字节进入网络队列时返回，不等送达；提案由引擎签发，也不等它。
+
+**已知失败。** `view_entry_journal::the_load_paths_under_test_are_the_pins_code` 在本分支失败：起点 7bca1a7b 的
+`BlockJournal::open` 已与 pin 不同，本次没有改它。

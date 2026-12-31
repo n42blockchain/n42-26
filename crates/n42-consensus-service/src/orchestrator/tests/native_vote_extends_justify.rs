@@ -42,7 +42,7 @@ fn proposal(block: B256, justify: B256, proposer: u8) -> Proposal {
 
 /// Delivers the view-2 proposal to a native follower (index 0) and returns
 /// the service with the outputs drained.
-fn follower_with_proposal(block: B256, justify: B256) -> ConsensusService {
+pub(super) fn follower_with_proposal(block: B256, justify: B256) -> ConsensusService {
     let (engine, output_rx) = make_test_engine_with_validator_count(4, 0);
     let (network, _cmd_rx, _prx) = make_test_network();
     let (_net_event_tx, net_event_rx) = mpsc::channel(64);
@@ -61,7 +61,7 @@ fn follower_with_proposal(block: B256, justify: B256) -> ConsensusService {
     orch
 }
 
-fn votes(orch: &mut ConsensusService) -> usize {
+pub(super) fn votes(orch: &mut ConsensusService) -> usize {
     std::iter::from_fn(|| orch.output_rx.try_recv().ok())
         .filter(|output| {
             matches!(
