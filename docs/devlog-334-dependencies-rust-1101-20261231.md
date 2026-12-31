@@ -42,8 +42,11 @@ Nothing here changes a database or wire format, a consensus answer or a default.
 | tokio | 1.55.0 | 1.55.1 |
 | uuid | 1.30.0 | 1.30.1 |
 
-New in the graph: adler32furious 0.1.2, sirocco 0.4.3 (the new backend of flate2 1.2.0,
-github.com/srijs), and tower-http 0.7.1 (reqwest 0.13.6).
+New in the graph: tower-http 0.7.1 (reqwest 0.13.6).
+
+New in `Cargo.lock` only: sirocco 0.4.3 and adler32furious 0.1.2, the optional backend behind flate2's feature `sirocco`.
+No build contains them (`cargo tree --all-features --target all`); flate2 1.2.0 still runs on miniz_oxide. Both packages are
+ten weeks old and have one owner, so that feature stays off.
 
 ## What stays behind, and why
 
@@ -69,5 +72,6 @@ Clippy 1.101.0 has two new findings, both in `n42-stress`: `extend(drain(..))` b
 
 - Done: clippy over all targets with 1.100.0 (after the update) and 1.101.0; tests of n42-primitives, n42-tx-types,
   n42-consensus, n42-network, n42-execution and n42-stress.
-- Open when this was written: the full CI on the last commit (consensus and PQ vectors, EEST in-process), and one member
-  of the new build beside members of the old one on a throwaway chain.
+- Done on 928a551c: the full CI (consensus and PQ vectors, EEST in-process), and one member of the new build beside six of
+  974ade72 on a throwaway chain: back on its old database, it proposed 16 blocks; 241 blocks and all receipts equal.
+- Not covered: a fresh sync of the new build, and other clients beside it.
