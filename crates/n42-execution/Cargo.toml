@@ -30,7 +30,6 @@ evm2-macros.workspace = true
 blake3.workspace = true
 
 serde.workspace = true
-eyre.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 metrics.workspace = true

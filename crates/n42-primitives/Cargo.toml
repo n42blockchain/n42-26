@@ -19,7 +19,6 @@ serde.workspace = true
 bincode.workspace = true
 
 # reth
-reth-ethereum-primitives.workspace = true
 reth-primitives-traits.workspace = true
 
 # Error

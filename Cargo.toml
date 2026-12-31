@@ -44,7 +44,6 @@ n42-consensus-service = { path = "crates/n42-consensus-service" }
 n42-el-rpc = { path = "crates/n42-el-rpc" }
 n42-execution = { path = "crates/n42-execution" }
 n42-mobile = { path = "crates/n42-mobile" }
-n42-mobile-ffi = { path = "crates/n42-mobile-ffi" }
 n42-network = { path = "crates/n42-network" }
 n42-node = { path = "crates/n42-node" }
 n42-jmt = { path = "crates/n42-jmt" }
@@ -86,7 +85,6 @@ reth-tracing = { path = "../reth/crates/tracing" }
 reth-storage-errors = { path = "../reth/crates/storage/errors" }
 reth-trie-common = { path = "../reth/crates/trie/common", features = ["serde"] }
 reth-trie = { path = "../reth/crates/trie/trie" }
-reth-trie-sparse = { path = "../reth/crates/trie/sparse" }
 reth-eth-wire = { path = "../reth/crates/net/eth-wire" }
 reth-network = { path = "../reth/crates/net/network" }
 reth-network-api = { path = "../reth/crates/net/network-api" }
@@ -212,7 +210,6 @@ zstd = "0.14"
 tempfile = "3"
 
 # Misc
-auto_impl = "1.0"
 derive_more = { version = "2", default-features = false, features = ["full"] }
 
 # ── Build profiles ──────────────────────────────────────────────
