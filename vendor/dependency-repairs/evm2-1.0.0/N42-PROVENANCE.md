@@ -81,6 +81,16 @@ can pay where the block gas limit is higher and Osaka's cap is not active, as in
 `n42.json`; the block would then get another result. Test: `n42-rs`
 `crates/n42/engine-types/src/upfront_overflow.rs`, `gas_alone_bounds_the_memory_of_a_frame`.
 
+Fourth repair, order of two checks (text of a refusal only):
+
+- `ethereum/eip7702.rs`: the empty authorization list is refused after the chain id is checked,
+  as the execution specs do (`check_transaction`), not before it.
+
+Why: a type-4 transaction with both faults is invalid either way, but the reason named differs
+from the standard's (EEST `test_invalid_chain_id`, tx_type_4). Test: n42-26
+`crates/n42-execution/tests/evm2_upfront_overflow.rs`,
+`a_wrong_chain_id_is_named_before_an_empty_authorization_list`.
+
 Re-applying on an evm2 upgrade (new version R):
 
 1. If upstream evm2 has gained its own embedder switch for the EIP-8282 calls (or gates
