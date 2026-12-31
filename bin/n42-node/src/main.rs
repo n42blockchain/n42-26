@@ -4591,8 +4591,6 @@ fn main() {
 
                     connect_trusted_peers(&net_handle);
 
-                    // Register node-side hooks the consensus-service driver calls
-                    // back into (ingest virtual-block-credit arming).
                     let mut observer = ObserverOrchestrator::new(
                         net_handle,
                         net_event_rx,
@@ -5770,9 +5768,6 @@ fn main() {
                         }),
                     );
                 }
-
-                // Register node-side hooks the consensus-service driver calls back
-                // into (ingest virtual-block-credit arming).
 
                 // A key that shares its machine with the execution owner asks
                 // the owner instead of executing (import once per host).

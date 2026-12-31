@@ -92,7 +92,6 @@ impl std::fmt::Debug for SenderWarmup {
     }
 }
 
-/// Default pool size: a quarter of the cores, between one and four.
 /// The pool's threads: a quarter of the cores, one to four.
 pub fn sender_warmup_threads() -> usize {
     std::thread::available_parallelism()
