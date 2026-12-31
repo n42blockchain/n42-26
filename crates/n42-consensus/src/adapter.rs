@@ -885,7 +885,6 @@ mod tests {
     use n42_chainspec::ValidatorInfo;
     use n42_primitives::{BlsSecretKey, bls::AggregateSignature, consensus::QuorumCertificate};
 
-    use crate::extra_data::{encode_qc_to_extra_data, extract_qc_from_extra_data};
     use crate::protocol::quorum::{
         commit_signing_message, signing_message, verify_commit_qc, verify_qc,
     };
@@ -1430,12 +1429,7 @@ mod tests {
             signers,
         };
 
-        let extra_data = encode_qc_to_extra_data(&qc).unwrap();
-        let extracted = extract_qc_from_extra_data(&extra_data)
-            .expect("extraction should succeed")
-            .expect("should contain a QC");
-
-        let result = verify_qc(&extracted, &vs);
+        let result = verify_qc(&qc, &vs);
         assert!(result.is_ok());
     }
 
@@ -1464,27 +1458,11 @@ mod tests {
             signers,
         };
 
-        let extra_data = encode_qc_to_extra_data(&qc).unwrap();
-        let extracted = extract_qc_from_extra_data(&extra_data).unwrap().unwrap();
+        assert!(verify_qc(&qc, &vs).is_err());
 
-        assert!(verify_qc(&extracted, &vs).is_err());
-
-        let fallback_result = verify_qc(&extracted, &vs)
-            .or_else(|_| verify_commit_qc(&extracted, &vs, &changes_hash));
+        let fallback_result = verify_qc(&qc, &vs)
+            .or_else(|_| verify_commit_qc(&qc, &vs, &changes_hash));
         assert!(fallback_result.is_ok());
-    }
-
-    #[test]
-    fn test_no_qc_in_extra_data_is_acceptable() {
-        use alloy_primitives::Bytes;
-
-        let result = extract_qc_from_extra_data(&Bytes::new());
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
-
-        let result = extract_qc_from_extra_data(&Bytes::from_static(b"some other data"));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
     }
 
     /// `refusedConfigs` of gov5's reward vectors: each `change`, made to the

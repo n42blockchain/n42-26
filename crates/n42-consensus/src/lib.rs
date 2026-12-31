@@ -11,7 +11,6 @@ mod adapter;
 pub mod committed_head;
 pub mod committee_pool;
 pub mod error;
-pub mod extra_data;
 pub mod gov5_native_header;
 pub mod gov5_rewards;
 pub mod profile1_wire;

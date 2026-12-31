@@ -13,8 +13,6 @@ use n42_twig_core::TwigSnapshot;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
-use tracing::debug;
 
 /// Read all `(version, StateDiff)` records from a WAL file (empty if absent).
 ///
@@ -184,7 +182,6 @@ pub struct PersistentTwig {
     wal: File,
     snapshot_interval: u64,
     last_snapshot_version: u64,
-    pending_flush: Option<JoinHandle<eyre::Result<()>>>,
     /// Set once a WAL append or apply fails: the sink is poisoned and refuses
     /// every further apply, so it can never silently produce a root that has
     /// diverged from healthy nodes (F1a/F1b). Carries the failing version +
@@ -253,7 +250,6 @@ impl PersistentTwig {
             wal,
             snapshot_interval: snapshot_interval.max(1),
             last_snapshot_version,
-            pending_flush: None,
             poisoned: None,
             restored_from_disk: snapshot_present || replayed > 0,
         })
@@ -267,11 +263,6 @@ impl PersistentTwig {
     /// Whether the sink has been poisoned by a WAL/apply failure.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.is_some()
-    }
-
-    /// The reason this sink was poisoned, if any.
-    pub fn poison_reason(&self) -> Option<&str> {
-        self.poisoned.as_deref()
     }
 
     /// Whether any state was restored from a snapshot or WAL on open. When true,
@@ -317,7 +308,6 @@ impl PersistentTwig {
                 "Twig sink is poisoned, refusing apply: {reason}"
             ));
         }
-        self.join_pending()?;
         let next_version = self.inner.version() + 1;
         if let Err(e) = self.append_wal(next_version, diff) {
             // WAL append is the only fallible step before memory mutation; on
@@ -398,7 +388,6 @@ impl PersistentTwig {
                 "Twig sink is poisoned, refusing checkpoint/WAL truncation: {reason}"
             ));
         }
-        self.join_pending()?;
         let snapshot = self.inner.snapshot();
         let version = snapshot.version;
         if let Err(error) =
@@ -412,47 +401,6 @@ impl PersistentTwig {
         Ok(())
     }
 
-    /// Background snapshot flush: serialization + IO off the apply path.
-    ///
-    /// It does not truncate the WAL because the snapshot is not yet durable when the
-    /// method returns.
-    pub fn flush_background(&mut self) -> eyre::Result<()> {
-        if let Some(reason) = &self.poisoned {
-            return Err(eyre::eyre!(
-                "Twig sink is poisoned, refusing background checkpoint: {reason}"
-            ));
-        }
-        self.join_pending()?;
-        let snapshot = self.inner.snapshot();
-        self.last_snapshot_version = snapshot.version;
-        let path = self.snapshot_path.clone();
-        debug!(
-            target: "n42::jmt",
-            version = snapshot.version,
-            entries = twig_snapshot_entry_count(&snapshot),
-            "spawning background Twig snapshot flush"
-        );
-        self.pending_flush = Some(std::thread::spawn(move || {
-            save_twig_snapshot(&path, &snapshot)
-        }));
-        Ok(())
-    }
-
-    /// Wait for any in-flight background flush, propagating its result.
-    pub fn join_pending(&mut self) -> eyre::Result<()> {
-        if let Some(handle) = self.pending_flush.take()
-            && let Err(error) = handle
-                .join()
-                .map_err(|_| eyre::eyre!("snapshot flush thread panicked"))
-                .and_then(|result| result)
-        {
-            let reason = format!("Twig background checkpoint failed: {error}");
-            self.poisoned = Some(reason.clone());
-            return Err(eyre::eyre!(reason));
-        }
-        Ok(())
-    }
-
     /// Test-only: swap the WAL handle for a read-only one so the next append
     /// deterministically fails, exercising the F1a rollback + F1b poison path.
     #[cfg(test)]
@@ -462,12 +410,6 @@ impl PersistentTwig {
             .read(true)
             .open(wal_path)
             .expect("reopen WAL read-only");
-    }
-}
-
-impl Drop for PersistentTwig {
-    fn drop(&mut self) {
-        let _ = self.join_pending();
     }
 }
 

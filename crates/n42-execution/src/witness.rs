@@ -82,14 +82,6 @@ impl ExecutionWitness {
         }
     }
 
-    /// Returns the approximate total size of bytecodes in the witness (bytes).
-    ///
-    /// Useful for capacity planning and monitoring packet sizes before
-    /// compaction and transmission to mobile devices.
-    pub fn total_code_bytes(&self) -> usize {
-        self.codes.iter().map(|c| c.len()).sum()
-    }
-
     /// Compacts the witness by excluding cached bytecodes.
     /// Removes bytecodes from `cached_code_hashes` to reduce transmission size.
     pub fn compact(&self, cached_code_hashes: &HashSet<B256>) -> CompactWitness {
@@ -365,24 +357,6 @@ mod tests {
         assert!(compact.uncached_codes.is_empty());
         assert_eq!(compact.cached_code_hashes.len(), 1);
         assert_eq!(compact.cached_code_hashes[0], hash);
-    }
-
-    #[test]
-    fn test_total_code_bytes() {
-        let witness = ExecutionWitness {
-            hashed_state: HashedPostState::default(),
-            codes: vec![
-                bytecode(&[0xAA; 100]),
-                bytecode(&[0xBB; 200]),
-                bytecode(&[0xCC; 50]),
-            ],
-            keys: vec![],
-            lowest_block_number: None,
-        };
-        assert_eq!(witness.total_code_bytes(), 350);
-
-        let empty = ExecutionWitness::default();
-        assert_eq!(empty.total_code_bytes(), 0);
     }
 
     #[test]

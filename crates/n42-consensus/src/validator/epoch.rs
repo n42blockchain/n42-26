@@ -831,26 +831,6 @@ impl EpochManager {
         self.commit_pending_changes()
     }
 
-    /// Clears all pending validator changes without committing them.
-    ///
-    /// Called when a follower receives a proposal with no `validator_changes`
-    /// — any locally queued changes must be discarded to stay consistent
-    /// with the leader (which chose not to include changes).
-    pub fn clear_pending_changes(&mut self) {
-        if self.has_pending_changes() {
-            let adds = self.pending_adds.len();
-            let removes = self.pending_removes.len();
-            self.pending_adds.clear();
-            self.pending_removes.clear();
-            tracing::warn!(
-                target: "n42::cl::epoch",
-                adds,
-                removes,
-                "discarded local pending validator changes (leader proposal had none)"
-            );
-        }
-    }
-
     /// Returns a reference to the staged next validator set, if any.
     ///
     /// Used to pre-check whether the local validator key will be present
@@ -1688,19 +1668,6 @@ mod tests {
             em.peek_next_set().unwrap().len(),
             em2.peek_next_set().unwrap().len()
         );
-    }
-
-    #[test]
-    fn test_clear_pending_changes() {
-        let infos = make_validator_infos(5);
-        let vs = ValidatorSet::new(&infos[..4], 1);
-        let mut em = EpochManager::with_epoch_length(vs, 10);
-        em.propose_add_validator(infos[4].clone()).unwrap();
-        assert!(em.has_pending_changes());
-
-        em.clear_pending_changes();
-        assert!(!em.has_pending_changes());
-        assert!(em.pending_changes_for_proposal().is_none());
     }
 
     #[test]
