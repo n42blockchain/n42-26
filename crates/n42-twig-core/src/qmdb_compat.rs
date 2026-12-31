@@ -1263,6 +1263,12 @@ impl QmdbCompatTree {
         }
     }
 
+    /// Room for `slots` more appends, so that a long run never holds the old and
+    /// the new array at once. Room not written to takes no memory.
+    pub fn reserve_slots(&mut self, slots: usize) {
+        self.entries.reserve_exact(slots);
+    }
+
     pub fn next_slot(&self) -> u64 {
         self.next_slot
     }

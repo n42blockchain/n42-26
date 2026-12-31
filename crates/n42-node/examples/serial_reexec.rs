@@ -192,6 +192,7 @@ fn main() -> eyre::Result<()> {
     // allocation, both checked against the stored block zero.
     let mut tree = qmdb_state::gov5_qmdb_genesis_tree(&genesis)
         .map_err(|error| eyre::eyre!("genesis tree: {error}"))?;
+    tree.reserve_slots(1 << 29);
     let genesis_header = provider
         .header_by_number(0)?
         .ok_or_else(|| eyre::eyre!("no block 0"))?;
