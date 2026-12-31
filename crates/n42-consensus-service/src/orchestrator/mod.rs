@@ -1,5 +1,6 @@
 mod ahead;
 pub(crate) mod bad_block_cache;
+mod body_ahead;
 mod consensus_loop;
 mod consensus_msg;
 mod execution_bridge;
@@ -1605,10 +1606,10 @@ pub struct ConsensusService {
     tx_broadcast_rx: Option<mpsc::Receiver<Vec<u8>>>,
     committed_blocks: VecDeque<CommittedBlock>,
     connected_peers: HashSet<PeerId>,
-    /// Whether transaction lists ahead of their blocks are taken.
+    /// Whether bodies ahead of their proposals are taken.
     body_ahead: bool,
-    /// The view the list held by the execution layer was received in.
-    body_ahead_view: Option<u64>,
+    /// Bodies held until their proposal names them.
+    bodies_ahead: Vec<body_ahead::Held>,
     /// V14-1 signed view report (Profile-1 validators): `None` disables it.
     view_report: Option<view_report::ViewReportNode>,
     /// TC gap `/rpc/view_cert/1` (Profile-1 validators): `None` disables it.
@@ -4281,8 +4282,8 @@ impl ConsensusService {
             tx_broadcast_rx: None,
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
-            body_ahead: crate::el::body_ahead_enabled(),
-            body_ahead_view: None,
+            body_ahead: body_ahead::enabled(),
+            bodies_ahead: Vec::new(),
             view_report: None,
             view_cert: None,
             consensus_msg: consensus_msg::ConsensusMsgNode::default(),
@@ -4592,8 +4593,8 @@ impl ConsensusService {
             tx_broadcast_rx: None,
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
-            body_ahead: crate::el::body_ahead_enabled(),
-            body_ahead_view: None,
+            body_ahead: body_ahead::enabled(),
+            bodies_ahead: Vec::new(),
             view_report: None,
             view_cert: None,
             consensus_msg: consensus_msg::ConsensusMsgNode::default(),
@@ -6903,8 +6904,8 @@ impl ConsensusService {
             }
             NetworkEvent::BlockAnnouncement { source, data } => {
                 tracing::debug!(target: "n42::cl::orchestrator", %source, bytes = data.len(), "received block data broadcast");
-                if frame_ref::is_body_ahead(&data) {
-                    self.handle_body_ahead(source, data);
+                if self.body_ahead && body_ahead::is_body_ahead(&data) {
+                    self.handle_body_ahead(source, data).await;
                 } else {
                     self.handle_block_data(data).await;
                 }
@@ -7251,6 +7252,8 @@ mod tests {
         gov5_tx_publishes: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
         /// Every copy of a block body that left the node, by path.
         block_publishes: Arc<Mutex<Vec<&'static str>>>,
+        /// The bytes of the last block body sent directly.
+        last_block_direct: Arc<Mutex<Vec<u8>>>,
         /// TC gap: `(peer, view)` of each view-cert request sent.
         view_cert_requests: Arc<Mutex<Vec<(n42_network::PeerId, u64)>>>,
         /// TC gap: each view-cert answer, by request id.
@@ -7331,8 +7334,6 @@ mod tests {
         /// forkchoiceUpdated arrives (E14 order).
         rpc_head: Arc<Mutex<Option<crate::committed_head::CommittedHeadHandle>>>,
         rpc_heads_at_fcu: Arc<Mutex<Vec<Option<B256>>>>,
-        /// Transaction lists ahead: "prepare" and "drop" in call order.
-        ahead_calls: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl MockExecutionLayer {
@@ -7349,7 +7350,6 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
-                ahead_calls: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -7374,7 +7374,6 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
-                ahead_calls: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -7399,7 +7398,6 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
-                ahead_calls: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -7452,14 +7450,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ExecutionLayer for MockExecutionLayer {
-        fn prepare_transactions_ahead(&self, _list: crate::el::TransactionsAhead) {
-            self.ahead_calls.lock().expect("mock lock").push("prepare");
-        }
-
-        fn drop_transactions_ahead(&self) {
-            self.ahead_calls.lock().expect("mock lock").push("drop");
-        }
-
         async fn new_payload(
             &self,
             payload: ExecutionData,
@@ -8002,9 +7992,10 @@ mod tests {
         async fn send_block_direct_reliable(
             &self,
             _peer: n42_network::PeerId,
-            _data: Arc<Vec<u8>>,
+            data: Arc<Vec<u8>>,
         ) -> Result<(), n42_network::NetworkError> {
             self.block_publishes.lock().expect("mock publishes lock").push("block_direct");
+            *self.last_block_direct.lock().expect("mock block lock") = data.to_vec();
             Ok(())
         }
 
@@ -13819,54 +13810,6 @@ mod tests {
         assert_eq!(mock.new_payload_hashes(), vec![honest_hash]);
     }
 
-    /// A transaction list ahead reaches the execution layer only from the
-    /// next leader's peer, touches no block state, and is dropped after its
-    /// block's view.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_body_ahead_is_a_hint_from_the_next_leader_only() {
-        let (engine, output_rx) = make_test_engine();
-        let leader = engine.leader_index_of_view(engine.current_view() + 1);
-        let (next_leader, other) = (n42_network::PeerId::random(), n42_network::PeerId::random());
-        let network = MockConsensusNetwork::with_peers(vec![(leader, next_leader), (9, other)]);
-        let (_net_event_tx, net_event_rx) = mpsc::channel(8);
-        let mock = Arc::new(MockExecutionLayer::new(
-            PayloadStatusEnum::Valid,
-            PayloadStatusEnum::Valid,
-        ));
-        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.el = Some(mock.clone());
-        let calls = || mock.ahead_calls.lock().unwrap().clone();
-        let list = frame_ref::BODY_AHEAD_MAGIC.to_vec();
-        let announce = |source, data: &[u8]| NetworkEvent::BlockAnnouncement {
-            source,
-            data: data.to_vec(),
-        };
-
-        assert!(!orch.body_ahead, "off by default");
-        orch.handle_network_event(announce(next_leader, &list)).await;
-        assert!(calls().is_empty());
-
-        orch.body_ahead = true;
-        orch.handle_network_event(announce(other, &list)).await;
-        orch.handle_network_event(announce(n42_network::PeerId::random(), &list)).await;
-        let mut oversized = list.clone();
-        oversized.resize(frame_ref::MAX_BODY_AHEAD_BYTES + 1, 0);
-        orch.handle_network_event(announce(next_leader, &oversized)).await;
-        assert!(calls().is_empty(), "wrong peers and an oversized list");
-
-        orch.handle_network_event(announce(next_leader, &list)).await;
-        assert_eq!(calls(), ["prepare"]);
-        assert!(orch.pending_block_data.is_empty());
-        assert!(mock.new_payload_hashes().is_empty());
-
-        let view = orch.engine.current_view();
-        orch.drop_stale_body_ahead(view + 1);
-        assert_eq!(calls(), ["prepare"], "its block's view has just begun");
-        orch.drop_stale_body_ahead(view + 2);
-        orch.drop_stale_body_ahead(view + 3);
-        assert_eq!(calls(), ["prepare", "drop"]);
-    }
-
     /// `BlockDataBroadcast` is unsigned and its timestamp sits outside the block
     /// hash. It must not move the floor the next leader build is stamped from,
     /// or one gossip message drags chain time arbitrarily far forward.
@@ -15324,6 +15267,9 @@ mod tests {
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;
+
+    /// A block sent before its proposal.
+    mod body_ahead;
 
     /// RB-1 (perf/n42-26-e1): a delegated key's header vote.
     mod e1_header_vote {

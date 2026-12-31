@@ -1139,51 +1139,6 @@ impl ConsensusService {
         });
     }
 
-    /// A transaction list sent ahead of its block (`N42_BODY_AHEAD=1`): a
-    /// hint for the execution layer, taken only from the peer of the next
-    /// view's leader. Nothing is cached, reported or imported here.
-    pub(super) fn handle_body_ahead(&mut self, source: n42_network::PeerId, data: Vec<u8>) {
-        let view = self.engine.current_view();
-        let leader = self.engine.leader_index_of_view(view + 1);
-        let refused = if !self.body_ahead || self.profile1.is_some() {
-            Some("off")
-        } else if data.len() > super::frame_ref::MAX_BODY_AHEAD_BYTES {
-            Some("size")
-        } else if !self.network.all_validator_peers().contains(&(leader, source)) {
-            Some("not_next_leader")
-        } else {
-            None
-        };
-        if let Some(reason) = refused {
-            metrics::counter!("n42_body_ahead_refused_total", "reason" => reason).increment(1);
-            return;
-        }
-        let Some(el) = self.el.as_ref() else {
-            return;
-        };
-        self.body_ahead_view = Some(view);
-        el.prepare_transactions_ahead(Box::new(move || {
-            super::frame_ref::expand_body_ahead(&data, n42_tx_types::FrameStore::global())
-                .inspect_err(|error| {
-                    metrics::counter!("n42_body_ahead_refused_total", "reason" => "list")
-                        .increment(1);
-                    debug!(target: "n42::cl::exec_bridge", %error, "transaction list ahead not usable");
-                })
-                .ok()
-        }));
-    }
-
-    /// Drops the list held once its block's view is over: a list received in
-    /// view `v` names the block of `v + 1`.
-    pub(super) fn drop_stale_body_ahead(&mut self, new_view: u64) {
-        if self.body_ahead_view.is_some_and(|received| new_view > received + 1) {
-            self.body_ahead_view = None;
-            if let Some(el) = self.el.as_ref() {
-                el.drop_transactions_ahead();
-            }
-        }
-    }
-
     /// Handles incoming block data from the leader.
     ///
     /// **Async execution optimization**: Instead of executing the block (new_payload)
@@ -3040,13 +2995,15 @@ pub(super) async fn handle_built_payload(
     let push_whole = block_direct_only_enabled() && block_direct_fanout() != usize::MAX;
     let send_frame_refs =
         h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled() && !push_whole;
-    let body_ahead = send_frame_refs
+    let body_ahead = push_whole
+        && network.all_validator_peers().len() <= block_direct_fanout()
+        && execution_output_bytes.is_none()
         && !e1_header_vote_enabled()
         && profile1_seal.is_none()
-        && tx_count >= BODY_AHEAD_MIN_TXS
-        && crate::el::body_ahead_enabled();
+        && tx_count >= super::body_ahead::MIN_TXS
+        && super::body_ahead::enabled();
     let payload_wire = Arc::new(payload_wire);
-    let mut encoded_refs = None;
+    let mut sent_ahead = None;
 
     // 1. Publish permit: the engine signs the Proposal for exactly this
     //    block first (its view reserved durably before the build). If it
@@ -3065,22 +3022,22 @@ pub(super) async fn handle_built_payload(
             emit_started,
         );
         let permitted = if body_ahead {
-            // While the block waits for its view, its transaction list goes
-            // ahead of it: frame roots and runs, nothing of the header.
-            let wire = Arc::clone(&payload_wire);
-            let encode = tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                super::frame_ref::encode_frame_ref_payload(
-                    &wire,
-                    n42_tx_types::FrameStore::global(),
-                )
-                .map(|refs| (refs, started.elapsed().as_millis() as u64))
-            });
-            let (permitted, refs) = permit_beside_body_ahead(permit, encode, |refs| {
-                send_body_ahead(network.clone(), refs)
-            })
-            .await;
-            encoded_refs = refs;
+            // While the block waits for its view, the whole of it goes ahead.
+            let ahead = super::body_ahead::send(
+                network.clone(),
+                Arc::clone(&payload_wire),
+                super::BlockDataBroadcast {
+                    block_hash: hash,
+                    view: current_view,
+                    payload_json: Vec::new(),
+                    timestamp: block_timestamp,
+                    execution_output: None,
+                    leader_ready_unix_ms,
+                    native_header_rlp: native_header_rlp.clone(),
+                },
+            );
+            let (permitted, sent) = tokio::join!(permit, ahead);
+            sent_ahead = sent;
             permitted
         } else {
             permit.await
@@ -3106,7 +3063,7 @@ pub(super) async fn handle_built_payload(
         native_header_rlp,
         build_start,
         send_frame_refs,
-        encoded_refs,
+        sent_ahead,
         own_link,
     ));
     if let Some(validate) = pending_validation {
@@ -3337,72 +3294,6 @@ async fn leader_publish_permit(
     permitted
 }
 
-/// Blocks smaller than this are not named ahead: there is nothing to gain.
-const BODY_AHEAD_MIN_TXS: usize = 10_000;
-
-/// Frame references with the milliseconds their encoding took.
-type EncodedRefs = Option<(super::frame_ref::FrameRefPayload, u64)>;
-
-/// Waits for `permit` while the block's references are encoded, and calls
-/// `send` with them only when they are ready before the permit is answered.
-/// The references are kept for the block's own broadcast.
-async fn permit_beside_body_ahead<S: std::future::Future<Output = ()>>(
-    permit: impl std::future::Future<Output = bool>,
-    encode: tokio::task::JoinHandle<EncodedRefs>,
-    send: impl FnOnce(&super::frame_ref::FrameRefPayload) -> S,
-) -> (bool, EncodedRefs) {
-    tokio::pin!(permit);
-    let mut encode = encode;
-    tokio::select! {
-        biased;
-        permitted = &mut permit => {
-            let refs = if permitted { encode.await.ok().flatten() } else { None };
-            (permitted, refs)
-        }
-        refs = &mut encode => {
-            let refs: EncodedRefs = refs.ok().flatten();
-            let sending = refs.as_ref().map(|(refs, _)| send(refs));
-            let send = async {
-                if let Some(sending) = sending {
-                    sending.await;
-                }
-            };
-            let (permitted, ()) = tokio::join!(permit, send);
-            (permitted, refs)
-        }
-    }
-}
-
-/// Sends the transaction list of `refs` to every validator peer. Best
-/// effort: a follower without it recovers the block when it arrives.
-fn send_body_ahead(
-    network: Arc<dyn ConsensusNetwork>,
-    refs: &super::frame_ref::FrameRefPayload,
-) -> impl std::future::Future<Output = ()> + use<> {
-    let list = super::frame_ref::encode_body_ahead(refs).map(Arc::new);
-    let txs = refs.referenced;
-    async move {
-        let Some(list) = list else {
-            metrics::counter!("n42_body_ahead_sent_total", "outcome" => "not_nameable").increment(1);
-            return;
-        };
-        let peers = network.all_validator_peers();
-        for (_, peer) in &peers {
-            if let Err(error) = network.send_block_direct_reliable(*peer, Arc::clone(&list)).await {
-                debug!(target: "n42::cl::exec_bridge", %peer, %error, "transaction list ahead not sent");
-            }
-        }
-        metrics::counter!("n42_body_ahead_sent_total", "outcome" => "sent").increment(1);
-        info!(
-            target: "n42::cl::exec_bridge",
-            txs,
-            bytes = list.len(),
-            peers = peers.len(),
-            "N42_BODY_AHEAD: transaction list sent before its block's proposal"
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn broadcast_block_data(
     network: Arc<dyn ConsensusNetwork>,
@@ -3416,7 +3307,8 @@ async fn broadcast_block_data(
     native_header_rlp: Option<Vec<u8>>,
     build_start: Instant,
     frame_refs: bool,
-    encoded_refs: EncodedRefs,
+    // What already went to the peers while the block waited for its view.
+    sent_ahead: Option<super::body_ahead::SentAhead>,
     // The parent and number of the execution payload `payload_wire` encodes.
     own_link: Option<(B256, u64)>,
 ) {
@@ -3431,17 +3323,16 @@ async fn broadcast_block_data(
     // RB-1: no peer receives the block, so nothing is frame-referenced or
     // compressed; the full payload is kept for this node only.
     let peers_get_block = !e1_header_vote_enabled();
-    let encoded_refs_ms = encoded_refs.as_ref().map(|(_, ms)| *ms);
     let frame_refs = (frame_refs && peers_get_block)
-        .then(|| match encoded_refs {
-            Some((refs, _)) => Some(refs),
-            None => super::frame_ref::encode_frame_ref_payload(
+        .then(|| {
+            super::frame_ref::encode_frame_ref_payload(
                 payload_wire,
                 n42_tx_types::FrameStore::global(),
-            ),
+            )
         })
         .flatten();
     let compressed = match &frame_refs {
+        _ if sent_ahead.is_some() => Vec::new(),
         Some(_) => payload_wire.to_vec(),
         None if !peers_get_block => payload_wire.to_vec(),
         None => super::compress_execution_payload(payload_wire),
@@ -3459,13 +3350,12 @@ async fn broadcast_block_data(
             loose = refs.loose,
             wire_bytes = refs.bytes.len(),
             full_bytes = payload_wire.len(),
-            encode_ms = encoded_refs_ms.unwrap_or(compress_ms),
-            encoded_before_permit = encoded_refs_ms.is_some(),
+            encode_ms = compress_ms,
             "N42_FRAME_REF: block payload encoded as frame references"
         );
     }
     let raw_len = payload_wire.len();
-    let compressed_len = compressed.len();
+    let compressed_len = sent_ahead.as_ref().map_or(compressed.len(), |sent| sent.payload_len);
     let execution_output_len = execution_output.as_ref().map_or(0, Vec::len);
     let exec_kb = execution_output_len / 1024;
     info!(
@@ -3490,12 +3380,15 @@ async fn broadcast_block_data(
         leader_ready_unix_ms,
         native_header_rlp,
     };
-    let own_copy = match bincode::serialize(&broadcast) {
-        Ok(enc) => Arc::new(enc),
-        Err(e) => {
-            error!(target: "n42::cl::exec_bridge", error = %e, "failed to serialize block data broadcast");
-            return;
-        }
+    let own_copy = match &sent_ahead {
+        Some(sent) => Arc::clone(&sent.envelope),
+        None => match bincode::serialize(&broadcast) {
+            Ok(enc) => Arc::new(enc),
+            Err(e) => {
+                error!(target: "n42::cl::exec_bridge", error = %e, "failed to serialize block data broadcast");
+                return;
+            }
+        },
     };
     if let Some((parent, number)) = own_link {
         super::own_link::note(&own_copy, hash, parent, number);
@@ -3666,6 +3559,9 @@ async fn broadcast_block_data(
         .increment(encoded.len() as u64);
     }
     let send_start = std::time::Instant::now();
+    if let Some(sent) = &sent_ahead {
+        validator_peers.retain(|(_, peer)| !sent.peers.contains(peer));
+    }
     for (idx, peer_id) in &validator_peers {
         if let Err(error) = network
             .send_block_direct_reliable(
@@ -3693,6 +3589,7 @@ async fn broadcast_block_data(
             %hash,
             encoded_kb = encoded.len() / 1024,
             direct_count,
+            sent_ahead = sent_ahead.as_ref().map_or(0, |sent| sent.peers.len()),
             send_ms,
             "N42_DIRECT_PUSH: sent to all validator peers"
         );
@@ -4449,89 +4346,5 @@ mod e1_header_vote_tests {
             rule(ok, ok, ok, off, Some("0"), false, false, 3),
             "executes",
         );
-    }
-}
-
-#[cfg(test)]
-mod body_ahead_tests {
-    use super::*;
-    use crate::orchestrator::frame_ref::FrameRefPayload;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::oneshot;
-
-    fn refs() -> EncodedRefs {
-        let refs = FrameRefPayload {
-            bytes: vec![1],
-            frames: 1,
-            runs: 1,
-            referenced: 1,
-            loose: 0,
-        };
-        Some((refs, 7))
-    }
-
-    /// References ready while the block is held are sent once, before the
-    /// permit's answer, and kept for the broadcast; a refusal still refuses.
-    #[tokio::test]
-    async fn a_held_block_is_named_before_its_permit() {
-        for answer in [true, false] {
-            let sent = AtomicUsize::new(0);
-            let (sent_tx, sent_rx) = oneshot::channel();
-            let encode = tokio::spawn(async { refs() });
-            // The permit is answered only once the list has gone out.
-            let permit = async {
-                sent_rx.await.expect("the list goes out while the permit is open");
-                answer
-            };
-            let (permitted, kept) = permit_beside_body_ahead(permit, encode, |refs| {
-                assert_eq!(refs.referenced, 1);
-                sent.fetch_add(1, Ordering::SeqCst);
-                async move { sent_tx.send(()).expect("the permit waits") }
-            })
-            .await;
-            assert_eq!(permitted, answer);
-            assert_eq!(kept.expect("kept").1, 7);
-            assert_eq!(sent.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    /// A permit answered first sends no list; a granted one still gets the
-    /// references for the broadcast.
-    #[tokio::test]
-    async fn a_permitted_block_is_not_named_ahead() {
-        for answer in [true, false] {
-            let (go, gate) = oneshot::channel::<()>();
-            let encode = tokio::spawn(async {
-                let _ = gate.await;
-                refs()
-            });
-            let permit = async {
-                let _ = go.send(());
-                answer
-            };
-            let (permitted, kept) =
-                permit_beside_body_ahead(permit, encode, |_| -> std::future::Ready<()> {
-                    panic!("nothing is sent once the permit is answered")
-                })
-                .await;
-            assert_eq!(permitted, answer);
-            assert_eq!(kept.is_some(), answer);
-        }
-    }
-
-    /// A block without references is proposed as usual.
-    #[tokio::test]
-    async fn a_failed_encoding_costs_nothing() {
-        let encode = tokio::spawn(async { None });
-        let permit = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            true
-        };
-        let (permitted, kept) =
-            permit_beside_body_ahead(permit, encode, |_| -> std::future::Ready<()> {
-                panic!("nothing to send")
-            })
-            .await;
-        assert!(permitted && kept.is_none());
     }
 }

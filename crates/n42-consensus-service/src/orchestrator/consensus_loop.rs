@@ -325,7 +325,7 @@ impl ConsensusService {
                 self.refresh_epoch_status();
             }
             EngineOutput::ViewChanged { new_view } => {
-                self.drop_stale_body_ahead(new_view);
+                self.bodies_ahead.retain(|held| held.view >= new_view);
                 self.handle_view_changed(new_view).await;
                 // TC gap R3: any view change cancels every pending ask.
                 self.view_cert_sync_view();
@@ -517,6 +517,9 @@ impl ConsensusService {
     }
 
     async fn handle_execute_block(&mut self, block_hash: B256) {
+        if let Some(data) = self.take_body_ahead(block_hash) {
+            self.handle_block_data(data).await;
+        }
         let has_data = self.pending_block_data.contains_key(&block_hash);
         info!(
             target: "n42::cl::consensus_loop",

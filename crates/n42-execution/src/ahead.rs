@@ -24,9 +24,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use alloy_primitives::{Address, B256, U256, map::AddressMap};
+use alloy_primitives::{Address, B256, U256};
 use evm2::{
-    block::bundle_state::{BundleAccount, BundleState},
+    block::bundle_state::BundleAccount,
     bytecode::Bytecode,
     evm::{AccountInfo, Database},
 };
@@ -125,107 +125,6 @@ impl<A: Accounts, D: Database> Database for OverDb<A, D> {
     }
 }
 
-/// The accounts of an imported block's output, copied for its child's run
-/// (`N42_IMPORT_AHEAD=1`): the output itself goes to the engine by value.
-/// Storage and code are not copied; [`OverFiled`] notes a run that asks for
-/// them.
-#[derive(Debug, Default)]
-pub struct FiledAccounts {
-    /// Split by the address's last byte. `None`: the block left no account.
-    shards: Vec<AddressMap<Option<AccountInfo>>>,
-}
-
-const FILED_SHARDS: usize = 16;
-
-fn filed_shard(address: &Address) -> usize {
-    usize::from(address.0[19]) % FILED_SHARDS
-}
-
-impl FiledAccounts {
-    /// The accounts `state` changed, as it left them, copied on `pool`.
-    pub fn of(state: &BundleState, pool: &rayon::ThreadPool) -> Self {
-        use rayon::prelude::*;
-        let accounts: Vec<(usize, &Address, &BundleAccount)> = state
-            .state
-            .iter()
-            .map(|(address, account)| (filed_shard(address), address, account))
-            .collect();
-        let shards = pool.install(|| {
-            (0..FILED_SHARDS)
-                .into_par_iter()
-                .map(|shard| {
-                    let mut held = AddressMap::default();
-                    held.reserve(accounts.len() / FILED_SHARDS * 5 / 4);
-                    held.extend(
-                        accounts
-                            .iter()
-                            .filter(|(of, ..)| *of == shard)
-                            .map(|(_, address, account)| (**address, account.info.clone())),
-                    );
-                    held
-                })
-                .collect()
-        });
-        Self { shards }
-    }
-
-    /// The account the block left at `address`, when it changed it.
-    pub fn get(&self, address: &Address) -> Option<&Option<AccountInfo>> {
-        self.shards.get(filed_shard(address))?.get(address)
-    }
-}
-
-/// What a child of a block reads: the block's accounts over the state of the
-/// block's parent. Any read of storage, code or a block hash is noted in
-/// `strayed`: those are not the block's here, and a run that made one is not
-/// adopted.
-pub struct OverFiled<D> {
-    filed: Arc<FiledAccounts>,
-    inner: D,
-    strayed: Arc<AtomicBool>,
-}
-
-impl<D> OverFiled<D> {
-    /// `filed` over `inner`, the state of the filed block's parent.
-    pub fn new(filed: Arc<FiledAccounts>, inner: D, strayed: Arc<AtomicBool>) -> Self {
-        Self {
-            filed,
-            inner,
-            strayed,
-        }
-    }
-}
-
-impl<D: Database> Database for OverFiled<D> {
-    type Error = D::Error;
-
-    fn is_fatal(error: &Self::Error) -> bool {
-        D::is_fatal(error)
-    }
-
-    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        match self.filed.get(address) {
-            Some(account) => Ok(account.clone()),
-            None => self.inner.get_account(address),
-        }
-    }
-
-    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
-        self.strayed.store(true, Ordering::Relaxed);
-        self.inner.get_code_by_hash(code_hash)
-    }
-
-    fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
-        self.strayed.store(true, Ordering::Relaxed);
-        self.inner.get_storage(address, index)
-    }
-
-    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
-        self.strayed.store(true, Ordering::Relaxed);
-        self.inner.get_block_hash(number)
-    }
-}
-
 /// Why a run made ahead was not adopted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejected {
@@ -243,8 +142,6 @@ pub enum Rejected {
     Environment,
     /// The block has another number of candidates.
     Candidates,
-    /// The run read storage, code or a block hash through [`OverFiled`].
-    Strayed,
 }
 
 impl Rejected {
@@ -258,7 +155,6 @@ impl Rejected {
             Self::BlockHash => "block-hash",
             Self::Environment => "env",
             Self::Candidates => "cands",
-            Self::Strayed => "strayed",
         }
     }
 }

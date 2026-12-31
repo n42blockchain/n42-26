@@ -21,7 +21,6 @@
 //! ([`FollowerImport::prepare_after`]), so the parent has been validated,
 //! and is in the engine tree, by the time its state is opened.
 
-use super::recover_ahead::Prepared;
 use crate::payload_convert;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatus};
@@ -43,7 +42,6 @@ pub(super) type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sy
 pub struct FollowerImport {
     config: N42EvmConfig,
     open: Arc<OpenState>,
-    ahead: Option<super::RecoverAhead>,
 }
 
 impl std::fmt::Debug for FollowerImport {
@@ -62,7 +60,6 @@ impl FollowerImport {
         Self {
             config,
             open: Arc::new(open),
-            ahead: None,
         }
     }
 
@@ -73,30 +70,7 @@ impl FollowerImport {
     ) -> Option<Self> {
         std::env::var("N42_PARALLEL_IMPORT")
             .is_ok_and(|value| value == "1")
-            .then(|| {
-                let import = Self::new(config, open);
-                let ahead = super::RecoverAhead::configured(import.config.clone()).map(|ahead| {
-                    if super::import_ahead::enabled() {
-                        ahead.with_runs(import.open.clone())
-                    } else {
-                        ahead
-                    }
-                });
-                Self { ahead, ..import }
-            })
-    }
-
-    /// Prepares transactions before their block arrives, when configured.
-    pub(super) fn ahead(&self) -> Option<&super::RecoverAhead> {
-        self.ahead.as_ref()
-    }
-
-    /// What the engine answered to the first submission of block `hash` with
-    /// the output filed here.
-    pub(super) fn first_answer(&self, hash: B256, valid: bool) {
-        if let Some(ahead) = &self.ahead {
-            ahead.parent_answered(hash, valid);
-        }
+            .then(|| Self::new(config, open))
     }
 
     /// Executes `payload` and files its output for the engine. Returns
@@ -182,28 +156,9 @@ impl FollowerImport {
         if payload.payload.transactions().is_empty() {
             return declined("empty");
         }
-        let prepared = self
-            .ahead
-            .as_ref()
-            .and_then(|ahead| ahead.take(payload.payload.transactions()));
-        let recovered_ahead = prepared.is_some();
-        let (list, run) = match prepared {
-            Some(taken) => (taken.list, taken.run),
-            None => match self.config.recover_payload_transactions(payload) {
-                Ok((transactions, senders)) => {
-                    let raw = Vec::new();
-                    (
-                        Arc::new(Prepared {
-                            raw,
-                            transactions,
-                            senders,
-                        }),
-                        None,
-                    )
-                }
-                // The engine reports what is wrong with the payload.
-                Err(_) => return declined("senders"),
-            },
+        // The engine reports what is wrong with the payload.
+        let Ok((transactions, senders)) = self.config.recover_payload_transactions(payload) else {
+            return declined("senders");
         };
         let recover_ms = started.elapsed().as_secs_f64() * 1_000.0;
         let parent = payload.parent_hash();
@@ -225,53 +180,28 @@ impl FollowerImport {
         };
         metrics::histogram!("n42_parallel_import_parent_wait_ms", "outcome" => "ready")
             .record(parent_wait_ms);
-        // The batches made while the parent was under import, if they stand.
-        let run_waited = std::time::Instant::now();
-        let made = run.and_then(|run| run.finish(parent));
-        let ahead_wait_ms = run_waited.elapsed().as_secs_f64() * 1_000.0;
         let open = || {
             Some(StateProviderDatabase::new(
                 (self.open)(parent)?.into_evm_state_provider(),
             ))
         };
-        let imported = parallel_build::import_payload_with(
+        let imported = parallel_build::import_payload(
             &self.config,
             payload,
-            &list.transactions,
-            &list.senders,
+            &transactions,
+            &senders,
             StateProviderDatabase::new(main.into_evm_state_provider()),
             &open,
-            made,
         );
         match imported {
             Ok((output, stats)) => {
-                let senders = match Arc::try_unwrap(list) {
-                    Ok(mut list) => {
-                        let senders = std::mem::take(&mut list.senders);
-                        if payload_convert::mode() == payload_convert::Mode::Reuse {
-                            // The engine converts the same payload next. A list
-                            // from ahead was compared with its bytes when taken.
-                            *decoded = Some(std::mem::take(&mut list.transactions));
-                        }
-                        if let (true, Some(ahead)) = (recovered_ahead, &self.ahead) {
-                            ahead.retire(Arc::new(list));
-                        }
-                        senders
-                    }
-                    // Its run is still letting go of it.
-                    Err(list) => list.senders.clone(),
-                };
-                if let Some(ahead) = &self.ahead {
-                    ahead.file_parent(payload, &output);
+                if payload_convert::mode() == payload_convert::Mode::Reuse {
+                    // The engine converts the same payload next.
+                    *decoded = Some(transactions);
                 }
                 reth_evm::payload_cache::store_payload_execution(hash, (output, senders));
                 if let Some(key) = stats.restored_key {
                     crate::import_keys::file(hash, key);
-                }
-                let executed_ahead = stats.ahead == Some(Ok(()));
-                if let Some(ahead) = stats.ahead {
-                    let outcome = ahead.map_or_else(|why| why.label(), |()| "used");
-                    metrics::counter!("n42_import_ahead_total", "outcome" => outcome).increment(1);
                 }
                 let batch_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 metrics::counter!("n42_parallel_import_executed_total")
@@ -295,11 +225,6 @@ impl FollowerImport {
                         %hash,
                         txs = stats.txs,
                         recover_ms,
-                        recovered_ahead,
-                        // When true, `partition`, `execute` and `collect` ran
-                        // before the block came and are not in `batch_ms`.
-                        executed_ahead,
-                        ahead_wait_ms,
                         parent_wait_ms,
                         partition_ms = stats.phases.partition_ms,
                         execute_ms = stats.phases.groups_ms,
@@ -391,13 +316,11 @@ fn wait_for<T>(
 pub(super) async fn submit_prepared<F, E>(
     hash: B256,
     submit: impl Fn() -> F,
-    first_answer: impl FnOnce(bool),
 ) -> Result<PayloadStatus, E>
 where
     F: Future<Output = Result<PayloadStatus, E>>,
 {
     let first = submit().await;
-    first_answer(first.as_ref().is_ok_and(|status| status.is_valid()));
     // Whatever the answer, nothing of this block stays filed.
     FollowerImport::discard(&hash);
     match first {
@@ -477,7 +400,6 @@ mod tests {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<_, ()>(if n == 0 { invalid() } else { valid(hash) }) }
             },
-            |valid| assert!(!valid, "the second answer is not this output's"),
         )
         .await;
         assert_eq!(answer, Ok(valid(hash)));
@@ -498,7 +420,6 @@ mod tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async { Ok::<_, ()>(invalid()) }
             },
-            |valid| assert!(!valid),
         )
         .await;
         assert_eq!(answer, Ok(invalid()));
@@ -522,7 +443,6 @@ mod tests {
                     let first = first.clone();
                     async move { first }
                 },
-                |valid| assert_eq!(valid, first == Ok(super::tests::valid(hash))),
             )
             .await;
             assert_eq!(answer, first);
