@@ -864,12 +864,18 @@ fn test_v2_selfdestruct_cancun_same_tx_delete_vs_pre_cancun() {
 //     → decode_stream_packet → verify_block_stream → receipts_root match
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use alloy_eips::Encodable2718;
-use alloy_rlp::Encodable;
+use alloy_eips::{Decodable2718, Encodable2718};
+use alloy_rlp::{Decodable, Encodable};
+use n42_execution::{N42EvmConfig, execute_block_full};
 use n42_mobile::code_cache::CodeCache;
-use n42_mobile::packet::{StreamPacket, decode_stream_packet, encode_stream_packet};
-use n42_mobile::verifier::verify_block_stream;
-use reth_primitives_traits::SealedHeader;
+use n42_mobile::packet::{
+    StreamPacket, VerificationPacket, decode_packet, decode_stream_packet, encode_packet,
+    encode_stream_packet,
+};
+use n42_mobile::verifier::{verify_block, verify_block_stream};
+use n42_node::packet_builder::build_verification_packet;
+use n42_tx_types::N42TxEnvelope;
+use reth_primitives_traits::{SealedBlock, SealedHeader};
 
 /// Execute on IDC with ReadLogDatabase, build StreamPacket, encode to wire format,
 /// compress with zstd, decompress, decode, verify with verify_block_stream.
@@ -913,7 +919,7 @@ fn run_full_v2_packet_test(
     }
 
     // ── Pass 2 (Step 1): IDC side — execute with ReadLogDatabase ──
-    let logged_db = ReadLogDatabase::new(base_db);
+    let logged_db = ReadLogDatabase::new(base_db.clone());
     let log_handle = logged_db.log_handle();
     let codes_handle = logged_db.codes_handle();
 
@@ -1058,6 +1064,39 @@ fn run_full_v2_packet_test(
         "  Receipts root:    {:#x} (IDC == Phone)",
         result.computed_receipts_root
     );
+
+    // The keyed packet of the same block is collected, sent and verified as well.
+    let packet = collect_keyed_packet(base_db, &decoded);
+    let sent = encode_packet(&packet).expect("encode_packet should succeed");
+    let received = decode_packet(&sent).expect("decode_packet should succeed");
+    let result = verify_block(&received, &mut CodeCache::new(100), test_chain_spec())
+        .expect("verify_block should succeed");
+    assert_eq!(
+        result.computed_receipts_root, idc_root,
+        "phone computed root of the keyed packet must equal IDC computed root"
+    );
+}
+
+/// Executes the block of `packet` over `base_db` and collects its keyed packet.
+fn collect_keyed_packet(base_db: CacheDB<EmptyDB>, packet: &StreamPacket) -> VerificationPacket {
+    let block = n42_tx_types::Block {
+        header: Header::decode(&mut &packet.header_rlp[..]).expect("header decodes"),
+        body: n42_tx_types::BlockBody {
+            transactions: packet
+                .transactions
+                .iter()
+                .map(|tx| N42TxEnvelope::decode_2718(&mut &tx[..]).expect("transaction decodes"))
+                .collect(),
+            ommers: vec![],
+            withdrawals: None,
+        },
+    };
+    let block = RecoveredBlock::try_recover_sealed(SealedBlock::seal_slow(block))
+        .expect("senders recover");
+    let executed = execute_block_full(&N42EvmConfig::new(test_chain_spec()), base_db, &block)
+        .expect("recording execution should succeed");
+    build_verification_packet(&executed.witness, block.sealed_block(), &[])
+        .expect("packet should build")
 }
 
 // ─── Test: Full V2 packet path — ETH transfer ──────────────────────────────

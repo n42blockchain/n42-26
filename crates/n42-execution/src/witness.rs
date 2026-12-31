@@ -9,7 +9,8 @@ use tracing::debug;
 /// Contains all state accessed during EVM execution for independent verification.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionWitness {
-    /// Hashed post-state: all accounts and storage slots accessed/modified.
+    /// Every account and storage slot the block read, by hashed key, with its
+    /// value before the block.
     pub hashed_state: HashedPostState,
     /// Contract bytecodes accessed during execution (keyed by keccak256(code)).
     pub codes: Vec<Bytes>,
@@ -21,8 +22,9 @@ pub struct ExecutionWitness {
 
 impl ExecutionWitness {
     /// Records the execution witness from the cache the block was executed
-    /// over, once the block's output has been committed into it: every
-    /// account and slot the block read, with its value after the block.
+    /// over: every account and slot the block read. The block's output must not
+    /// have been committed into the cache, or the witness holds the values
+    /// after the block and a phone cannot re-execute from it.
     pub fn from_state<DB>(state: &CacheDB<DB>) -> Self {
         // The pre-reth-v2 witness shape that the N42 mobile verifier already
         // consumes (no dedup / sort), not reth's canonical witness with trie
@@ -129,7 +131,7 @@ impl ExecutionWitness {
 /// Sent to mobile devices, includes only uncached bytecodes to reduce bandwidth.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CompactWitness {
-    /// Hashed post-state for trie verification.
+    /// The state read by the block, as in [`ExecutionWitness::hashed_state`].
     pub hashed_state: HashedPostState,
     /// Only bytecodes not in the verifier's cache.
     pub uncached_codes: Vec<Bytes>,

@@ -147,8 +147,8 @@ Mobile devices perform **parallel block verification** as an additional security
 ### Protocol Flow
 
 ```
-1. IDC executes block → captures ExecutionWitness
-2. Witness compacted (remove cached bytecodes) → VerificationPacket
+1. IDC executes block → captures the ordered log of its state reads
+2. Read log + bytecodes not sent before → StreamPacket
 3. Packet pushed to phones via QUIC (QuicMobileClient)
 4. Phone re-executes → generates VerificationReceipt (Ed25519)
 5. IDC aggregates receipts → threshold (2/3) attestation

@@ -347,3 +347,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-330-repeated-proposal-copies-20261229](docs/devlog-330-repeated-proposal-copies-20261229.md) — which certificates of a repeated proposal copy are checked
 - [devlog-333-eth-cl-20261231](docs/devlog-333-eth-cl-20261231.md) — following the beacon chain with Lighthouse as a library; a local network run of 3 h 49 min of the planned six hours
 - [devlog-334-dependencies-rust-1101-20261231](docs/devlog-334-dependencies-rust-1101-20261231.md) — cargo update, Rust 1.101.0, what stays behind and why
+- [devlog-335-lean-20261231](docs/devlog-335-lean-20261231.md) — less code: what nothing uses goes; the packet for a phone's re-execution stays and holds the state before the block

@@ -6,26 +6,9 @@ use reth_evm::{
     ConfigureEvm,
     execute::{BlockExecutionError, BlockExecutionOutput, Executor},
 };
-use reth_execution_types::BundleSource;
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock};
 use std::time::Instant;
 use tracing::{debug, warn};
-
-type Output = BlockExecutionOutput<<N42Primitives as NodePrimitives>::Receipt>;
-
-/// Executes a block over a cache of everything it reads, then folds the
-/// block's changes into that cache: the state the witness is recorded from.
-fn execute_recording<DB: Database>(
-    evm_config: &N42EvmConfig,
-    db: DB,
-    block: &RecoveredBlock<<N42Primitives as NodePrimitives>::Block>,
-) -> Result<(Output, ExecutionWitness), BlockExecutionError> {
-    let mut state = CacheDB::new(Db::new(db));
-    let output = evm_config.executor(&mut state).execute(block)?;
-    state.commit_source(&BundleSource(&output.state));
-    let witness = ExecutionWitness::from_state(&state);
-    Ok((output, witness))
-}
 
 /// Result of block execution with witness data.
 pub struct ExecutionWithWitness {
@@ -49,9 +32,9 @@ pub struct FullExecutionResult {
     pub elapsed_ms: u64,
 }
 
-/// Executes a block and captures the execution witness.
-/// Executes over a cache of the block's reads to access the state after execution.
-/// Witness contains all state needed for independent re-execution.
+/// Executes a block over a cache of its reads and captures the execution witness.
+/// The block's changes are never folded into that cache: a re-execution starts
+/// from the state before the block, so that is what the witness must hold.
 pub fn execute_block_with_witness<DB: Database>(
     evm_config: &N42EvmConfig,
     db: DB,
@@ -60,7 +43,9 @@ pub fn execute_block_with_witness<DB: Database>(
     let start = Instant::now();
     debug!(target: "n42::execution", "execute_block_with_witness starting");
 
-    let (output, witness) = execute_recording(evm_config, db, block)?;
+    let mut state = CacheDB::new(Db::new(db));
+    let output = evm_config.executor(&mut state).execute(block)?;
+    let witness = ExecutionWitness::from_state(&state);
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     histogram!("n42_execution_block_ms").record(elapsed_ms as f64);
@@ -86,17 +71,18 @@ pub fn execute_block_full<DB: Database>(
     db: DB,
     block: &RecoveredBlock<<N42Primitives as NodePrimitives>::Block>,
 ) -> Result<FullExecutionResult, BlockExecutionError> {
-    let start = Instant::now();
-    debug!(target: "n42::execution", "execute_block_full starting");
-
-    let (output, witness) = execute_recording(evm_config, db, block)?;
+    let ExecutionWithWitness {
+        output,
+        witness,
+        elapsed_ms,
+    } = execute_block_with_witness(evm_config, db, block)?;
 
     let diff = StateDiff::from_bundle_state(&output.state);
 
     if witness.hashed_state.accounts.len() < diff.len() {
-        // This can happen legitimately when accounts are first created (CREATE
-        // opcode) or coinbase rewards are applied without an explicit read — the
-        // account appears in diff but not in the read-set captured by from_state.
+        // This can happen legitimately when an account is changed without an
+        // explicit read, for example by coinbase rewards: it is in the diff but
+        // not in the read-set captured by from_state.
         warn!(
             target: "n42::execution",
             witness = witness.hashed_state.accounts.len(),
@@ -106,16 +92,6 @@ pub fn execute_block_full<DB: Database>(
         histogram!("n42_execution_witness_gap")
             .record((diff.len() - witness.hashed_state.accounts.len()) as f64);
     }
-
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    histogram!("n42_execution_block_ms").record(elapsed_ms as f64);
-    debug!(
-        target: "n42::execution",
-        elapsed_ms,
-        witness_accounts = witness.hashed_state.accounts.len(),
-        diff_accounts = diff.len(),
-        "execute_block_full complete"
-    );
 
     Ok(FullExecutionResult {
         output,

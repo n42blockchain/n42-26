@@ -24,8 +24,7 @@ It has four stages:
 
 ```mermaid
 flowchart LR
-    A["Committed block / execution output"] --> B["packet_builder.rs"]
-    B --> C["mobile_packet.rs"]
+    A["Committed block"] --> C["mobile_packet.rs"]
     C --> D["StarHub"]
     D --> E["mobile_bridge.rs"]
     E --> F["ReceiptAggregator"]
@@ -38,15 +37,16 @@ flowchart LR
 
 ### `packet_builder.rs`
 
-Builds a `VerificationPacket` from block execution context.
-
-Primary concern:
-
-- whether packet contents fully and deterministically represent the state phones need to verify
+Builds the keyed `VerificationPacket` (V1) of a block from the witness that
+`n42_execution::execute_block_full` collects: every account, slot and code the
+block read, with the values before the block. Phones can still verify this form
+(`verify_block`), but the running node does not send it; it sends the ordered
+read log of `mobile_packet.rs`. `tests/stream_v2_pipeline.rs` collects, encodes
+and verifies both forms of the same blocks.
 
 ### `mobile_packet.rs`
 
-Coordinates packet generation and broadcast behavior.
+Collects the `StreamPacket` (V2) that phones receive, and broadcasts it.
 
 Responsibilities include:
 
