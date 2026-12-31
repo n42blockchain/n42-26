@@ -1,0 +1,853 @@
+diff --git a/crates/storage/nippy-jar/src/lib.rs b/crates/storage/nippy-jar/src/lib.rs
+index d9c3274..023ccef 100644
+--- a/crates/storage/nippy-jar/src/lib.rs
++++ b/crates/storage/nippy-jar/src/lib.rs
+@@ -1469,4 +1469,111 @@ mod tests {
+         NippyJarChecker::new(jar).check_consistency().unwrap();
+         assert_eq!(std::fs::read(path).unwrap(), b"row");
+     }
++
++    /// N42: `append_encoded_rows` leaves the same data, offsets and config files as one
++    /// `append_column` per row, across chunks, an empty chunk, a mid-file commit and a reopen.
++    #[test]
++    fn append_encoded_rows_matches_per_row_append() {
++        use rand::{rngs::SmallRng, Rng, SeedableRng};
++        let mut rng = SmallRng::seed_from_u64(7);
++        // Chunk sizes in rows; a 3,000-row chunk of ~100 byte rows is well over the 8 KiB buffer.
++        let chunks: Vec<Vec<Vec<u8>>> = [5usize, 0, 3000, 1, 700]
++            .iter()
++            .map(|n| {
++                (0..*n)
++                    .map(|_| {
++                        let len = rng.random_range(0..200usize);
++                        (0..len).map(|_| rng.random::<u8>()).collect()
++                    })
++                    .collect()
++            })
++            .collect();
++
++        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
++        for (which, dir) in dirs.iter().enumerate() {
++            let path = dir.path().join("jar");
++            for (n, chunk) in chunks.iter().enumerate() {
++                let nippy = if n == 0 {
++                    let nippy = NippyJar::new_without_header(1, &path);
++                    nippy.freeze_config().unwrap();
++                    nippy
++                } else {
++                    // Reopen between chunks 2 and 3 only, so both a live and a fresh writer run.
++                    NippyJar::load_without_header(&path).unwrap()
++                };
++                let mut writer = NippyJarWriter::new(nippy).unwrap();
++                if which == 0 {
++                    for row in chunk {
++                        writer.append_column(Some(Ok(row))).unwrap();
++                    }
++                } else {
++                    let rows: Vec<u8> = chunk.iter().flatten().copied().collect();
++                    let lens: Vec<u32> = chunk.iter().map(|r| r.len() as u32).collect();
++                    writer.append_encoded_rows(&rows, &lens).unwrap();
++                }
++                writer.commit().unwrap();
++            }
++        }
++
++        let read = |dir: &Path| {
++            let mut out = std::collections::BTreeMap::new();
++            for entry in std::fs::read_dir(dir).unwrap() {
++                let p = entry.unwrap().path();
++                out.insert(p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap());
++            }
++            out
++        };
++        let (a, b) = (read(dirs[0].path()), read(dirs[1].path()));
++        assert_eq!(a.len(), 3, "data, offsets and config files");
++        assert_eq!(a, b);
++
++        let total: usize = chunks.iter().map(Vec::len).sum();
++        let max = chunks.iter().flatten().map(Vec::len).max().unwrap();
++        for dir in &dirs {
++            let jar = NippyJar::load_without_header(&dir.path().join("jar")).unwrap();
++            assert_eq!((jar.rows, jar.max_row_size), (total, max));
++        }
++    }
++
++    /// N42: after a deferred prune (reth v2.11.0), `append_encoded_rows` cuts the files first and
++    /// leaves the same files as one `append_column` per row.
++    #[test]
++    fn append_encoded_rows_after_a_deferred_prune_matches_per_row_append() {
++        let rows: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 1 + i as usize]).collect();
++        let more: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0xa0 + i; 3]).collect();
++        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
++        for (which, dir) in dirs.iter().enumerate() {
++            let path = dir.path().join("jar");
++            let nippy = NippyJar::new_without_header(1, &path);
++            nippy.freeze_config().unwrap();
++            let mut writer = NippyJarWriter::new(nippy).unwrap();
++            for row in &rows {
++                writer.append_column(Some(Ok(row))).unwrap();
++            }
++            writer.commit().unwrap();
++            writer.prune_rows_deferred(3).unwrap();
++            if which == 0 {
++                for row in &more {
++                    writer.append_column(Some(Ok(row))).unwrap();
++                }
++            } else {
++                let bytes: Vec<u8> = more.iter().flatten().copied().collect();
++                let lens: Vec<u32> = more.iter().map(|r| r.len() as u32).collect();
++                writer.append_encoded_rows(&bytes, &lens).unwrap();
++            }
++            writer.commit().unwrap();
++        }
++
++        let read = |dir: &Path| {
++            let mut out = std::collections::BTreeMap::new();
++            for entry in std::fs::read_dir(dir).unwrap() {
++                let p = entry.unwrap().path();
++                out.insert(p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap());
++            }
++            out
++        };
++        assert_eq!(read(dirs[0].path()), read(dirs[1].path()));
++        let jar = NippyJar::load_without_header(&dirs[1].path().join("jar")).unwrap();
++        assert_eq!(jar.rows, rows.len() - 3 + more.len());
++    }
+ }
+diff --git a/crates/storage/nippy-jar/src/writer.rs b/crates/storage/nippy-jar/src/writer.rs
+index f846154..8056f8d 100644
+--- a/crates/storage/nippy-jar/src/writer.rs
++++ b/crates/storage/nippy-jar/src/writer.rs
+@@ -254,6 +254,54 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
+         Ok(())
+     }
+ 
++    /// N42: appends `lens.len()` single-column rows whose bytes are already laid out back to back
++    /// in `rows`, as one write to the data file.
++    ///
++    /// The data file, the offsets and the row count and maximum row size in the configuration end
++    /// up exactly as after that many [`Self::append_column`] calls. Only valid for a jar with one
++    /// column, no compressor, and no partially written row; anything else is an error and nothing
++    /// is written. `fn commit()` should be called to flush offsets and config to disk.
++    pub fn append_encoded_rows(&mut self, rows: &[u8], lens: &[u32]) -> Result<(), NippyJarError> {
++        if self.jar.columns != 1 || self.jar.compressor.is_some() || self.column != 0 {
++            return Err(NippyJarError::Internal(
++                "append_encoded_rows needs a one-column jar without a compressor".into(),
++            ))
++        }
++        let total: u64 = lens.iter().map(|len| u64::from(*len)).sum();
++        if total != rows.len() as u64 {
++            return Err(NippyJarError::Internal(
++                "append_encoded_rows: row bytes do not match their lengths".into(),
++            ))
++        }
++        if lens.is_empty() {
++            return Ok(())
++        }
++        // A prune deferred by `prune_rows_deferred` (reth v2.11.0) must cut the files before any
++        // row is appended, as `append_column` does; otherwise the rows land after the pruned
++        // bytes and the offsets point past them.
++        self.apply_pending_truncation()?;
++        self.dirty = true;
++
++        if self.offsets.is_empty() {
++            // The offset of the first appended row.
++            self.offsets.push(self.data_file.stream_position()?);
++        }
++        // A chunk larger than the BufWriter's capacity bypasses it: one write(2).
++        self.data_file.write_all(rows)?;
++
++        self.offsets.reserve(lens.len());
++        let mut last = *self.offsets.last().expect("qed");
++        let mut max = 0usize;
++        for len in lens {
++            last += u64::from(*len);
++            self.offsets.push(last);
++            max = max.max(*len as usize);
++        }
++        self.jar.max_row_size = self.jar.max_row_size.max(max);
++        self.jar.rows += lens.len();
++        Ok(())
++    }
++
+     /// Writes column to data file. If it's the last column of the row, call `finalize_row()`
+     fn write_column(&mut self, value: &[u8]) -> Result<usize, NippyJarError> {
+         self.uncompressed_row_size += value.len();
+diff --git a/crates/storage/provider/src/providers/static_file/manager.rs b/crates/storage/provider/src/providers/static_file/manager.rs
+index 9cfb85d..baeccf1 100644
+--- a/crates/storage/provider/src/providers/static_file/manager.rs
++++ b/crates/storage/provider/src/providers/static_file/manager.rs
+@@ -520,9 +520,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
+         for (block, &first_tx) in blocks.iter().zip(tx_nums) {
+             let b = block.recovered_block();
+             w.increment_block(b.number())?;
+-            for (i, tx) in b.body().transactions().iter().enumerate() {
+-                w.append_transaction(first_tx + i as u64, tx)?;
+-            }
++            w.append_tx_rows_bulk(first_tx, b.body().transactions())?;
+         }
+         Ok(())
+     }
+@@ -537,9 +535,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
+         for (block, &first_tx) in blocks.iter().zip(tx_nums) {
+             let b = block.recovered_block();
+             w.increment_block(b.number())?;
+-            for (i, sender) in b.senders_iter().enumerate() {
+-                w.append_transaction_sender(first_tx + i as u64, sender)?;
+-            }
++            w.append_tx_rows_bulk(first_tx, b.senders())?;
+         }
+         Ok(())
+     }
+@@ -564,9 +560,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
+                 continue
+             }
+ 
+-            for (i, receipt) in block.execution_outcome().receipts.iter().enumerate() {
+-                w.append_receipt(first_tx + i as u64, receipt)?;
+-            }
++            w.append_tx_rows_bulk(first_tx, &block.execution_outcome().receipts)?;
+         }
+         Ok(())
+     }
+@@ -578,16 +572,10 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
+         blocks: &[ExecutedBlock<N>],
+     ) -> ProviderResult<()> {
+         for block in blocks {
+-            let block_number = block.recovered_block().number();
+-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
+-
+-            let changeset: Vec<_> = reverts
+-                .accounts
+-                .into_iter()
+-                .flatten()
+-                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
+-                .collect();
+-            w.append_account_changeset(changeset, block_number)?;
++            w.append_account_changeset_bulk(
++                &block.execution_outcome().state.reverts,
++                block.recovered_block().number(),
++            )?;
+         }
+         Ok(())
+     }
+diff --git a/crates/storage/provider/src/providers/static_file/mod.rs b/crates/storage/provider/src/providers/static_file/mod.rs
+index 945ef75..cc157c4 100644
+--- a/crates/storage/provider/src/providers/static_file/mod.rs
++++ b/crates/storage/provider/src/providers/static_file/mod.rs
+@@ -12,6 +12,8 @@ pub use writer::{StaticFileProviderRW, StaticFileProviderRWRefMut};
+ 
+ mod metrics;
+ 
++mod n42_sf;
++
+ #[cfg(test)]
+ mod writer_tests;
+ 
+diff --git a/crates/storage/provider/src/providers/static_file/n42_sf.rs b/crates/storage/provider/src/providers/static_file/n42_sf.rs
+new file mode 100644
+index 0000000..0558af4
+--- /dev/null
++++ b/crates/storage/provider/src/providers/static_file/n42_sf.rs
+@@ -0,0 +1,66 @@
++//! N42: rows of the transactions, senders, receipts and account changes encoded in parallel and
++//! appended in chunks. The files are byte for byte those of one append a row. Taken from n42-rs
++//! (a7c85ac1e, 08afa1795, 67f523e85).
++
++use alloy_primitives::Address;
++use reth_codecs::Compact;
++use reth_concurrency::sync::rayon::prelude::*;
++use reth_db_api::models::AccountBeforeTx;
++use reth_trie::bundle_state::{AccountInfoRevert, AccountRevert, Reverts};
++
++/// Rows encoded per parallel task.
++const ENCODE_CHUNK: usize = 4096;
++
++/// One chunk of encoded rows: the `Compact` encodings back to back, and each length.
++#[derive(Debug)]
++pub(super) struct EncodedRows {
++    pub(super) rows: Vec<u8>,
++    pub(super) lens: Vec<u32>,
++}
++
++/// Encodes `values` into chunks of rows, in order, on the current rayon pool.
++pub(super) fn encode_parallel<T: Sync>(
++    values: &[T],
++    encode: impl Fn(&T, &mut Vec<u8>) + Sync,
++) -> Vec<EncodedRows> {
++    values
++        .par_chunks(ENCODE_CHUNK)
++        .map(|chunk| {
++            let mut out = EncodedRows {
++                rows: Vec::with_capacity(chunk.len() * 200),
++                lens: Vec::with_capacity(chunk.len()),
++            };
++            for value in chunk {
++                let before = out.rows.len();
++                encode(value, &mut out.rows);
++                out.lens.push((out.rows.len() - before) as u32);
++            }
++            out
++        })
++        .collect()
++}
++
++/// The account changes of a block, sorted by address as `append_account_changeset` sorts those of
++/// `Reverts::to_plain_state_reverts`. References, since a copy of a large block's costs more than
++/// their encoding.
++pub(super) fn account_changes(reverts: &Reverts) -> Vec<&(Address, AccountRevert)> {
++    let mut changes: Vec<_> = reverts
++        .par_iter()
++        .flat_map(|transition| transition.par_iter())
++        .filter(|(_, revert)| !matches!(revert.account, AccountInfoRevert::DoNothing))
++        .collect();
++    // The changes of a block built here come sorted.
++    if !changes.is_sorted_by_key(|(address, _)| *address) {
++        changes.par_sort_by_key(|(address, _)| *address);
++    }
++    changes
++}
++
++/// Encodes one of [`account_changes`] as its `AccountBeforeTx`.
++pub(super) fn encode_account_change((address, revert): &(Address, AccountRevert), rows: &mut Vec<u8>) {
++    let info = match &revert.account {
++        AccountInfoRevert::RevertTo(info) => Some(info.clone().into()),
++        AccountInfoRevert::DeleteIt | AccountInfoRevert::DoNothing => None,
++    };
++    AccountBeforeTx { address: *address, info }.to_compact(rows);
++}
+diff --git a/crates/storage/provider/src/providers/static_file/writer.rs b/crates/storage/provider/src/providers/static_file/writer.rs
+index 748f14f..65abec4 100644
+--- a/crates/storage/provider/src/providers/static_file/writer.rs
++++ b/crates/storage/provider/src/providers/static_file/writer.rs
+@@ -1345,6 +1345,60 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
+         Ok(())
+     }
+ 
++    /// N42: appends `values`, numbered from `first_tx_num`, to a tx-numbered segment: encoded in
++    /// parallel on the current pool, one write to the data file a chunk. The files get the bytes,
++    /// offsets and header of one `append_transaction` or `append_receipt` call a value. Like those
++    /// it does not call `increment_block()`.
++    pub(crate) fn append_tx_rows_bulk<T: Compact + Sync>(
++        &mut self,
++        first_tx_num: TxNumber,
++        values: &[T],
++    ) -> ProviderResult<()> {
++        if values.is_empty() {
++            return Ok(());
++        }
++        let start = Instant::now();
++        self.ensure_no_queued_prune()?;
++
++        let segment = self.writer.user_header().segment();
++        let tx_start = match self.writer.user_header().tx_range() {
++            Some(range) => {
++                let next_tx = range.end() + 1;
++                if next_tx != first_tx_num {
++                    return Err(ProviderError::UnexpectedStaticFileTxNumber(
++                        segment,
++                        first_tx_num,
++                        next_tx,
++                    ))
++                }
++                range.start()
++            }
++            None => first_tx_num,
++        };
++
++        let mut next = first_tx_num;
++        for chunk in super::n42_sf::encode_parallel(values, |value, rows| {
++            value.to_compact(rows);
++        }) {
++            self.writer
++                .append_encoded_rows(&chunk.rows, &chunk.lens)
++                .map_err(ProviderError::other)?;
++            next += chunk.lens.len() as u64;
++            self.writer.user_header_mut().set_tx_range(tx_start, next - 1);
++        }
++
++        if let Some(metrics) = &self.metrics {
++            metrics.record_segment_operations(
++                segment,
++                StaticFileProviderOperation::Append,
++                values.len() as u64,
++                Some(start.elapsed()),
++            );
++        }
++
++        Ok(())
++    }
++
+     /// Appends receipt to static file.
+     ///
+     /// It **DOES NOT** call `increment_block()`, it should be handled elsewhere. There might be
+@@ -1508,6 +1562,45 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
+         Ok(())
+     }
+ 
++    /// N42: [`Self::append_account_changeset`] of the changes in `reverts`, made and encoded in
++    /// parallel, one write to the data file a chunk. The files get the same bytes.
++    pub(crate) fn append_account_changeset_bulk(
++        &mut self,
++        reverts: &reth_trie::bundle_state::Reverts,
++        block_number: u64,
++    ) -> ProviderResult<()> {
++        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::AccountChangeSets);
++        let start = Instant::now();
++
++        self.increment_block(block_number)?;
++        self.ensure_no_queued_prune()?;
++
++        let changes = super::n42_sf::account_changes(reverts);
++        for chunk in super::n42_sf::encode_parallel(&changes, |change, rows| {
++            super::n42_sf::encode_account_change(change, rows)
++        }) {
++            self.writer
++                .append_encoded_rows(&chunk.rows, &chunk.lens)
++                .map_err(ProviderError::other)?;
++            if let Some(offset) = &mut self.current_changeset_offset {
++                *offset = ChangesetOffset::new(
++                    offset.offset(),
++                    offset.num_changes() + chunk.lens.len() as u64,
++                );
++            }
++        }
++        if let Some(metrics) = &self.metrics {
++            metrics.record_segment_operations(
++                StaticFileSegment::AccountChangeSets,
++                StaticFileProviderOperation::Append,
++                changes.len() as u64,
++                Some(start.elapsed()),
++            );
++        }
++
++        Ok(())
++    }
++
+     /// Starts a block account changeset that will be appended one entry at a time.
+     ///
+     /// Callers must append entries sorted by address and keep the writer open until the block is
+diff --git a/crates/storage/provider/src/providers/static_file/writer_tests.rs b/crates/storage/provider/src/providers/static_file/writer_tests.rs
+index c06748c..c6e5128 100644
+--- a/crates/storage/provider/src/providers/static_file/writer_tests.rs
++++ b/crates/storage/provider/src/providers/static_file/writer_tests.rs
+@@ -18,12 +18,12 @@ mod tests {
+     use crate::{
+         providers::{
+             static_file::manager::{StaticFileProviderBuilder, StaticFileWriter},
+-            StaticFileProvider,
++            StaticFileProvider, StaticFileProviderRWRefMut,
+         },
+-        ChangeSetReader, ReceiptProvider,
++        ChangeSetReader, ReceiptProvider, TransactionsProvider,
+     };
+     use reth_chain_state::EthPrimitives;
+-    use reth_ethereum_primitives::Receipt;
++    use reth_ethereum_primitives::{Receipt, TransactionSigned};
+ 
+     // ==================== HELPER FUNCTIONS ====================
+ 
+@@ -206,6 +206,403 @@ mod tests {
+         assert_eq!(serial_read[10].len(), 3);
+     }
+ 
++    // ==================== BULK APPEND ====================
++
++    const BULK_SIZES: &[usize] = &[0, 3, 10_000, 1, 0, 4_096, 4_097, 12_345];
++
++    fn bulk_receipts(block: usize) -> Vec<Receipt> {
++        let log = |n: usize| alloy_primitives::Log::new_unchecked(
++            Address::with_last_byte(n as u8),
++            vec![alloy_primitives::B256::with_last_byte(n as u8); n % 5],
++            vec![n as u8; n % 97].into(),
++        );
++        (0..BULK_SIZES[block])
++            .map(|n| Receipt {
++                cumulative_gas_used: 21_000 * (n as u64 + 1),
++                success: n % 11 != 0,
++                logs: (0..n % 3).map(|k| log(n + k)).collect(),
++                ..Default::default()
++            })
++            .collect()
++    }
++
++    /// Every type of transaction, with and without input, access list and authorizations.
++    fn bulk_transactions(block: usize) -> Vec<TransactionSigned> {
++        use alloy_consensus::{
++            SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy,
++        };
++        use alloy_eips::{
++            eip2930::{AccessList, AccessListItem},
++            eip7702::{Authorization, SignedAuthorization},
++        };
++        use alloy_primitives::{keccak256, Signature, TxKind};
++        (0..BULK_SIZES[block] as u64)
++            .map(|n| {
++                let hash = keccak256((block as u64 + n).to_le_bytes());
++                let address = Address::from_word(hash);
++                let word = U256::from_be_bytes(hash.0);
++                let signature = Signature::new(word, word, n % 2 == 0);
++                let to = if n % 13 == 0 { TxKind::Create } else { TxKind::Call(address) };
++                // Short and long inputs: long rows are stored compressed.
++                let input: alloy_primitives::Bytes = vec![n as u8; (n % 7 * 11) as usize].into();
++                let access_list = AccessList(vec![
++                    AccessListItem { address, storage_keys: vec![hash; n as usize % 4] };
++                    n as usize % 3
++                ]);
++                let (chain_id, nonce, gas_limit) = (1220, n % 100, 21_000 + n);
++                let value = U256::from(n * 1_000_003);
++                match n % 5 {
++                    0 => TxLegacy {
++                        chain_id: (n % 2 == 0).then_some(chain_id),
++                        nonce,
++                        gas_price: 7,
++                        gas_limit,
++                        to,
++                        value,
++                        input,
++                    }
++                    .into_signed(signature)
++                    .into(),
++                    1 => TxEip2930 {
++                        chain_id,
++                        nonce,
++                        gas_price: 7,
++                        gas_limit,
++                        to,
++                        value,
++                        access_list,
++                        input,
++                    }
++                    .into_signed(signature)
++                    .into(),
++                    2 => TxEip1559 {
++                        chain_id,
++                        nonce,
++                        gas_limit,
++                        max_fee_per_gas: 9,
++                        max_priority_fee_per_gas: 1,
++                        to,
++                        value,
++                        access_list,
++                        input,
++                    }
++                    .into_signed(signature)
++                    .into(),
++                    3 => TxEip4844 {
++                        chain_id,
++                        nonce,
++                        gas_limit,
++                        max_fee_per_gas: 9,
++                        max_priority_fee_per_gas: 1,
++                        to: address,
++                        value,
++                        access_list,
++                        blob_versioned_hashes: vec![hash; 1 + n as usize % 3],
++                        max_fee_per_blob_gas: 3,
++                        input,
++                    }
++                    .into_signed(signature)
++                    .into(),
++                    _ => TxEip7702 {
++                        chain_id,
++                        nonce,
++                        gas_limit,
++                        max_fee_per_gas: 9,
++                        max_priority_fee_per_gas: 1,
++                        to: address,
++                        value,
++                        access_list,
++                        authorization_list: vec![SignedAuthorization::new_unchecked(
++                            Authorization { chain_id: U256::from(chain_id), address, nonce },
++                            (n % 2) as u8,
++                            word,
++                            word,
++                        )],
++                        input,
++                    }
++                    .into_signed(signature)
++                    .into(),
++                }
++            })
++            .collect()
++    }
++
++    const BULK_SEGMENTS: [StaticFileSegment; 4] = [
++        StaticFileSegment::Transactions,
++        StaticFileSegment::Receipts,
++        StaticFileSegment::TransactionSenders,
++        StaticFileSegment::AccountChangeSets,
++    ];
++
++    fn bulk_senders(block: usize) -> Vec<Address> {
++        (0..BULK_SIZES[block] as u64)
++            .map(|n| Address::from_word(alloy_primitives::keccak256((block as u64 + n).to_le_bytes())))
++            .collect()
++    }
++
++    /// Every kind of revert over two transitions, some addresses in both.
++    fn bulk_reverts(block: usize) -> reth_trie::bundle_state::Reverts {
++        use reth_trie::bundle_state::{AccountInfoRevert, AccountRevert, Reverts};
++        let entry = |(n, address): (usize, Address)| {
++            let account = match n % 11 {
++                0 => AccountInfoRevert::DeleteIt,
++                5 => AccountInfoRevert::DoNothing,
++                _ => AccountInfoRevert::RevertTo(
++                    Account {
++                        nonce: n as u64 % 977,
++                        balance: U256::from(n as u64 * 1_000_003),
++                        bytecode_hash: (n % 7 == 0)
++                            .then(|| alloy_primitives::B256::with_last_byte(n as u8 | 1)),
++                    }
++                    .into(),
++                ),
++            };
++            (address, AccountRevert { account, ..Default::default() })
++        };
++        let all: Vec<_> = bulk_senders(block).into_iter().enumerate().map(entry).collect();
++        let (first, second) = all.split_at(all.len() / 3);
++        let again = bulk_senders(block).into_iter().step_by(1000).enumerate().map(entry);
++        Reverts::new(vec![first.to_vec(), second.iter().cloned().chain(again).collect()])
++    }
++
++    /// Writes one block, by the bulk append or by one append a row. Returns the number of the
++    /// next transaction.
++    fn write_bulk_block(
++        writer: &mut StaticFileProviderRWRefMut<'_, EthPrimitives>,
++        (block, rows_of): (u64, usize),
++        tx: u64,
++        bulk: bool,
++    ) -> u64 {
++        match writer.user_header().segment() {
++            StaticFileSegment::Transactions => {
++                let transactions = bulk_transactions(rows_of);
++                writer.increment_block(block).unwrap();
++                if bulk {
++                    writer.append_tx_rows_bulk(tx, &transactions).unwrap();
++                } else {
++                    for (n, transaction) in transactions.iter().enumerate() {
++                        writer.append_transaction(tx + n as u64, transaction).unwrap();
++                    }
++                }
++            }
++            StaticFileSegment::Receipts => {
++                let receipts = bulk_receipts(rows_of);
++                writer.increment_block(block).unwrap();
++                if bulk {
++                    writer.append_tx_rows_bulk(tx, &receipts).unwrap();
++                } else {
++                    for (n, receipt) in receipts.iter().enumerate() {
++                        writer.append_receipt(tx + n as u64, receipt).unwrap();
++                    }
++                }
++            }
++            StaticFileSegment::TransactionSenders => {
++                let senders = bulk_senders(rows_of);
++                writer.increment_block(block).unwrap();
++                if bulk {
++                    writer.append_tx_rows_bulk(tx, &senders).unwrap();
++                } else {
++                    for (n, sender) in senders.iter().enumerate() {
++                        writer.append_transaction_sender(tx + n as u64, sender).unwrap();
++                    }
++                }
++            }
++            _ => {
++                let reverts = bulk_reverts(rows_of);
++                if bulk {
++                    writer.append_account_changeset_bulk(&reverts, block).unwrap();
++                } else {
++                    let changes = reverts.to_plain_state_reverts().accounts.into_iter().flatten();
++                    let changes = changes
++                        .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) });
++                    writer.append_account_changeset(changes.collect(), block).unwrap();
++                }
++            }
++        }
++        tx + BULK_SIZES[rows_of] as u64
++    }
++
++    /// Writes `blocks`, by the bulk append or by one append a row.
++    fn write_bulk(
++        provider: &StaticFileProvider<EthPrimitives>,
++        segment: StaticFileSegment,
++        blocks: std::ops::Range<usize>,
++        bulk: bool,
++        commit: bool,
++    ) {
++        let mut tx = BULK_SIZES[..blocks.start].iter().sum::<usize>() as u64;
++        let mut writer = provider.latest_writer(segment).unwrap();
++        for block in blocks {
++            tx = write_bulk_block(&mut writer, (block as u64, block), tx, bulk);
++        }
++        if commit {
++            writer.commit().unwrap();
++        } else {
++            writer.sync_all().unwrap();
++        }
++    }
++
++    fn all_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
++        std::fs::read_dir(dir)
++            .unwrap()
++            .map(|entry| entry.unwrap().path())
++            .filter(|path| path.is_file())
++            .map(|path| {
++                (
++                    path.file_name().unwrap().to_string_lossy().into_owned(),
++                    std::fs::read(&path).unwrap(),
++                )
++            })
++            .collect()
++    }
++
++    #[track_caller]
++    fn assert_same_files(a: &std::path::Path, b: &std::path::Path) {
++        let (a, b) = (all_files(a), all_files(b));
++        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
++        for (name, bytes) in &a {
++            assert!(bytes == &b[name], "{name} differs ({} and {} bytes)", bytes.len(), b[name].len());
++        }
++    }
++
++    /// Blocks of no, few and several chunks of rows, over several files.
++    #[test]
++    fn test_bulk_append_writes_the_same_files() {
++        for segment in BULK_SEGMENTS {
++            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
++            for (dir, bulk) in dirs.iter().zip([false, true]) {
++                write_bulk(&setup_test_provider(dir, 4), segment, 0..BULK_SIZES.len(), bulk, true);
++            }
++            assert_same_files(dirs[0].path(), dirs[1].path());
++
++            let reopened = setup_test_provider(&dirs[1], 4);
++            for block in (0..BULK_SIZES.len()).filter(|_| segment.is_account_change_sets()) {
++                let mut expected: Vec<_> = (bulk_reverts(block).to_plain_state_reverts().accounts)
++                    .into_iter()
++                    .flatten()
++                    .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
++                    .collect();
++                expected.sort_by_key(|change| change.address);
++                assert_eq!(reopened.account_block_changeset(block as u64).unwrap(), expected);
++            }
++            if segment.is_transactions() {
++                let transactions = (0..BULK_SIZES.len()).flat_map(bulk_transactions);
++                for (tx, transaction) in transactions.enumerate() {
++                    assert_eq!(reopened.transaction_by_id(tx as u64).unwrap(), Some(transaction));
++                }
++            }
++            if segment.is_receipts() {
++                let receipts = (0..BULK_SIZES.len()).flat_map(bulk_receipts);
++                for (tx, receipt) in receipts.enumerate() {
++                    assert_eq!(reopened.receipt(tx as u64).unwrap(), Some(receipt));
++                }
++            }
++        }
++    }
++
++    /// A bulk append whose offsets and header never reached the disk is cut off at the next start,
++    /// and the same blocks written again give the files of a run without the crash.
++    #[test]
++    fn test_bulk_append_cut_off_before_the_commit() {
++        for segment in BULK_SEGMENTS {
++            let whole = tempfile::tempdir().unwrap();
++            let all = 0..BULK_SIZES.len();
++            write_bulk(&setup_test_provider(&whole, 100), segment, all, false, true);
++
++            let dir = tempfile::tempdir().unwrap();
++            write_bulk(&setup_test_provider(&dir, 100), segment, 0..3, true, true);
++            let committed = all_files(dir.path());
++            write_bulk(&setup_test_provider(&dir, 100), segment, 3..BULK_SIZES.len(), true, false);
++            // What a kill leaves: data written, offsets and configuration as committed before.
++            let mut longer = false;
++            for (name, bytes) in &committed {
++                let path = dir.path().join(name);
++                if name.contains('.') {
++                    std::fs::write(&path, bytes).unwrap();
++                } else {
++                    longer |= std::fs::metadata(&path).unwrap().len() > bytes.len() as u64;
++                }
++            }
++            assert!(longer, "the data file holds rows that were not committed");
++
++            write_bulk(&setup_test_provider(&dir, 100), segment, 3..BULK_SIZES.len(), true, true);
++            assert_same_files(whole.path(), dir.path());
++        }
++    }
++
++    const KILL_DIR: &str = "N42_TEST_BULK_APPEND_KILL";
++    const KILL_BLOCKS_PER_FILE: u64 = 500_000;
++
++    /// The process that `test_bulk_append_killed` kills: it appends blocks without an end.
++    #[test]
++    fn bulk_append_kill_child() {
++        let Some(dir) = std::env::var_os(KILL_DIR) else { return };
++        let index: usize = std::env::var("N42_TEST_BULK_APPEND_SEGMENT").unwrap().parse().unwrap();
++        let segment = BULK_SEGMENTS[index];
++        let provider: StaticFileProvider<EthPrimitives> = StaticFileProviderBuilder::read_write(dir)
++            .with_blocks_per_file(KILL_BLOCKS_PER_FILE)
++            .build()
++            .unwrap();
++        let mut writer = provider.latest_writer(segment).unwrap();
++        let mut tx = BULK_SIZES[..3].iter().sum::<usize>() as u64;
++        for block in 3.. {
++            tx = write_bulk_block(&mut writer, (block, 2), tx, true);
++        }
++    }
++
++    /// `kill -9` in the middle of a bulk append: the offsets and the header stay as committed,
++    /// and the next start writes the files of a run that was not killed.
++    #[test]
++    fn test_bulk_append_killed() {
++        for (index, segment) in BULK_SEGMENTS.into_iter().enumerate() {
++            let whole = tempfile::tempdir().unwrap();
++            let all = 0..BULK_SIZES.len();
++            let reference = || setup_test_provider(&whole, KILL_BLOCKS_PER_FILE);
++            write_bulk(&reference(), segment, all, false, true);
++            for extra in [1, 100_000, 1_000_000] {
++                let dir = tempfile::tempdir().unwrap();
++                let open = || setup_test_provider(&dir, KILL_BLOCKS_PER_FILE);
++                write_bulk(&open(), segment, 0..3, true, true);
++                let committed = all_files(dir.path());
++                let data = committed.keys().find(|name| !name.contains('.')).unwrap();
++                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
++                    .args(["bulk_append_kill_child", "--nocapture"])
++                    .env(KILL_DIR, dir.path())
++                    .env("N42_TEST_BULK_APPEND_SEGMENT", index.to_string())
++                    .spawn()
++                    .unwrap();
++                let started = std::time::Instant::now();
++                let end = committed[data].len() as u64 + extra;
++                while std::fs::metadata(dir.path().join(data)).unwrap().len() < end {
++                    assert!(child.try_wait().unwrap().is_none(), "the child ended by itself");
++                    assert!(started.elapsed().as_secs() < 60, "the child writes nothing");
++                    std::thread::yield_now();
++                }
++                child.kill().unwrap();
++                child.wait().unwrap();
++                for (name, bytes) in &committed {
++                    if name.ends_with(".off") || name.ends_with(".conf") {
++                        assert!(std::fs::read(dir.path().join(name)).unwrap() == *bytes, "{name}");
++                    }
++                }
++                write_bulk(&open(), segment, 3..BULK_SIZES.len(), true, true);
++                assert_same_files(whole.path(), dir.path());
++            }
++        }
++    }
++
++    /// Rows out of order are refused before anything is written.
++    #[test]
++    fn test_bulk_append_refuses_a_gap() {
++        let dir = tempfile::tempdir().unwrap();
++        let provider = setup_test_provider(&dir, 4);
++        let mut writer = provider.latest_writer(StaticFileSegment::Receipts).unwrap();
++        writer.increment_block(0).unwrap();
++        writer.append_tx_rows_bulk(0, &bulk_receipts(1)).unwrap();
++        assert!(writer.append_tx_rows_bulk(4, &bulk_receipts(1)).is_err());
++        writer.append_tx_rows_bulk(3, &bulk_receipts(1)).unwrap();
++    }
++
+     // ==================== APPEND CRASH SCENARIOS ====================
+ 
+     #[test]
