@@ -1,11 +1,10 @@
-# Module Deep Dive: Execution, JMT, Parallel EVM, and ZK
+# Module Deep Dive: Execution, JMT, and ZK
 
 ## Scope
 
 This document groups the data-plane libraries:
 
 - `n42-execution`
-- `n42-parallel-evm`
 - `n42-jmt`
 - `n42-zkproof`
 
@@ -37,25 +36,6 @@ Key files:
 - [`crates/n42-execution/src/executor.rs`](crates/n42-execution/src/executor.rs)
 - [`crates/n42-execution/src/witness.rs`](crates/n42-execution/src/witness.rs)
 - [`crates/n42-execution/src/state_diff.rs`](crates/n42-execution/src/state_diff.rs)
-
-## `n42-parallel-evm`
-
-> Parked: REVM-only and excluded from the workspace since the evm2 migration (devlog-186).
-
-Purpose:
-
-- optimistic parallel execution of transaction batches
-- conflict detection and re-execution
-- sequential fallback on non-convergence or small batches
-
-Core pieces:
-
-- `MvMemory`
-- `ParallelDb`
-- `Scheduler`
-- worker loop
-
-This crate is performance-sensitive rather than consensus-safety-critical, but bad bugs here can create execution divergence.
 
 ## `n42-jmt`
 

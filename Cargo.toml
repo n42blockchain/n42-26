@@ -24,9 +24,6 @@ members = [
     "tests/e2e",
 ]
 exclude = [
-    # Block-STM prototype and its benchmark: revm-only, parked at the evm2 migration (devlog-186).
-    "crates/n42-parallel-evm",
-    "bin/n42-evm-bench",
     "crates/n42-zkproof-guest",  # Built with SP1 RISC-V toolchain, not host toolchain
 ]
 resolver = "2"

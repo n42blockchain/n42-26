@@ -219,11 +219,10 @@ Each module's end-to-end integration status: constructed in `main.rs` → events
 | Validator Reconfig RPC | ✅ Wired | always | `main.rs:515` → admin channel → orchestrator select! |
 | QMDB binary twig (`ShardedTwig`) | ✅ Wired | default (`N42_TWIG` unset/on) | `main.rs` → `with_twig()` → execution-validated, ordered `apply_diff` worker |
 | Reserve SBMT | ⚙️ Opt-in | `N42_JMT=1` | `main.rs` → `with_jmt()`; disabled when twig is selected |
-| Parallel EVM | ❌ Parked | — | `n42-parallel-evm` is REVM-only; the `N42_PARALLEL_EVM` switch was removed at the evm2 migration (devlog-186) |
 
 ### Open issues
 
-1. **Parallel EVM 已搁置**：`n42-parallel-evm` 仅支持 revm，evm2 迁移（devlog-186）时移出 workspace，`N42_PARALLEL_EVM` 开关随之删除，执行走 reth 标准串行路径。以下为搁置前的评估：Block-STM 在小块（< `N42_PARALLEL_THRESHOLD`，默认 8 tx）时回退顺序执行；devlog-28 评估 EVM 仅占 8s slot 约 5%，启用收益有限，仍是 opt-in。
+1. **Parallel EVM 原型已删除**：`n42-parallel-evm` 仅支持 revm，随 evm2 迁移搁置（devlog-186），代码保留在 git 历史中；执行走 reth 标准串行路径。
 2. **Admin RPC 无鉴权**：`proposeAddValidator`/`proposeRemoveValidator` 端点无权限控制，任何 RPC 客户端可调用（除非启用 `N42_ADMIN_TOKEN`）。
 3. **Native follower R1 after a Syncing eager import: no R1 in that view (liveness); deferred by n42-52 2026-12-09.** The Round-1 vote waits for the eager import to report the block's parent (devlog-276). A follower eager import that returns Syncing/Accepted or an EL error is not resubmitted, so that node casts no R1 in the view; its R2 is still signed (an unknown parent is not judged). Safe; more than f such followers at once cost the view.
 4. **Native: R2 without the block when the block journal is off (`N42_BLOCK_JOURNAL=0`): availability; decide whether a validator may run with the journal off (n42-52 inclined: config rule, not consensus code).** With the journal off a native validator signs Round 2 for a block it has not received (the normal R2 path; AM48's CommitVote-before-leaving path applies the same release condition by rule). Profile 1 refuses to start with the journal off. Recorded 2026-12-09 from the #167 review (N3).
@@ -306,5 +305,4 @@ Persistent recovery payload for:
 - security-sensitive mobile authorization spans `star_hub`, `mobile_bridge`, `consensus_state`, and `rpc`
 - release readiness depends heavily on cross-module invariants rather than a single enforcement layer
 - QMDB/LtHash proposal commitments and the explicit full-replay mode are not yet wired; see `follower-validation-modes.md`
-- `n42-parallel-evm` is parked (REVM-only, excluded from the workspace since the evm2 migration)
 - admin RPC endpoints (`proposeAddValidator`/`proposeRemoveValidator`) lack authentication
