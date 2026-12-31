@@ -6067,42 +6067,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "n42-consensus-standalone"
-version = "0.5.1"
-dependencies = [
- "alloy-primitives",
- "alloy-rpc-types-engine",
- "n42-chainspec",
- "n42-consensus",
- "n42-consensus-service",
- "n42-el-rpc",
- "n42-network",
- "n42-primitives",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "n42-el-rpc"
-version = "0.5.1"
-dependencies = [
- "alloy-primitives",
- "alloy-rpc-types-engine",
- "async-trait",
- "base64 0.23.1",
- "hmac 0.13.0",
- "n42-consensus-service",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror 2.0.28",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "n42-execution"
 version = "0.5.1"
 dependencies = [

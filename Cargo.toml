@@ -2,7 +2,6 @@
 members = [
     "bin/n42-keygen",
     "bin/n42-node",
-    "bin/n42-consensus-standalone",
     "bin/n42-mobile-sim",
     "bin/n42-stress",
     "crates/n42-primitives",
@@ -10,7 +9,6 @@ members = [
     "crates/n42-chainspec",
     "crates/n42-consensus",
     "crates/n42-consensus-service",
-    "crates/n42-el-rpc",
     "crates/n42-execution",
     "crates/n42-mobile",
     "crates/n42-mobile-ffi",
@@ -38,7 +36,6 @@ n42-tx-types = { path = "crates/n42-tx-types" }
 n42-chainspec = { path = "crates/n42-chainspec" }
 n42-consensus = { path = "crates/n42-consensus" }
 n42-consensus-service = { path = "crates/n42-consensus-service" }
-n42-el-rpc = { path = "crates/n42-el-rpc" }
 n42-execution = { path = "crates/n42-execution" }
 n42-mobile = { path = "crates/n42-mobile" }
 n42-network = { path = "crates/n42-network" }
