@@ -89,3 +89,46 @@ Tests: `qmdb_state_root/exports_tests.rs`, `stored_chain.rs`.
 ## Next
 
 Folding: drop the log's records below the base as well. Then the log and the time to read it stop growing.
+
+# The log is cut at a start (2026-12-31)
+
+**Decision.** A start that finds two sound exports cuts the QMDB log down to the older of the two. Only at a start: no
+record goes while the node runs, so nothing of this stands in the way of a vote. The older and not the newer one, so that
+one damaged export costs nothing. With only one good export the log stays whole. Thought of and left out: a log in pieces
+of which the oldest is removed while the node runs. It costs a new format for the whole log and gains nothing as long as a
+start is this short.
+
+**What is checked before.** Both exports pass the choice above in this start: chain, height and root as the log gives them,
+the digest of the file, and the root computed from its entries. Both lie 8,192 blocks or more below the committed head;
+the margin counts from the head, not from the newer export. The read after the sync comes from the operating system's
+memory of the file and not from the disk itself.
+
+**Steps.** The kept records go to `<log>.tmp`, which is synced, read back and compared with the old log by the checksum of
+every record. Then the checkpoint is written with version 3 (the fields of version 2, then the number of the base), and
+last the new log takes the name of the old one. A `kill -9` after any step leaves a directory that opens: a version 3
+checkpoint with the old log is a whole state too. A disk that is full while the copy is written leaves the old log; the
+start goes on with a warning.
+
+**No way back.** The program before this one refuses version 3. The line `cutting the QMDB log` with the first block, the
+last block and the bytes stands in the log BEFORE the cut.
+
+**Queries of old state.** `n42_qmdbArchive*` answers for blocks from the base of the running start on, as before; for
+any other block the error names that base.
+
+**Exports.** Up to four files stay instead of three: the one that the log begins at is not removed while the node runs.
+
+**Times.** The store alone, release build, 2,000,000 live entries, 84,000 blocks (a week at 8 seconds) of 400 writes,
+exports 44,000 and 24,000 blocks below the end; other work on the computer, files in memory:
+
+| Start | Log before | Log after | Time | Memory at the highest |
+|---|---|---|---|---|
+| without a cut, twice | 3.54 GB | 3.54 GB | 18.1 and 19.3 s | 1.2 GiB |
+| with the cut | 3.54 GB | 1.86 GB | 22.3 s | 1.2 GiB |
+| after it, twice | 1.86 GB | 1.86 GB | 12.6 and 13.1 s | 1.1 GiB |
+
+**Found by the tests.** The first form took the base's own record out of the log at every start. That hid a checkpoint
+with a record that must not be there, which is refused. It is now taken out only for a moved base or a log that was cut.
+
+**State.** Done, with tests for a kill at each step, a full disk, a damaged export and a single export
+(`qmdb_state_root/exports_tests.rs`). The log of a node that is never started again still grows; that is bounded by the
+limit above.
