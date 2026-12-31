@@ -306,6 +306,7 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-286-committed-head-pending-commit-20261217](docs/devlog-286-committed-head-pending-commit-20261217.md) — rehearsal-B finding: an undecidable commit is held pending (marker not written, votes wait, decided on links; ERROR after 60 s once a minute; cap 64); with a marker C = marker, other verified sources pending/conflict-checked; with none the highest verified seeds C; skipped sources named
 - [devlog-290-track-b-secp-follower-path-20261222](docs/devlog-290-track-b-secp-follower-path-20261222.md) — perf branch: plain secp256k1 transfers TB7-TB23; pool insert bypassed (direct frames), D1a transaction list ahead of the proposal, account history is 87% of persistence (597 → 162 ms offline in parallel); next limit is the follower's import
 - [devlog-331-u1b-voter-path-20261230](docs/devlog-331-u1b-voter-path-20261230.md) — perf branch: a delegated voter's path in U1-B (journal beside the body check, check on the pool, header answered without its block)
+- [devlog-336-u1h-root-earlier-20261231](docs/devlog-336-u1h-root-earlier-20261231.md) — perf branch: U1-H pairs and three counted legs with the root made earlier and rows appended in bulk
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
 - [devlog-315-dial-at-once-20261225](docs/devlog-315-dial-at-once-20261225.md) — two nodes that dial each other at once: the lower peer id retries first
