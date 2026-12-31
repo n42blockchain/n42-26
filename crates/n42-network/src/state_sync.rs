@@ -32,7 +32,7 @@ impl BlockSyncRequest {
             ));
         }
         // Inclusive range [from_view, to_view] contains (to_view - from_view + 1) views.
-        let block_count = self.to_view - self.from_view + 1;
+        let block_count = (self.to_view - self.from_view).saturating_add(1);
         if block_count > MAX_BLOCKS_PER_SYNC_REQUEST {
             return Err(format!(
                 "sync range too large: {} blocks (max {})",
@@ -266,6 +266,17 @@ mod tests {
         let err = req.validate().unwrap_err();
         assert!(err.contains("too large"));
         assert!(err.contains(&MAX_BLOCKS_PER_SYNC_REQUEST.to_string()));
+    }
+
+    #[test]
+    fn test_block_sync_request_validate_rejects_the_whole_view_space() {
+        let req = BlockSyncRequest {
+            from_view: 0,
+            to_view: u64::MAX,
+            local_committed_view: 0,
+        };
+
+        assert!(req.validate().unwrap_err().contains("too large"));
     }
 
     #[tokio::test]
