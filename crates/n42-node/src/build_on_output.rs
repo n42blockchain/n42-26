@@ -195,6 +195,11 @@ fn record(hash: B256, entry: Option<Arc<SealedOutput>>) {
     crate::sharded_block::drop_off_path(evicted);
 }
 
+/// How many own blocks are kept now.
+pub fn kept() -> usize {
+    registry().0.lock().unwrap_or_else(|error| error.into_inner()).blocks.len()
+}
+
 /// Publishes an own block for a child built on it. Its header must hash to
 /// the block's hash, and `output` must be the output of exactly its
 /// transactions on its parent.

@@ -331,6 +331,7 @@ impl ExecutionLayer for RethExecutionLayer {
             reason = built.as_ref().err().map(String::as_str).unwrap_or(""),
             txs = built.as_ref().map_or(0, |payload| payload.block().body().transactions.len()),
             elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+            kept = crate::build_on_output::kept(),
             "N42_BUILD_ON_OUTPUT: child of the sealed own block"
         );
         metrics::histogram!("n42_engine_boundary_duration_ms", "phase" => "build_on_sealed")
