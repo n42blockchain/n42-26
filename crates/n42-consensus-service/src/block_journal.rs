@@ -143,6 +143,7 @@ pub struct JournalRecord {
     pub native_header: Option<Vec<u8>>,
     /// bincode `BlockDataBroadcast`: the block exactly as the block-data
     /// path carries it (payload possibly zstd-compressed).
+    #[serde(with = "crate::whole_bytes")]
     pub block_data: Vec<u8>,
 }
 
@@ -258,19 +259,20 @@ impl Lineage {
 }
 
 fn encode_frame(record: &JournalRecord) -> io::Result<Vec<u8>> {
-    let payload = bincode::serialize(record)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let len = u32::try_from(payload.len())
+    let invalid = |e: bincode::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let len = u32::try_from(bincode::serialized_size(record).map_err(invalid)?)
         .ok()
         .filter(|len| *len <= MAX_RECORD_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "journal record too large"))?;
-    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
+    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + len as usize);
     frame.extend_from_slice(&FRAME_MAGIC);
     frame.push(FRAME_VERSION);
     frame.extend_from_slice(&[0u8; 3]);
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(blake3::hash(&payload).as_bytes());
-    frame.extend_from_slice(&payload);
+    frame.resize(FRAME_HEADER_BYTES, 0);
+    bincode::serialize_into(&mut frame, record).map_err(invalid)?;
+    let checksum = blake3::hash(&frame[FRAME_HEADER_BYTES..]);
+    frame[12..FRAME_HEADER_BYTES].copy_from_slice(checksum.as_bytes());
     Ok(frame)
 }
 
@@ -1008,6 +1010,51 @@ pub(crate) mod tests {
             let at = chain.iter().position(|held| *held == hash)?;
             Some(at as u64)
         }
+    }
+
+    /// The frame's bytes as they were made before the record went straight
+    /// into it, so a journal of an older program opens, and the other way.
+    #[test]
+    fn a_frame_keeps_its_bytes() {
+        let record = JournalRecord {
+            block_hash: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            number: 3,
+            view: 4,
+            native_header: Some(vec![5; 9]),
+            block_data: (0..=255).collect(),
+        };
+        let mut payload = Vec::new();
+        let hash_len = 32u64.to_le_bytes();
+        for part in [
+            &hash_len[..],
+            &[1; 32],
+            &hash_len,
+            &[2; 32],
+            &3u64.to_le_bytes(),
+            &4u64.to_le_bytes(),
+        ] {
+            payload.extend_from_slice(part);
+        }
+        payload.push(1);
+        payload.extend_from_slice(&9u64.to_le_bytes());
+        payload.extend_from_slice(&[5; 9]);
+        payload.extend_from_slice(&256u64.to_le_bytes());
+        payload.extend(0..=255u8);
+        let mut old = b"N42J\x01\x00\x00\x00".to_vec();
+        old.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        old.extend_from_slice(blake3::hash(&payload).as_bytes());
+        old.extend_from_slice(&payload);
+        let frame = encode_frame(&record).unwrap();
+        assert_eq!(frame, old);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BLOCK_JOURNAL_FILE);
+        std::fs::write(&path, &old).unwrap();
+        let (_, report) = BlockJournal::open(path.clone()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), old, "nothing cut: {report:?}");
+        let read = read_frame(&mut &old[..], old.len() as u64).unwrap().unwrap();
+        assert_eq!((read.0, read.1), (record, old.len() as u64));
     }
 
     pub(crate) fn execution(parent: B256, hash: B256, number: u64, txs: usize) -> ExecutionData {

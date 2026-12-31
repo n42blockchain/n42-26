@@ -45,6 +45,7 @@ pub mod stop_lines;
 pub mod validator_peers;
 pub mod wait_record;
 pub mod view_entry;
+mod whole_bytes;
 pub mod void_views;
 
 /// The noted heads are one list of 128 for the process: held by the tests that

@@ -585,6 +585,7 @@ pub struct BlockDataBroadcast {
     pub view: u64,
     /// Execution payload — zstd-compressed binary-v1 or legacy JSON.
     /// Use `decompress_payload()` and `decode_execution_payload()`.
+    #[serde(with = "crate::whole_bytes")]
     pub payload_json: Vec<u8>,
     /// Block timestamp (seconds since epoch). Stored directly to avoid JSON re-parsing.
     /// Defaults to 0 for backwards compatibility with older serialized broadcasts.
