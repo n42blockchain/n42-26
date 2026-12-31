@@ -110,7 +110,6 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
 | `n42-mobile-ffi` | Android/iOS C/JNI 绑定（staticlib + cdylib） |
 | `n42-network` | libp2p 服务、QUIC StarHub、共识/区块直连通道 |
 | `n42-node` | 编排器（ConsensusOrchestrator 3-way select! loop）、RPC、持久化、手机桥接、奖励分发 |
-| `n42-parallel-evm` | 乐观并行 EVM 执行（仅支持 revm；evm2 迁移时搁置，已从 workspace 排除，`bin/n42-evm-bench` 同） |
 | `n42-jmt` | Blake3 Jellyfish Merkle Tree，16 分片并行，快照 |
 | `n42-zkproof` | ZK sidecar 证明系统（SP1 zkVM 后端，trait ZkProver + MockProver） |
 
@@ -123,7 +122,6 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
   `n42-twig-core`、`alloy-primitives`/`alloy-consensus`/`alloy-eips`/`alloy-rlp`、`quinn`、`rustls`、
   `tokio`、`zstd`、`lru`、`serde`、`bincode`、`thiserror`。它自身不直接依赖 ed25519-dalek；
   `n42-tx-types`、`n42-node`、`n42-network`、`n42-stress` 直接依赖 ed25519-dalek 3.0（0x50 交易与认证帧）。
-- `n42-parallel-evm`、`bin/n42-evm-bench` 仅支持 revm，已从 workspace 排除（搁置）
 - `n42-zkproof-guest` 用 SP1 RISC-V 工具链构建，已从 workspace 排除
 - 所有 reth 依赖通过 `../reth` 本地 path 引入
 
