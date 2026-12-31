@@ -290,7 +290,7 @@ Both configurations are well within the **8-second slot target**.
 
 ### Prerequisites
 
-- Rust 1.100+ (development and CI are pinned to Rust 1.100.0)
+- Rust 1.100+ (development and CI are pinned to Rust 1.101.0)
 - N42 `reth` v2.12.1 source checked out at `../reth` (`749867fecaafa39bdc1b176976df0cee2c8f8f37`), with the pinned N42 patch set applied
 - Android local builds: JDK 17 recommended for Gradle/Kotlin
 - SP1 toolchain v4.2.1 (optional, for ZK proof guest build): `curl -L https://sp1up.succinct.xyz | bash && sp1up --version v4.2.1`

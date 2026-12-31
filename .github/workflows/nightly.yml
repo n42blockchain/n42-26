@@ -31,7 +31,7 @@ jobs:
       - name: Apply N42 reth patches
         run: bash n42-26/scripts/apply-reth-patches.sh reth
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - uses: Swatinem/rust-cache@v2
         with:
