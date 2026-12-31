@@ -232,7 +232,8 @@ impl Lineage {
     }
 }
 
-fn encode_frame(record: &JournalRecord, unchecked: bool) -> io::Result<Vec<u8>> {
+/// The frame of `record`, with the microseconds its checksum took.
+fn encode_frame(record: &JournalRecord, unchecked: bool) -> io::Result<(Vec<u8>, u64)> {
     let payload = bincode::serialize(record)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let len = u32::try_from(payload.len())
@@ -244,9 +245,11 @@ fn encode_frame(record: &JournalRecord, unchecked: bool) -> io::Result<Vec<u8>> 
     frame.push(FRAME_VERSION);
     frame.extend_from_slice(&[u8::from(unchecked), 0, 0]);
     frame.extend_from_slice(&len.to_le_bytes());
+    let hashing = Instant::now();
     frame.extend_from_slice(blake3::hash(&payload).as_bytes());
+    let hash_us = hashing.elapsed().as_micros() as u64;
     frame.extend_from_slice(&payload);
-    Ok(frame)
+    Ok((frame, hash_us))
 }
 
 /// Reads the frame at the reader's position. `Ok(None)` at a clean end of
@@ -640,11 +643,16 @@ impl BlockJournal {
         }
         let mut buffer = Vec::new();
         let mut frames = Vec::with_capacity(chain.len());
+        let framing = Instant::now();
+        let (mut data_us, mut hash_us) = (0, 0);
         for (block_hash, number, parent_hash, view) in chain.iter().rev().copied() {
             let staged = inner
                 .staged
                 .get(&block_hash)
                 .expect("walked from staged data");
+            let copying = Instant::now();
+            let block_data = Self::staged_block_data(block_hash, staged)?;
+            data_us += copying.elapsed().as_micros() as u64;
             let record = JournalRecord {
                 block_hash,
                 parent_hash,
@@ -652,9 +660,10 @@ impl BlockJournal {
                 view,
                 native_header: n42_consensus::gov5_native_header_rlp(&block_hash)
                     .map(|raw| raw.to_vec()),
-                block_data: Self::staged_block_data(block_hash, staged)?,
+                block_data,
             };
-            let frame = encode_frame(&record, inner.unchecked.contains(&block_hash))?;
+            let (frame, hashed_us) = encode_frame(&record, inner.unchecked.contains(&block_hash))?;
+            hash_us += hashed_us;
             frames.push((
                 block_hash,
                 number,
@@ -664,12 +673,14 @@ impl BlockJournal {
             ));
             buffer.extend_from_slice(&frame);
         }
-
+        let frame_us = framing.elapsed().as_micros() as u64;
+        let filing = Instant::now();
         let base = inner.len;
         let written = inner
             .file
             .seek(SeekFrom::Start(base))
             .and_then(|_| inner.file.write_all(&buffer));
+        let file_us = filing.elapsed().as_micros() as u64;
         let write_us = started.elapsed().as_micros() as u64;
         let sync_started = Instant::now();
         let synced = written.and_then(|_| inner.file.sync_data());
@@ -729,6 +740,13 @@ impl BlockJournal {
             blocks = stats.blocks,
             bytes = stats.bytes,
             write_us,
+            // Of `write_us`: making the frames, with the copy of the block
+            // data and the checksum in it, and writing them. The rest is the
+            // lock and the walk to the parent.
+            frame_us,
+            data_us,
+            hash_us,
+            file_us,
             sync_us,
             "block journal append synced"
         );
