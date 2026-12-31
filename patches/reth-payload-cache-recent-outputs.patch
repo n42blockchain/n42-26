@@ -1,5 +1,5 @@
 diff --git a/crates/evm/evm/src/payload_cache.rs b/crates/evm/evm/src/payload_cache.rs
-index a3efac3..a6ef936 100644
+index 3af71cf..30e41ec 100644
 --- a/crates/evm/evm/src/payload_cache.rs
 +++ b/crates/evm/evm/src/payload_cache.rs
 @@ -1,12 +1,17 @@
@@ -65,7 +65,7 @@ index a3efac3..a6ef936 100644
  }
  
  /// Store execution data used to broadcast a compact block.
-@@ -112,3 +131,34 @@ pub fn n42_defer_state_root() -> bool {
+@@ -105,3 +124,34 @@ pub fn n42_defer_state_root() -> bool {
      static DEFER: OnceLock<bool> = OnceLock::new();
      *DEFER.get_or_init(|| std::env::var("N42_DEFER_STATE_ROOT").is_ok_and(|value| value == "1"))
  }

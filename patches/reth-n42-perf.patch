@@ -1,19 +1,13 @@
 diff --git a/crates/evm/evm/src/lib.rs b/crates/evm/evm/src/lib.rs
-index c0a0191..4098c05 100644
+index c0a0191..54bd713 100644
 --- a/crates/evm/evm/src/lib.rs
 +++ b/crates/evm/evm/src/lib.rs
-@@ -179,6 +179,20 @@ pub mod noop;
+@@ -179,6 +179,14 @@ pub mod noop;
  /// Helper types for execution witness generation.
  #[cfg(feature = "witness")]
  pub mod witness;
 +#[cfg(feature = "std")]
 +pub mod payload_cache;
-+
-+/// Whether N42 benchmark configuration requests skipping state-root validation.
-+#[cfg(feature = "std")]
-+pub fn n42_skip_state_root() -> bool {
-+    payload_cache::n42_skip_state_root()
-+}
 +
 +/// Whether N42 benchmark configuration requests deferring state-root validation.
 +#[cfg(feature = "std")]
@@ -25,10 +19,10 @@ index c0a0191..4098c05 100644
  ///
 diff --git a/crates/evm/evm/src/payload_cache.rs b/crates/evm/evm/src/payload_cache.rs
 new file mode 100644
-index 0000000..10ab99e
+index 0000000..1c475a9
 --- /dev/null
 +++ b/crates/evm/evm/src/payload_cache.rs
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,87 @@
 +//! Process-local payload results shared between the payload builder and engine.
 +//!
 +//! Each slot retains only the most recent payload, matching the sequential
@@ -108,13 +102,6 @@ index 0000000..10ab99e
 +    if guard.as_ref().is_some_and(|(cached_hash, _)| cached_hash == block_hash) {
 +        *guard = None;
 +    }
-+}
-+
-+/// Whether N42 benchmark configuration requests skipping state-root validation.
-+#[cfg(feature = "std")]
-+pub fn n42_skip_state_root() -> bool {
-+    static SKIP: OnceLock<bool> = OnceLock::new();
-+    *SKIP.get_or_init(|| std::env::var("N42_SKIP_STATE_ROOT").is_ok_and(|value| value == "1"))
 +}
 +
 +/// Whether N42 benchmark configuration requests deferring state-root validation.

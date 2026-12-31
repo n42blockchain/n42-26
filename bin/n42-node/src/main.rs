@@ -2647,7 +2647,6 @@ fn main() {
         // Warn about benchmark/debug env vars that weaken security.
         for (var, desc) in [
             ("N42_SKIP_TX_VERIFY", "signature verification bypassed"),
-            ("N42_SKIP_STATE_ROOT", "state root computation skipped"),
             ("N42_DEFER_STATE_ROOT", "state root computation deferred"),
         ] {
             if std::env::var(var).is_ok_and(|v| v == "1") {
@@ -2656,14 +2655,12 @@ fn main() {
         }
 
         // Hard guard (RFC production-safe-deferred-state-root, Phase A): the
-        // state-root bypass flags refuse to start outside an explicitly
+        // state-root bypass flag refuses to start outside an explicitly
         // allowed benchmark chain. A warn-only gate let "temporary" bench
         // flags reach long-lived deployments with verification silently off.
         let env_is_1 = |var: &str| std::env::var(var).is_ok_and(|v| v == "1");
-        let skip_root = env_is_1("N42_SKIP_STATE_ROOT");
         let defer_root = env_is_1("N42_DEFER_STATE_ROOT");
-        if let Err(msg) = n42_node::validate_state_root_bypass_flags(
-            skip_root,
+        if let Err(msg) = n42_node::validate_state_root_bypass_flag(
             defer_root,
             env_is_1("N42_ALLOW_BENCH_MODE"),
             builder.config().chain.chain.id(),
@@ -2671,17 +2668,15 @@ fn main() {
             eprintln!("ERROR: {msg}");
             std::process::exit(1);
         }
-        if skip_root || defer_root {
+        if defer_root {
             warn!(
                 target: "n42::cli",
                 chain_id = builder.config().chain.chain.id(),
-                skip_root,
-                defer_root,
                 "!!! UNSAFE BENCHMARK MODE ACTIVE: STATE-ROOT CONSENSUS CHECKS ARE BYPASSED !!!"
             );
         }
         metrics::gauge!("n42_deferred_state_root_enabled")
-            .set(if skip_root || defer_root { 1.0 } else { 0.0 });
+            .set(if defer_root { 1.0 } else { 0.0 });
 
         // Priority: Profile-1 genesis > N42_CONSENSUS_CONFIG file >
         // N42_VALIDATOR_COUNT dev mode. On Profile 1 the other two are

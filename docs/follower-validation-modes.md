@@ -97,6 +97,5 @@ the Rust cache-hit path already verifies a QMDB/LtHash header commitment.
 6. Add deterministic invalid-output tests plus a seven-node test that proves all
    validators converge on block hash, QMDB root, LtHash summary, receipts root,
    balances, and storage in both modes.
-7. Keep `N42_SKIP_STATE_ROOT` and `N42_DEFER_STATE_ROOT` benchmark-only. They are
-   not substitutes for either production validation mode.
+7. Keep `N42_DEFER_STATE_ROOT` benchmark-only. It is no substitute for either production validation mode.
 

@@ -3,120 +3,120 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "99540689d4c5dd0fa5cebefe65d64be968446569",
-  "patch_set_sha256": "7588da3a37bf2015d9506e160f38950cc4390b3afa956d95958dd3e25bcc946a",
+  "adapted_commit": "9fdc23b201118c5939a8070239a1f26a36d492ad",
+  "patch_set_sha256": "6d7dec70e8354f013aa4a44e19bedca74df95f7b596769823773932fce35db0b",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
-      "commit": "cc05cba2f26675909d4263acc47f5496f229e5fb"
+      "commit": "679a3176cd91db460a715680d9421e3641fbd62c"
     },
     {
       "name": "reth-n42-perf",
-      "commit": "dfa3610fad32580a19ee86a133d564f72ed47012"
+      "commit": "3c8cc61450f37e7232928631071e462bec862c8f"
     },
     {
       "name": "reth-payload-transactions-root",
-      "commit": "0f08d484b42d0e5494f48b6ae9e4dd150c5cb266"
+      "commit": "34c266612362e0365b32a7ed768aee066c30a1eb"
     },
     {
       "name": "reth-gov5-cached-state-root",
-      "commit": "8b4d8931cd6f7e49462f7ecad45e92ae0f6ecf79"
+      "commit": "29a78e7f89ffa7670fab65fcc7d0867f7011a8ce"
     },
     {
       "name": "reth-engine-state-provider-factory",
-      "commit": "8d83895c6bbd844c3ff6cbb2b35e34fec835961f"
+      "commit": "06b0a3887e86721318af501f08a7f73df0c148bb"
     },
     {
       "name": "reth-cached-execution-refusal",
-      "commit": "cbc2ff9b7323c3f2faff1641de5256fdf6bc0c40"
+      "commit": "108e5cc0faaa2257886507f2da63dad5a7beb47c"
     },
     {
       "name": "reth-native-import-path",
-      "commit": "b29d31d3cf6a6e149bfe39509b1a744548d90e84"
+      "commit": "580ce713d352815f0dfac4b56e24b1763712de9f"
     },
     {
       "name": "reth-executed-block-inbox",
-      "commit": "ace6452f69997c52de27616968db64e4ff9c9433"
+      "commit": "6f971e2e620e4016d98605c6764c694c05bcb3ef"
     },
     {
       "name": "reth-engine-tree-state-constructor",
-      "commit": "1e299f2cd22b0ff52fcd6688af47eea69e41e83b"
+      "commit": "d67442440dea74bf74ce155883eec2bdc6d55fe4"
     },
     {
       "name": "reth-engine-execution-state-adapter",
-      "commit": "d7ca1790ef142f07a479c3b3f43f05d0e4d23231"
+      "commit": "1acafcc6e881b5f9069c3db70662d8478b620029"
     },
     {
       "name": "reth-receipt-root-task-guard",
-      "commit": "04dbe273c7e13eae01f0d84e8e7f3e3b6a9125ee"
+      "commit": "291d07bcd2fb39add30602f76a32138983a5b8f1"
     },
     {
       "name": "reth-cached-execution-skip-tx-conversion",
-      "commit": "737df4ba4f13d10f8bb6699906a922fd8728ffd1"
+      "commit": "07cba850873352c142f0f0cf7c6801d66e8920a2"
     },
     {
       "name": "reth-pre-canonical-block-state",
-      "commit": "227a51e70a4fad269fd7435896818e30a10493aa"
+      "commit": "c74cf4985d06503ebb53b43ec73af240ad962329"
     },
     {
       "name": "reth-payload-cache-recent-outputs",
-      "commit": "6e3efb2918d10148f0a03993f63da42e9a8421f9"
+      "commit": "e30f74811e64bb7a13009eb9e616223a17bfb36e"
     },
     {
       "name": "reth-inserted-block-cache-skip",
-      "commit": "5af752274f3ece3702db66405615e78c1d461459"
+      "commit": "5efb91965662012b5112f89ceab0c4954edda859"
     },
     {
       "name": "reth-insert-executed-stage-timers",
-      "commit": "d85589c29cde927b7050b7fdc897e42293086d97"
+      "commit": "13872805fcd14c6d82a30c3d8cd3c2278b814e14"
     },
     {
       "name": "reth-parallel-account-history",
-      "commit": "a35a219ecdbe2dda4fc0c23d27caa4b3c6c05b7a"
+      "commit": "0256b8955230381fba00820d83b8feb7f9dc1591"
     },
     {
       "name": "reth-sorted-tx-hashes",
-      "commit": "4376e13a234e352f0ec3def732d316640f8d38e3"
+      "commit": "86e1e6d5da60a14909ddfe661fdf85daeda464df"
     },
     {
       "name": "reth-sf-parallel-finalize",
-      "commit": "7b4a0613cf81ba003a9b8afa8f13c4fc184e2a5c"
+      "commit": "4bb04591554ce6abd68aadd03036968ac75544c0"
     },
     {
       "name": "reth-rocksdb-memtable-history",
-      "commit": "c585f48269f69836a661dcf9764a8afc05e1407e"
+      "commit": "13977ceaf1c05fa58b2ee08e9606d2b4af175302"
     },
     {
       "name": "reth-sealed-header-stored-hash",
-      "commit": "400f1b02152ccc15855a1c033aad278947ec8038"
+      "commit": "2a4b38dc3208a65c0a15a2a37d4fe9632a90ea3d"
     },
     {
       "name": "reth-p1-logs-bloom",
-      "commit": "0cbf102d40d72aa62d6ea7ec77d87e9f4107aaf1"
+      "commit": "c3dc0975755c3a19d3cb827eb384fd2deabe8ad4"
     },
     {
       "name": "reth-blockhash-unknown-is-error",
-      "commit": "3d17d3216876690c22c7474bd1315861d022689f"
+      "commit": "78b199f202f89e705aa075cfdb49b29423333e11"
     },
     {
       "name": "reth-missing-bytecode-is-error",
-      "commit": "904b5b33616db15836c48a6eb1f25c9e468851b0"
+      "commit": "f8cc2ed27853eefbf28c2cbbbd467d763dc96d64"
     },
     {
       "name": "reth-static-file-unfinished",
-      "commit": "81d9348e46affd0bc359b5ea5e49e6750fc72dd5"
+      "commit": "dc94136674e4a6a35eb2ec11ab3a3f738866750d"
     },
     {
       "name": "reth-ethereum-head-moves-back",
-      "commit": "a729651cfa87e119a1f511d4ab58f1f89a4c32cf"
+      "commit": "5f9047a6a5859888ff1ca340eec473d54dac795d"
     },
     {
       "name": "reth-rpc-cache-canonical-transaction",
-      "commit": "21044b872ed784df7bcdaab3547f5cc1c2a14786"
+      "commit": "2bad014fae66afb0ed2145f98a2225aa7b0418ad"
     },
     {
       "name": "reth-ethereum-rpc-answers",
-      "commit": "99540689d4c5dd0fa5cebefe65d64be968446569"
+      "commit": "9fdc23b201118c5939a8070239a1f26a36d492ad"
     }
   ],
   "workspace_dependency_versions": {
