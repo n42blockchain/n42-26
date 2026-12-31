@@ -13,7 +13,7 @@
 //! A block the batches do not take (it opens with something other than a
 //! plain transfer, a fork they do not reproduce, a pre-execution change to
 //! one of their accounts, a parent this node does not hold after a short
-//! wait, [`parent_wait`], a block the engine already holds) is submitted
+//! wait, [`PARENT_WAIT`], a block the engine already holds) is submitted
 //! with no output, as without this module.
 //!
 //! A block's parent is read where the engine has it: the caller keeps a
@@ -147,7 +147,7 @@ impl FollowerImport {
         let recover_ms = started.elapsed().as_secs_f64() * 1_000.0;
         let parent = payload.parent_hash();
         parent_imported();
-        let (main, waited) = wait_for(|| (self.open)(parent), parent_wait());
+        let (main, waited) = wait_for(|| (self.open)(parent), PARENT_WAIT);
         let parent_wait_ms = waited.as_secs_f64() * 1_000.0;
         let Some(main) = main else {
             metrics::histogram!("n42_parallel_import_parent_wait_ms", "outcome" => "timeout")
@@ -226,8 +226,7 @@ impl FollowerImport {
     }
 }
 
-/// How long [`FollowerImport::prepare`] waits for the parent's state
-/// (`N42_PARALLEL_IMPORT_PARENT_WAIT_MS`, 60 by default; `0` asks once).
+/// How long [`FollowerImport::prepare`] waits for the parent's state.
 ///
 /// The provider answers for a block once it is canonical. The engine holds
 /// a block from the moment its `newPayload` returns, but the forkchoice
@@ -236,17 +235,7 @@ impl FollowerImport {
 /// import has started by then: without the wait every such block was
 /// declined and executed serially by the engine, which also kept the next
 /// forkchoice update queued behind it.
-fn parent_wait() -> std::time::Duration {
-    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *WAIT.get_or_init(|| {
-        let ms = std::env::var("N42_PARALLEL_IMPORT_PARENT_WAIT_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(60u64)
-            .min(1_000);
-        std::time::Duration::from_millis(ms)
-    })
-}
+const PARENT_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
 
 /// Asks `open` until it answers or `limit` has passed, a millisecond apart,
 /// and returns the answer with the time spent. The state is whatever the

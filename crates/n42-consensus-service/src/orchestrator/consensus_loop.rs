@@ -23,18 +23,7 @@ const EMPTY_BLOCK_CHECK_WINDOW: usize = 3;
 /// Payload size below which a block is considered "empty" (no meaningful transactions).
 const EMPTY_BLOCK_SIZE_THRESHOLD: usize = 512;
 
-fn commit_execution_ready_timeout() -> Duration {
-    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *TIMEOUT.get_or_init(|| {
-        Duration::from_millis(
-            std::env::var("N42_COMMIT_EXECUTION_READY_TIMEOUT_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(150)
-                .clamp(10, 5_000),
-        )
-    })
-}
+const COMMIT_EXECUTION_READY_TIMEOUT: Duration = Duration::from_millis(150);
 
 impl ConsensusService {
     pub(super) fn recent_blocks_empty(&self) -> bool {
@@ -297,7 +286,7 @@ impl ConsensusService {
                         view: msg.view(),
                         target,
                         message: msg.clone(),
-                        next_at: tokio::time::Instant::now() + Self::vote_resend_delay(),
+                        next_at: tokio::time::Instant::now() + super::VOTE_RESEND_DELAY,
                     });
                 }
                 if self.h2_v4_identity.is_none()
@@ -998,7 +987,7 @@ impl ConsensusService {
         if !execution_ready {
             let timeout_tx = self.commit_execution_timeout_tx.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(commit_execution_ready_timeout()).await;
+                tokio::time::sleep(COMMIT_EXECUTION_READY_TIMEOUT).await;
                 let _ = timeout_tx.send((view, block_hash)).await;
             });
         }
@@ -1204,7 +1193,7 @@ impl ConsensusService {
                 .increment(1);
             let timeout_tx = self.commit_execution_timeout_tx.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(commit_execution_ready_timeout()).await;
+                tokio::time::sleep(COMMIT_EXECUTION_READY_TIMEOUT).await;
                 let _ = timeout_tx.send((view, block_hash)).await;
             });
             return;
@@ -1227,7 +1216,7 @@ impl ConsensusService {
                 target: "n42::cl::consensus_loop",
                 view,
                 %block_hash,
-                timeout_ms = commit_execution_ready_timeout().as_millis() as u64,
+                timeout_ms = COMMIT_EXECUTION_READY_TIMEOUT.as_millis() as u64,
                 "ExecutionReady deadline expired; starting retained-data import off the consensus loop"
             );
             self.enqueue_bg_import(data, block_hash, view);

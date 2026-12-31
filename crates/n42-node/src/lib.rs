@@ -76,14 +76,6 @@ pub use node::N42Node;
 pub use payload::N42PayloadBuilder;
 pub use pool::N42PoolBuilder;
 
-/// Wires node-side hooks the `n42-consensus-service` driver calls back into. Must
-/// be invoked once at node startup. Currently registers the ingest virtual-block-
-/// credit arming fn (whose shared state + consume side live in this crate's ingest
-/// server) so the driver can arm credits without depending on the node ingest code.
-pub fn register_consensus_service_hooks() {
-    n42_consensus_service::ingest::set_block_credit_hook(ingest::note_virtual_block_credit);
-}
-
 /// Returns the current wall-clock time in milliseconds since the Unix epoch.
 ///
 /// Shared utility used by the orchestrator and ingest subsystems.

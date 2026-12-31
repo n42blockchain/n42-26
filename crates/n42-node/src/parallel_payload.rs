@@ -122,22 +122,6 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| flag("N42_PARALLEL_BUILD"))
 }
 
-/// `N42_GRAFT_STREAM=1` grafted each batch's bundle into the block's live
-/// state as the batch ended. The batches' changes are now merged once and
-/// folded into the finished bundle, so there is nothing to stream into: the
-/// switch is reported once and changes nothing.
-fn warn_graft_stream() {
-    static REPORTED: std::sync::Once = std::sync::Once::new();
-    REPORTED.call_once(|| {
-        if flag("N42_GRAFT_STREAM") {
-            warn!(
-                target: "n42::payload",
-                "N42_GRAFT_STREAM=1 has no effect: the transfer batches are merged once and folded into the block's bundle at its end"
-            );
-        }
-    });
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn build_with_parallel<Client, Pool, F>(
     evm_config: N42EvmConfig,
@@ -168,7 +152,6 @@ where
             deferrals,
         );
     }
-    warn_graft_stream();
     let BuildArguments {
         mut cached_reads,
         execution_cache,

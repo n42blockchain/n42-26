@@ -591,7 +591,7 @@ fn resolve_observer_genesis_hash(
 fn range_sender_warmup(
     cache: Option<n42_execution::SenderRecoveryCache>,
 ) -> Option<std::sync::Arc<n42_execution::SenderWarmup>> {
-    let threads = n42_execution::SenderWarmup::threads_from_env();
+    let threads = n42_execution::sender_warmup_threads();
     match n42_execution::SenderWarmup::new(cache, threads) {
         Ok(warmup) => {
             info!(target: "n42::cli", threads, "range catch-up sender warm-up pool ready");
@@ -1335,14 +1335,8 @@ fn ensure_finalized_range_matches_qmdb(
     Ok(())
 }
 
-fn historical_replay_fcu_interval() -> usize {
-    // Four matches Reth's default maximum downloaded-block execution batch.
-    // Keep an explicit upper bound so an operator cannot accidentally turn a
-    // sequential canonical replay into an unbounded in-memory side chain.
-    env_parse::<usize>("N42_GOV5_REPLAY_FCU_INTERVAL")
-        .unwrap_or(4)
-        .clamp(1, 16)
-}
+/// Four matches Reth's default maximum downloaded-block execution batch.
+const HISTORICAL_REPLAY_FCU_INTERVAL: usize = 4;
 
 fn historical_replay_checkpoint_due(position: usize, total: usize, interval: usize) -> bool {
     debug_assert!(position > 0 && position <= total && interval > 0);
@@ -1356,7 +1350,6 @@ async fn import_authenticated_replay_plan(
 ) -> eyre::Result<B256> {
     let verification = plan.verification();
     let replay_started = std::time::Instant::now();
-    let fcu_interval = historical_replay_fcu_interval();
     let payload_count = plan.payloads().len();
     let mut finalized_batches = 0u64;
     let mut imported_head = verification.first_parent_hash;
@@ -1392,8 +1385,8 @@ async fn import_authenticated_replay_plan(
         // and publish it in deterministic checkpoints. This is intentionally
         // separate from the fully parallel, read-only `../pevm` replay path and
         // from live consensus finalization. The final partial batch is always
-        // published, limiting restart rework to at most `fcu_interval - 1`.
-        let batch_end = historical_replay_checkpoint_due(index + 1, payload_count, fcu_interval);
+        // published, limiting restart rework to at most `HISTORICAL_REPLAY_FCU_INTERVAL - 1`.
+        let batch_end = historical_replay_checkpoint_due(index + 1, payload_count, HISTORICAL_REPLAY_FCU_INTERVAL);
         if batch_end {
             let forkchoice = execution
                 .fork_choice_updated_for(
@@ -1424,7 +1417,7 @@ async fn import_authenticated_replay_plan(
                 target: "n42::cli",
                 block = block_number,
                 %block_hash,
-                fcu_interval,
+                fcu_interval = HISTORICAL_REPLAY_FCU_INTERVAL,
                 "finalized authenticated gov5 sequential replay checkpoint"
             );
         }
@@ -1450,7 +1443,7 @@ async fn import_authenticated_replay_plan(
         target: "n42::cli",
         blocks = payload_count,
         finalized_batches,
-        fcu_interval,
+        fcu_interval = HISTORICAL_REPLAY_FCU_INTERVAL,
         elapsed_ms = elapsed.as_millis() as u64,
         blocks_per_second = payload_count as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
         "authenticated gov5 sequential historical replay completed"
@@ -4600,7 +4593,6 @@ fn main() {
 
                     // Register node-side hooks the consensus-service driver calls
                     // back into (ingest virtual-block-credit arming).
-                    n42_node::register_consensus_service_hooks();
                     let mut observer = ObserverOrchestrator::new(
                         net_handle,
                         net_event_rx,
@@ -5694,14 +5686,10 @@ fn main() {
                 // cadence logs can show whether the leader was actually fed.
                 let pool_for_depth = full_node.pool.clone();
                 let pool_depth_state = consensus_state.clone();
-                let pool_depth_poll_ms = env_parse::<u64>("N42_POOL_DEPTH_POLL_MS")
-                    .unwrap_or(100)
-                    .max(10);
                 task_executor.spawn_critical_task(
                     "n42-pool-depth-sampler",
                     Box::pin(async move {
-                        let mut interval =
-                            tokio::time::interval(Duration::from_millis(pool_depth_poll_ms));
+                        let mut interval = tokio::time::interval(Duration::from_millis(100));
                         loop {
                             let size = pool_for_depth.pool_size();
                             let frame_queued = if n42_node::frame_queue::frame_queue_enabled() {
@@ -5785,7 +5773,6 @@ fn main() {
 
                 // Register node-side hooks the consensus-service driver calls back
                 // into (ingest virtual-block-credit arming).
-                n42_node::register_consensus_service_hooks();
 
                 // A key that shares its machine with the execution owner asks
                 // the owner instead of executing (import once per host).
@@ -6229,7 +6216,7 @@ fn main() {
                     .with_allow_deterministic_validator_peers(allow_deterministic_validator_peers)
                     .with_unbound_validator_peers(profile1_unbound_validator);
                 if let Some(ref twig) = twig {
-                    let probe_config = n42_node::sinks::TwigProbeConfig::from_env();
+                    let probe_config = n42_node::sinks::TwigProbeConfig::default();
                     info!(
                         target: "n42::cli",
                         interval = probe_config.interval,

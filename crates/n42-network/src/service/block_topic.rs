@@ -2568,7 +2568,7 @@ mod tests {
         {}
         let asked = Instant::now();
         assert!(handle.broadcast_h2_v4_reliable(vote.clone()).await.is_err());
-        assert!(asked.elapsed() < 10 * command_send_timeout());
+        assert!(asked.elapsed() < 10 * COMMAND_SEND_TIMEOUT);
 
         tokio::spawn(service.run());
         tokio::time::timeout(Duration::from_secs(10), async {

@@ -162,7 +162,7 @@ where
 }
 
 /// Low-overhead deterministic sampling policy. Defaults to eight changed
-/// accounts every 32 sidecar versions; both values are operator-tunable.
+/// accounts every 32 sidecar versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TwigProbeConfig {
     pub interval: u64,
@@ -174,24 +174,6 @@ impl Default for TwigProbeConfig {
         Self {
             interval: 32,
             accounts_per_sample: 8,
-        }
-    }
-}
-
-impl TwigProbeConfig {
-    pub fn from_env() -> Self {
-        let default = Self::default();
-        Self {
-            interval: std::env::var("N42_TWIG_PROBE_INTERVAL")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(default.interval)
-                .max(1),
-            accounts_per_sample: std::env::var("N42_TWIG_PROBE_ACCOUNTS")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(default.accounts_per_sample)
-                .clamp(1, 256),
         }
     }
 }

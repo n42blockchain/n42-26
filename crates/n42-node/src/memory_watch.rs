@@ -132,26 +132,16 @@ fn max_unpersisted_transactions() -> Option<u64> {
     (max > 0).then_some(max)
 }
 
-/// `N42_BACKLOG_WAIT_MS=<ms>`: the longest one build waits for persistence
-/// (default 1,000, at most 3,000, below the 4 s base view timeout). A build
-/// that waited that long goes ahead regardless.
-fn backlog_wait_limit() -> Duration {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*LIMIT.get_or_init(|| {
-        std::env::var("N42_BACKLOG_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1_000)
-            .min(3_000)
-    }))
-}
+/// The longest one build waits for persistence, below the 4 s base view
+/// timeout. A build that waited that long goes ahead regardless.
+const BACKLOG_WAIT: Duration = Duration::from_millis(1_000);
 
 /// Holds a build back while [`backlog`] is at or above
-/// `N42_MAX_UNPERSISTED_TXS`, up to `N42_BACKLOG_WAIT_MS`. Returns how long
+/// `N42_MAX_UNPERSISTED_TXS`, up to [`BACKLOG_WAIT`]. Returns how long
 /// it waited, if the limit is set and the backlog was over it.
 pub fn wait_for_persistence() -> Option<Duration> {
     let max = max_unpersisted_transactions()?;
-    wait_below(max, backlog_wait_limit(), || {
+    wait_below(max, BACKLOG_WAIT, || {
         backlog().map_or(0, |b| b.transactions)
     })
 }

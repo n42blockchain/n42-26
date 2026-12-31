@@ -161,7 +161,7 @@ const LEADER_QUORUM_RETRY_MS: u64 = 500;
 
 /// Default interval for re-sending the current view's locally signed R1/R2
 /// vote when the collector may have missed the first delivery.
-const DEFAULT_VOTE_RESEND_MS: u64 = 2_000;
+const VOTE_RESEND_DELAY: Duration = Duration::from_millis(2_000);
 
 /// Minimum spacing between two publishes of a byte-identical H2 message.
 const H2_REBROADCAST_MIN_INTERVAL: Duration = Duration::from_millis(750);
@@ -320,15 +320,6 @@ pub(super) struct EncodedExecutionPayload {
     pub transaction_bytes: usize,
 }
 
-fn execution_payload_binary_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("N42_EXECUTION_PAYLOAD_BINARY")
-            .map(|value| value != "0")
-            .unwrap_or(true)
-    })
-}
-
 fn invalid_payload(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
@@ -339,21 +330,6 @@ fn invalid_payload(error: impl std::fmt::Display) -> std::io::Error {
 pub(super) fn encode_execution_payload(
     execution: &mut ExecutionData,
 ) -> std::io::Result<EncodedExecutionPayload> {
-    if !execution_payload_binary_enabled() {
-        let bytes = serde_json::to_vec(execution).map_err(invalid_payload)?;
-        return Ok(EncodedExecutionPayload {
-            transaction_bytes: execution
-                .payload
-                .transactions()
-                .iter()
-                .map(|transaction| transaction.len())
-                .sum(),
-            header_bytes: bytes.len(),
-            bytes,
-            format: "json",
-        });
-    }
-
     let transactions = std::mem::take(execution.payload.transactions_mut());
     let header_result = serde_json::to_vec(execution);
     *execution.payload.transactions_mut() = transactions;
@@ -3537,16 +3513,6 @@ impl ConsensusService {
         }
     }
 
-    fn vote_resend_delay() -> Duration {
-        Duration::from_millis(
-            std::env::var("N42_VOTE_RESEND_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_VOTE_RESEND_MS)
-                .max(100),
-        )
-    }
-
     fn resend_pending_vote(&mut self) {
         let Some(pending) = self.pending_vote_resend.clone() else {
             return;
@@ -3573,7 +3539,7 @@ impl ConsensusService {
                     counter!("n42_committed_head_resend_waiting_total", "reason" => verdict.label())
                         .increment(1);
                     if let Some(next) = self.pending_vote_resend.as_mut() {
-                        next.next_at = Instant::now() + Self::vote_resend_delay();
+                        next.next_at = Instant::now() + VOTE_RESEND_DELAY;
                     }
                     return;
                 }
@@ -3618,7 +3584,7 @@ impl ConsensusService {
         counter!("n42_consensus_vote_resends_total", "delivery" => if delivered_directly { "direct" } else { "gossip" })
             .increment(1);
         if let Some(next) = self.pending_vote_resend.as_mut() {
-            next.next_at = Instant::now() + Self::vote_resend_delay();
+            next.next_at = Instant::now() + VOTE_RESEND_DELAY;
         }
     }
 
@@ -16029,7 +15995,7 @@ mod tests {
         let ahead: usize = env("N42_RANGE_BENCH_SENDER_AHEAD")
             .and_then(|value| value.parse().ok())
             .unwrap_or(16);
-        let threads = n42_execution::SenderWarmup::threads_from_env();
+        let threads = n42_execution::sender_warmup_threads();
         for (depth, ahead) in [(0usize, 0usize), (4, 0), (4, ahead)] {
             let cache = n42_execution::SenderRecoveryCache::default();
             let delay = Duration::from_millis(engine_ms);

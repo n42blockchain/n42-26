@@ -52,8 +52,6 @@ use reth_transaction_pool::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,8 +79,7 @@ const MAX_INGEST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Framing bytes accompanying each transaction: u16 length + 20-byte sender.
 const INGEST_TX_FRAME_OVERHEAD: usize = 22;
 const DEFAULT_INGEST_HIGH_WATER: usize = 90_000;
-const DEFAULT_INGEST_TARGET_PENDING: usize = 82_000;
-const DEFAULT_INGEST_VIRTUAL_BLOCK_CREDIT_MS: u64 = 0;
+const MIN_INGEST_TARGET_PENDING: usize = 82_000;
 const DEFAULT_POOL_MAX_TXS: usize = 100_000;
 
 /// Header bit marking a native (0x50, optionally gateway-attested) frame.
@@ -119,42 +116,6 @@ fn classify_ingest_header(header: u32) -> IngestFrameHeader {
         count => IngestFrameHeader::Batch(count as usize),
     }
 }
-
-/// Compute a probe grant without mutating the process-wide lease.
-/// Returns (dynamic high-water, dynamic credit limit, granted credit).
-fn credit_probe_allowance(
-    base_high_water: usize,
-    pending: usize,
-    pool_limit: usize,
-    virtual_available: usize,
-) -> (usize, usize, usize) {
-    let base_credit = base_high_water.saturating_sub(pending);
-    let extra_headroom = pool_limit.saturating_sub(base_high_water);
-    let virtual_available = virtual_available.min(extra_headroom);
-    let dynamic_high_water = base_high_water.saturating_add(virtual_available);
-    if pending >= dynamic_high_water {
-        return (dynamic_high_water, dynamic_high_water, 0);
-    }
-
-    let virtual_grant = dynamic_high_water
-        .saturating_sub(pending)
-        .saturating_sub(base_credit);
-    let reserved_virtual = virtual_grant.min(virtual_available);
-    (
-        dynamic_high_water,
-        dynamic_high_water,
-        base_credit.saturating_add(reserved_virtual),
-    )
-}
-
-#[derive(Clone, Copy, Default)]
-struct VirtualBlockCreditState {
-    available_txs: usize,
-    until_ms: u64,
-}
-
-static VIRTUAL_BLOCK_CREDIT: LazyLock<RwLock<VirtualBlockCreditState>> =
-    LazyLock::new(|| RwLock::new(VirtualBlockCreditState::default()));
 
 /// Trait for trusted direct pool submission used by the ingest path.
 pub trait DirectPoolIngest: Send + Sync + 'static {
@@ -396,99 +357,6 @@ fn adaptive_pool_limit_txs() -> usize {
         })
 }
 
-fn ingest_virtual_block_credit_ttl_ms() -> u64 {
-    static TTL_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *TTL_MS.get_or_init(|| {
-        std::env::var("N42_INGEST_VIRTUAL_BLOCK_CREDIT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_INGEST_VIRTUAL_BLOCK_CREDIT_MS)
-    })
-}
-
-fn ingest_virtual_block_credit_cap() -> usize {
-    static CAP_TXS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP_TXS.get_or_init(|| {
-        std::env::var("N42_INGEST_VIRTUAL_BLOCK_CREDIT_TXS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|cap| *cap > 0)
-            .unwrap_or_else(|| configured_block_cap().unwrap_or_default())
-    })
-}
-
-fn reset_expired_virtual_block_credit(state: &mut VirtualBlockCreditState, now_ms: u64) {
-    if state.until_ms == 0 || now_ms > state.until_ms {
-        state.available_txs = 0;
-        state.until_ms = 0;
-    }
-}
-
-pub(crate) fn note_virtual_block_credit(tx_count: usize, source: &'static str) {
-    let ttl_ms = ingest_virtual_block_credit_ttl_ms();
-    if ttl_ms == 0 || tx_count == 0 {
-        return;
-    }
-
-    let credit_txs = tx_count.min(ingest_virtual_block_credit_cap());
-    if credit_txs == 0 {
-        return;
-    }
-
-    let now_ms = now_unix_ms();
-    let until_ms = now_ms.saturating_add(ttl_ms);
-    if let Ok(mut state) = VIRTUAL_BLOCK_CREDIT.write() {
-        reset_expired_virtual_block_credit(&mut state, now_ms);
-        state.available_txs = state.available_txs.max(credit_txs);
-        state.until_ms = state.until_ms.max(until_ms);
-    }
-    info!(
-        target: "n42::ingest",
-        source,
-        credit_txs,
-        ttl_ms,
-        until_ms,
-        "virtual block credit armed"
-    );
-}
-
-fn active_virtual_block_credit(base_high_water: usize) -> usize {
-    if ingest_virtual_block_credit_ttl_ms() == 0 {
-        return 0;
-    }
-    let Ok(state) = VIRTUAL_BLOCK_CREDIT.read() else {
-        return 0;
-    };
-    if now_unix_ms() > state.until_ms {
-        return 0;
-    }
-
-    let pool_limit = adaptive_pool_limit_txs();
-    let extra_headroom = pool_limit.saturating_sub(base_high_water);
-    let credit_txs = state.available_txs;
-    credit_txs.min(extra_headroom)
-}
-
-fn effective_high_water(base_high_water: usize, credit_probe_enabled: bool) -> usize {
-    if credit_probe_enabled {
-        base_high_water.saturating_add(active_virtual_block_credit(base_high_water))
-    } else {
-        base_high_water
-    }
-}
-
-fn effective_credit_limit(
-    base_high_water: usize,
-    target_pending: usize,
-    credit_probe_enabled: bool,
-) -> usize {
-    if credit_probe_enabled {
-        effective_high_water(base_high_water, true)
-    } else {
-        target_pending
-    }
-}
-
 fn ingest_extended_ack_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -497,35 +365,6 @@ fn ingest_extended_ack_enabled() -> bool {
             Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
         )
     })
-}
-
-fn reserve_credit_probe_allowance(base_high_water: usize, pending: usize) -> (usize, usize, usize) {
-    let base_credit = base_high_water.saturating_sub(pending);
-    if ingest_virtual_block_credit_ttl_ms() == 0 {
-        return (base_high_water, base_high_water, base_credit);
-    }
-
-    let pool_limit = adaptive_pool_limit_txs();
-    let extra_headroom = pool_limit.saturating_sub(base_high_water);
-    let now_ms = now_unix_ms();
-    let Ok(mut state) = VIRTUAL_BLOCK_CREDIT.write() else {
-        return (base_high_water, base_high_water, base_credit);
-    };
-    reset_expired_virtual_block_credit(&mut state, now_ms);
-
-    let virtual_available = state.available_txs.min(extra_headroom);
-    let (dynamic_high_water, dynamic_credit_limit, credit) =
-        credit_probe_allowance(base_high_water, pending, pool_limit, virtual_available);
-    if credit == 0 {
-        return (dynamic_high_water, dynamic_credit_limit, 0);
-    }
-    let reserved_virtual = credit.saturating_sub(base_credit);
-    state.available_txs = state.available_txs.saturating_sub(reserved_virtual);
-    if state.available_txs == 0 {
-        state.until_ms = 0;
-    }
-
-    (dynamic_high_water, dynamic_credit_limit, credit)
 }
 
 /// Start the binary TCP ingest server.
@@ -653,7 +492,6 @@ fn ingest_high_water() -> usize {
     static HIGH_WATER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *HIGH_WATER.get_or_init(|| {
         std::env::var("N42_INGEST_HIGH_WATER")
-            .or_else(|_| std::env::var("N42_INJECT_HIGH_WATER"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| {
@@ -672,34 +510,15 @@ fn ingest_high_water() -> usize {
 
 /// Target pending window for partial-fill credit. Keeps some headroom below the hard gate.
 fn ingest_target_pending(high_water: usize) -> usize {
-    static TARGET_PENDING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *TARGET_PENDING.get_or_init(|| {
-        let default_target = configured_block_cap()
-            .map(|cap| high_water.saturating_sub((cap / 6).max(8_000)))
-            .unwrap_or_else(|| high_water.saturating_sub(8_000))
-            .max(DEFAULT_INGEST_TARGET_PENDING.min(high_water));
-        std::env::var("N42_INGEST_TARGET_PENDING")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default_target)
-            .min(high_water)
-    })
+    configured_block_cap()
+        .map(|cap| high_water.saturating_sub((cap / 6).max(8_000)))
+        .unwrap_or_else(|| high_water.saturating_sub(8_000))
+        .max(MIN_INGEST_TARGET_PENDING.min(high_water))
+        .min(high_water)
 }
 
-/// Poll interval used by the ingest server while holding a buffered batch
-/// until the txpool has reopened enough credit to consume it.
-fn ingest_credit_poll_interval() -> Duration {
-    static CREDIT_POLL_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_millis(
-        (*CREDIT_POLL_MS.get_or_init(|| {
-            std::env::var("N42_INGEST_CREDIT_POLL_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10)
-        }))
-        .max(1),
-    )
-}
+/// Poll interval while a buffered batch waits until the txpool has credit again.
+const INGEST_CREDIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn ingest_credit_probe_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -751,69 +570,44 @@ async fn wait_for_credit_probe<P>(
     pool: &P,
     stats: &Arc<IngestStats>,
     base_high_water: usize,
-    target_pending: usize,
     hard_gate_logged: &mut bool,
     soft_gate_logged: &mut bool,
 ) -> (usize, usize)
 where
     P: DirectPoolIngest,
 {
-    let poll_interval = ingest_credit_poll_interval();
     let wait_start = Instant::now();
     let mut pending = pool.pending_count();
     let mut waited_for_credit = false;
 
     loop {
-        let dynamic_high_water = effective_high_water(base_high_water, true);
-
-        if pending >= dynamic_high_water {
-            if !*hard_gate_logged {
-                info!(
-                    target: "n42::ingest",
-                    pending,
-                    high_water = dynamic_high_water,
-                    base_high_water,
-                    virtual_headroom = dynamic_high_water.saturating_sub(base_high_water),
-                    "pool gate: waiting on credit probe until pending falls below high water"
-                );
-                *hard_gate_logged = true;
-            }
-        } else {
+        let credit = base_high_water.saturating_sub(pending);
+        if credit > 0 {
             *hard_gate_logged = false;
-            let (dynamic_high_water, dynamic_credit_limit, credit) =
-                reserve_credit_probe_allowance(base_high_water, pending);
-            if credit > 0 {
-                if waited_for_credit {
-                    let waited_ms = wait_start.elapsed().as_millis() as u64;
-                    stats.credit_waits.fetch_add(1, Ordering::Relaxed);
-                    stats.credit_wait_ms.fetch_add(waited_ms, Ordering::Relaxed);
-                    info!(
-                        target: "n42::ingest",
-                        pending_before = pending,
-                        credit_available = credit,
-                        credit_limit = dynamic_credit_limit,
-                        high_water = dynamic_high_water,
-                        base_high_water,
-                        virtual_headroom = dynamic_high_water.saturating_sub(base_high_water),
-                        waited_ms,
-                        "pool credit reopened: replying to credit probe"
-                    );
-                }
-                *soft_gate_logged = false;
-                return (pending, credit);
-            }
-
-            if !*soft_gate_logged {
+            if waited_for_credit {
+                let waited_ms = wait_start.elapsed().as_millis() as u64;
+                stats.credit_waits.fetch_add(1, Ordering::Relaxed);
+                stats.credit_wait_ms.fetch_add(waited_ms, Ordering::Relaxed);
                 info!(
                     target: "n42::ingest",
-                    pending,
-                    target_pending,
-                    base_high_water,
-                    virtual_headroom = dynamic_high_water.saturating_sub(base_high_water),
-                    "pool target reached: waiting on credit probe"
+                    pending_before = pending,
+                    credit_available = credit,
+                    high_water = base_high_water,
+                    waited_ms,
+                    "pool credit reopened: replying to credit probe"
                 );
-                *soft_gate_logged = true;
             }
+            *soft_gate_logged = false;
+            return (pending, credit);
+        }
+        if !*hard_gate_logged {
+            info!(
+                target: "n42::ingest",
+                pending,
+                high_water = base_high_water,
+                "pool gate: waiting on credit probe until pending falls below high water"
+            );
+            *hard_gate_logged = true;
         }
 
         if !waited_for_credit {
@@ -821,7 +615,7 @@ where
             waited_for_credit = true;
         }
 
-        tokio::time::sleep(poll_interval).await;
+        tokio::time::sleep(INGEST_CREDIT_POLL_INTERVAL).await;
         pending = pool.pending_count();
     }
 }
@@ -876,7 +670,6 @@ where
                 &pool,
                 stats,
                 base_high_water,
-                target_pending,
                 &mut hard_gate_logged,
                 &mut soft_gate_logged,
             )
@@ -900,12 +693,11 @@ where
                 return Ok(());
             };
             let pending_before = pool.pending_count();
-            let dynamic_high_water = effective_high_water(base_high_water, credit_probe_enabled);
             // A frame's root covers all of it, so it is admitted whole or deferred whole.
             let room = if credit_probe_enabled {
                 leased_credit_remaining >= num_txs
             } else {
-                pending_before < dynamic_high_water
+                pending_before < base_high_water
             };
             if !room {
                 metrics::counter!("n42_ingest_batches_total", "outcome" => "native_gate")
@@ -1016,20 +808,17 @@ where
 
         let pending_before = pool.pending_count();
         metrics::histogram!("n42_ingest_pending_at_admission").record(pending_before as f64);
-        let dynamic_high_water = effective_high_water(base_high_water, credit_probe_enabled);
-        let dynamic_credit_limit =
-            effective_credit_limit(base_high_water, target_pending, credit_probe_enabled);
         let take_limit = if credit_probe_enabled {
             leased_credit_remaining.min(num_txs)
         } else if !extended_ack_enabled {
             num_txs
-        } else if pending_before >= dynamic_high_water {
+        } else if pending_before >= base_high_water {
             0
         } else {
-            credit_available(dynamic_credit_limit, pending_before).min(num_txs)
+            credit_available(target_pending, pending_before).min(num_txs)
         };
 
-        if pending_before >= dynamic_high_water
+        if pending_before >= base_high_water
             && (!credit_probe_enabled || leased_credit_remaining == 0)
         {
             metrics::counter!("n42_ingest_batches_total", "outcome" => "hard_gate").increment(1);
@@ -1037,9 +826,7 @@ where
                 info!(
                     target: "n42::ingest",
                     pending = pending_before,
-                    high_water = dynamic_high_water,
-                    base_high_water,
-                    virtual_headroom = dynamic_high_water.saturating_sub(base_high_water),
+                    high_water = base_high_water,
                     num_txs,
                     "pool gate: rejecting ingest batch (pool near limit)"
                 );
@@ -1066,9 +853,7 @@ where
                 info!(
                     target: "n42::ingest",
                     pending = pending_before,
-                    target_pending = dynamic_credit_limit,
-                    base_high_water,
-                    virtual_headroom = dynamic_high_water.saturating_sub(base_high_water),
+                    target_pending,
                     num_txs,
                     "pool target reached: sender should wait on credit probe"
                 );
@@ -1438,32 +1223,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expired_virtual_credit_cannot_be_reused() {
-        for (until_ms, now_ms) in [(0, 0), (99, 100)] {
-            let mut state = VirtualBlockCreditState {
-                available_txs: 42,
-                until_ms,
-            };
-            reset_expired_virtual_block_credit(&mut state, now_ms);
-            assert_eq!(state.available_txs, 0);
-            assert_eq!(state.until_ms, 0);
-        }
-    }
-
-    #[test]
-    fn virtual_credit_remains_available_through_its_deadline() {
-        let mut state = VirtualBlockCreditState {
-            available_txs: 42,
-            until_ms: 100,
-        };
-        for now_ms in [99, 100] {
-            reset_expired_virtual_block_credit(&mut state, now_ms);
-            assert_eq!(state.available_txs, 42);
-            assert_eq!(state.until_ms, 100);
-        }
-    }
-
-    #[test]
     fn pool_credit_saturates_when_pending_reaches_or_exceeds_the_limit() {
         for (limit, pending, expected) in [
             (10, 0, 10),
@@ -1474,12 +1233,6 @@ mod tests {
         ] {
             assert_eq!(credit_available(limit, pending), expected);
         }
-    }
-
-    #[test]
-    fn legacy_credit_mode_preserves_the_soft_pending_target() {
-        assert_eq!(effective_high_water(90_000, false), 90_000);
-        assert_eq!(effective_credit_limit(90_000, 82_000, false), 82_000);
     }
 
     #[test]
@@ -1497,19 +1250,6 @@ mod tests {
             classify_ingest_header(MAX_INGEST_BATCH_TXS as u32 + 1),
             IngestFrameHeader::Oversized
         );
-    }
-
-    #[test]
-    fn credit_probe_grant_is_bounded_by_pool_headroom_and_pending() {
-        // Base pool credit is always available below the base high-water mark.
-        assert_eq!(credit_probe_allowance(10, 4, 20, 6), (16, 16, 12));
-        // Above the base mark, only the unused virtual lease is granted.
-        assert_eq!(credit_probe_allowance(10, 13, 20, 6), (16, 16, 3));
-        // The virtual lease cannot raise the dynamic mark beyond the pool cap.
-        assert_eq!(credit_probe_allowance(10, 9, 12, 50), (12, 12, 3));
-        // At or beyond the dynamic high-water mark no credit is granted.
-        assert_eq!(credit_probe_allowance(10, 12, 12, 50), (12, 12, 0));
-        assert_eq!(credit_probe_allowance(10, 13, 12, 50), (12, 12, 0));
     }
 
     /// Pool stub: the oversized-header test never reaches a pool call, so the

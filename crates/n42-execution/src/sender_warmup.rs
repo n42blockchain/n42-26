@@ -27,7 +27,6 @@ use n42_tx_types::{
 };
 use rayon::prelude::*;
 use reth_primitives_traits::SignedTransaction;
-use std::sync::OnceLock;
 
 /// What one [`SenderWarmup::warm`] call did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +93,8 @@ impl std::fmt::Debug for SenderWarmup {
 }
 
 /// Default pool size: a quarter of the cores, between one and four.
-fn default_threads() -> usize {
+/// The pool's threads: a quarter of the cores, one to four.
+pub fn sender_warmup_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(2, |cores| cores.get() / 4)
         .clamp(1, 4)
@@ -112,20 +112,6 @@ impl SenderWarmup {
             .thread_name(|index| format!("n42-sender-ahead-{index}"))
             .build()?;
         Ok(Self { cache, pool })
-    }
-
-    /// `N42_RANGE_SENDER_THREADS` (default a quarter of the cores, one to
-    /// four; at most 16), read once.
-    pub fn threads_from_env() -> usize {
-        static THREADS: OnceLock<usize> = OnceLock::new();
-        *THREADS.get_or_init(|| {
-            std::env::var("N42_RANGE_SENDER_THREADS")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|threads| *threads > 0)
-                .unwrap_or_else(default_threads)
-                .min(16)
-        })
     }
 
     /// Verifies the senders of `transactions` not cached yet and records

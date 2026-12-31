@@ -41,13 +41,9 @@ impl DelegatedExecutionLayer {
         let owner = owner
             .parse()
             .map_err(|error| ElError(format!("N42_EL_OWNER_RPC={owner}: {error}")))?;
-        let wait = std::env::var("N42_EL_OWNER_WAIT_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(2_000);
         Ok(Some(Self {
             owner,
-            wait: Duration::from_millis(wait),
+            wait: Duration::from_millis(2_000),
             committed: crate::frame_queue::frame_queue_enabled().then(Default::default),
         }))
     }

@@ -97,7 +97,7 @@ const NO_LANE_ROOM: &str = "no room in the lane to the engine";
 // by the commands that were just accepted.
 const MAX_PRIORITY_COMMANDS_PER_TICK: usize = 8;
 const RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT: usize = 4096;
-const DEFAULT_COMMAND_SEND_TIMEOUT_MS: u64 = 50;
+const COMMAND_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 const SYNC_RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_SYNC_REQUESTS_UNTRUSTED: u32 = 4;
 const MAX_SYNC_REQUESTS_VALIDATOR: u32 = 32;
@@ -146,7 +146,7 @@ const MAX_PENDING_GOV5_COMMIT_QCS: usize = 16;
 pub(crate) const GOV5_RETRY_AFTER_MS: &str = "1000";
 const MAX_INBOUND_BLOCK_DIRECT_TRANSFERS: usize = 32;
 const BLOCK_DIRECT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_BLOCK_DIRECT_QUEUE_DEPTH: usize = 64;
+const BLOCK_DIRECT_QUEUE_DEPTH: usize = 64;
 const MAX_BLOCK_DIRECT_RETRIES: u8 = 2;
 
 /// A Gov5 block body kept for block-by-hash requests.
@@ -403,17 +403,6 @@ struct InboundBlockDirectTransfer {
     started_at: Instant,
 }
 
-fn block_direct_queue_depth() -> usize {
-    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DEPTH.get_or_init(|| {
-        std::env::var("N42_BLOCK_DIRECT_QUEUE_DEPTH")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_BLOCK_DIRECT_QUEUE_DEPTH)
-            .clamp(2, 256)
-    })
-}
-
 fn gov5_direct_source_authorized(
     peer: PeerId,
     trusted: bool,
@@ -631,18 +620,6 @@ impl Drop for RangeCharge {
         let mut quota = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
         quota.give_back(rest);
     }
-}
-
-fn command_send_timeout() -> Duration {
-    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *TIMEOUT.get_or_init(|| {
-        Duration::from_millis(
-            std::env::var("N42_NETWORK_SEND_TIMEOUT_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_COMMAND_SEND_TIMEOUT_MS),
-        )
-    })
 }
 
 #[derive(Default)]
@@ -1481,7 +1458,7 @@ impl NetworkHandle {
         match tx.try_send(cmd) {
             Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
-                match tokio::time::timeout(command_send_timeout(), tx.send(cmd)).await {
+                match tokio::time::timeout(COMMAND_SEND_TIMEOUT, tx.send(cmd)).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(_)) => Err(NetworkError::ChannelClosed),
                     Err(_) => Err(NetworkError::ChannelFull),
@@ -4291,13 +4268,13 @@ impl NetworkService {
 
         let bytes = data.len();
         let queue = self.queued_block_direct_by_peer.entry(peer).or_default();
-        if queue.len() >= block_direct_queue_depth() {
+        if queue.len() >= BLOCK_DIRECT_QUEUE_DEPTH {
             metrics::counter!("n42_block_direct_queue_overflow_total").increment(1);
             tracing::error!(
                 %peer,
                 bytes,
                 queue_depth = queue.len(),
-                max_queue_depth = block_direct_queue_depth(),
+                max_queue_depth = BLOCK_DIRECT_QUEUE_DEPTH,
                 "N42_BLOCK_DIRECT_QUEUE_OVERFLOW: refusing to lose an older committed block"
             );
             return;
@@ -4689,7 +4666,7 @@ impl NetworkService {
                         .queued_block_direct_by_peer
                         .entry(failed_peer)
                         .or_default();
-                    if queue.len() >= block_direct_queue_depth() {
+                    if queue.len() >= BLOCK_DIRECT_QUEUE_DEPTH {
                         // Preserve the failed older block and the contiguous
                         // prefix; a later suffix is the only safe eviction.
                         queue.pop_back();

@@ -52,19 +52,9 @@ pub type BlockCommitNotification = (B256, u64);
 /// At ~20 codes per block and 8-second slots, 2000 entries covers ~100 blocks (~13 min).
 const MAX_PREVIOUSLY_SENT_CODES: usize = 2000;
 
-fn packet_max_retries() -> u32 {
-    std::env::var("N42_PACKET_MAX_RETRIES")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(10)
-}
+const PACKET_MAX_RETRIES: u32 = 10;
 
-fn packet_retry_base_ms() -> u64 {
-    std::env::var("N42_PACKET_RETRY_BASE_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(200)
-}
+const PACKET_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Insertion-order bounded code cache with FIFO eviction.
 struct CodeCache {
@@ -132,8 +122,6 @@ pub async fn mobile_packet_loop<P>(
 
     let evm_config = N42EvmConfig::new(chain_spec);
     let mut previously_sent_codes = CodeCache::new(MAX_PREVIOUSLY_SENT_CODES);
-    let max_retries = packet_max_retries();
-    let base_delay = std::time::Duration::from_millis(packet_retry_base_ms());
 
     loop {
         tokio::select! {
@@ -159,9 +147,9 @@ pub async fn mobile_packet_loop<P>(
                 debug!(%block_hash, "generating mobile stream packet");
 
                 let mut last_err = None;
-                for attempt in 0..max_retries {
+                for attempt in 0..PACKET_MAX_RETRIES {
                     if attempt > 0 {
-                        tokio::time::sleep(base_delay * (1 << attempt.min(4))).await;
+                        tokio::time::sleep(PACKET_RETRY_BASE * (1 << attempt.min(4))).await;
                         debug!(%block_hash, attempt, "retrying mobile packet generation");
                     }
 
@@ -197,7 +185,7 @@ pub async fn mobile_packet_loop<P>(
                 }
 
                 if let Some(e) = last_err {
-                    warn!(%block_hash, error = %e, max_retries, "failed to generate mobile packet after all retries");
+                    warn!(%block_hash, error = %e, max_retries = PACKET_MAX_RETRIES, "failed to generate mobile packet after all retries");
                 }
             }
 
@@ -790,12 +778,6 @@ mod tests {
         assert!(!cache.contains_key(&h1), "h1 should be evicted");
         assert!(cache.contains_key(&h2));
         assert_eq!(cache.map.len(), 1);
-    }
-
-    #[test]
-    fn test_packet_retry_defaults() {
-        assert_eq!(packet_max_retries(), 10);
-        assert_eq!(packet_retry_base_ms(), 200);
     }
 
     #[test]

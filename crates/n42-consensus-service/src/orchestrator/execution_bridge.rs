@@ -5,7 +5,6 @@ use super::{
 use crate::blob_port::BlobStorePort;
 use crate::el::{BuiltBlock, ExecutionLayer, ExecutionPath, ResolveKind};
 use crate::exec_cache::ExecutionOutputCache;
-use crate::ingest::note_virtual_block_credit;
 use crate::net_port::ConsensusNetwork;
 use crate::now_unix_ms;
 use alloy_primitives::B256;
@@ -120,19 +119,11 @@ fn elapsed_since_unix_ms(start_ms: u64) -> Option<u64> {
     (start_ms > 0).then(|| now_unix_ms().saturating_sub(start_ms))
 }
 
+/// Payloads below this size stay on GossipSub, outside a direct-only run.
+const BLOCK_DIRECT_MIN_BYTES: usize = 64 * 1024;
+
 /// Delay before resolving the built payload, allowing the builder to pack transactions.
-/// Configurable via `N42_BUILDER_WARMUP_MS` (default: 10).
-/// Set to 0 in high-throughput scenarios where the tx pool is always filled.
-fn builder_warmup_delay() -> Duration {
-    static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *DELAY.get_or_init(|| {
-        let ms: u64 = std::env::var("N42_BUILDER_WARMUP_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10);
-        Duration::from_millis(ms)
-    })
-}
+const BUILDER_WARMUP_DELAY: Duration = Duration::from_millis(10);
 
 /// Maximum time to wait for a payload build to complete.
 const PAYLOAD_BUILD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -914,10 +905,7 @@ impl ConsensusService {
                 match source {
                     BuildSource::Job(payload_id) => {
                         // Allow builder time to pack transactions from the pool.
-                        let warmup = builder_warmup_delay();
-                        if !warmup.is_zero() {
-                            tokio::time::sleep(warmup).await;
-                        }
+                        tokio::time::sleep(BUILDER_WARMUP_DELAY).await;
                         build_el
                             .resolve_payload(payload_id, ResolveKind::WaitForPending)
                             .await
@@ -1543,7 +1531,6 @@ impl ConsensusService {
                         let np_elapsed = import_start.elapsed().as_millis() as u64;
                         let follower_import_ms = block_data_received.elapsed().as_millis() as u64;
                         let ready_to_accept_ms = elapsed_since_unix_ms(leader_ready_unix_ms);
-                        note_virtual_block_credit(tx_count, "follower_payload_accepted");
                         metrics::histogram!("n42_follower_import_ms")
                             .record(follower_import_ms as f64);
                         if let Some(elapsed) = ready_to_accept_ms {
@@ -3263,12 +3250,11 @@ async fn broadcast_block_data(
     // tiny/empty block into the same QUIC lane can build a deep substream queue
     // before a burst starts. Keep small blocks on GossipSub and reserve direct
     // push capacity for payloads where bypassing mesh relay is material.
-    let direct_min_bytes = block_direct_min_bytes();
     // A direct-only run must also carry small/empty block payloads directly;
     // otherwise disabling GossipSub would create a liveness hole between load
     // waves. Outside this explicit benchmark mode, keep the size threshold.
     let direct_eligible =
-        block_direct_push_enabled() && (direct_only_requested || encoded.len() >= direct_min_bytes);
+        block_direct_push_enabled() && (direct_only_requested || encoded.len() >= BLOCK_DIRECT_MIN_BYTES);
     let mut validator_peers = if direct_eligible {
         network.all_validator_peers()
     } else {
@@ -3292,7 +3278,7 @@ async fn broadcast_block_data(
             target: "n42::cl::exec_bridge",
             %hash,
             bytes = encoded.len(),
-            direct_min_bytes,
+            direct_min_bytes = BLOCK_DIRECT_MIN_BYTES,
             "skipping direct push for small block payload"
         );
     }
@@ -3373,9 +3359,6 @@ async fn broadcast_block_data(
     // enqueue success on block_direct is not a remote delivery acknowledgement.
     // Explicit direct-only benchmarks may skip that full-payload duplicate only
     // after the complete configured direct fanout has been resolved above.
-    // A delayed fallback remains available to non-direct-only experiments.
-    let gossip_delay = block_gossip_fallback_delay();
-    let gossip_delay_ms = gossip_delay.as_millis() as u64;
     let mut gossip_ms = 0;
     if direct_only_active {
         metrics::counter!("n42_block_gossip_fallback_skipped_direct_only_total").increment(1);
@@ -3386,7 +3369,7 @@ async fn broadcast_block_data(
             direct_peers = direct_count,
             "N42_DIRECT_ONLY: block-data GossipSub fallback disabled"
         );
-    } else if gossip_delay.is_zero() {
+    } else {
         let gossip_start = std::time::Instant::now();
         if let Err(e) = network
             .announce_block_reliable(encoded.as_ref().clone())
@@ -3395,25 +3378,6 @@ async fn broadcast_block_data(
             warn!(target: "n42::cl::exec_bridge", error = %e, "failed to broadcast block data via gossipsub");
         }
         gossip_ms = gossip_start.elapsed().as_millis() as u64;
-    } else {
-        let gossip_network = network.clone();
-        let gossip_encoded = encoded.as_ref().clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(gossip_delay).await;
-            let gossip_start = std::time::Instant::now();
-            let gossip_encoded_kb = gossip_encoded.len() / 1024;
-            if let Err(e) = gossip_network.announce_block_reliable(gossip_encoded).await {
-                warn!(target: "n42::cl::exec_bridge", %hash, error = %e, "delayed block-data GossipSub fallback failed");
-            }
-            info!(
-                target: "n42::cl::exec_bridge",
-                %hash,
-                encoded_kb = gossip_encoded_kb,
-                gossip_delay_ms,
-                gossip_ms = gossip_start.elapsed().as_millis() as u64,
-                "N42_GOSSIP_FALLBACK: delayed block-data gossip enqueued"
-            );
-        });
     }
     info!(
         target: "n42::cl::exec_bridge",
@@ -3422,7 +3386,6 @@ async fn broadcast_block_data(
         direct_peers = direct_count,
         send_ms,
         gossip_ms,
-        gossip_delay_ms,
         direct_only_requested,
         direct_only_active,
         total_broadcast_ms = send_ms + gossip_ms,
@@ -3436,7 +3399,6 @@ async fn broadcast_block_data(
         direct_peers = direct_count,
         send_ms,
         gossip_ms,
-        gossip_delay_ms,
         direct_only_requested,
         direct_only_active,
         total_broadcast_ms = send_ms + gossip_ms,
@@ -3447,18 +3409,6 @@ async fn broadcast_block_data(
     if leader_payload_tx.send((hash, own_copy)).await.is_err() {
         debug!(target: "n42::cl::exec_bridge", %hash, "leader payload feedback receiver dropped");
     }
-}
-
-fn block_gossip_fallback_delay() -> std::time::Duration {
-    static DELAY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *DELAY.get_or_init(|| {
-        let delay_ms = std::env::var("N42_BLOCK_GOSSIP_FALLBACK_DELAY_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_default()
-            .min(2_000);
-        std::time::Duration::from_millis(delay_ms)
-    })
 }
 
 fn block_direct_push_enabled() -> bool {
@@ -3478,17 +3428,6 @@ fn block_direct_only_enabled() -> bool {
             std::env::var("N42_BLOCK_DIRECT_ONLY").ok().as_deref(),
             Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
         )
-    })
-}
-
-fn block_direct_min_bytes() -> usize {
-    static MIN_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN_BYTES.get_or_init(|| {
-        std::env::var("N42_BLOCK_DIRECT_MIN_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(64 * 1024)
-            .min(n42_network::MAX_GOSSIP_MESSAGE_SIZE)
     })
 }
 

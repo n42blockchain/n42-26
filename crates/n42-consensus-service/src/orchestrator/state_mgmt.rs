@@ -41,18 +41,11 @@ static CFG_MAX_EMPTY_SKIPS: LazyLock<u32> = LazyLock::new(|| {
         .unwrap_or(3)
 });
 
-static CFG_SYNC_BUFFER_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("N42_SYNC_BUFFER_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SYNC_BUFFER_BYTES)
-});
-
-/// Block bytes the committed-block ring keeps by default: about 2,700 blocks
+/// Block bytes the committed-block ring keeps: about 2,700 blocks
 /// of 1,200 transfers (98 KB envelopes), all 10,000 of small blocks. Legacy
 /// `SyncBlock` serving reads only this ring; Profile 1 range catch-up
 /// (`bodies_by_range/2`, `commit_qc/1`) reads storage and is unaffected.
-const DEFAULT_SYNC_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_COMMITTED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 
 /// The newest committed blocks kept whatever their size.
 const MIN_COMMITTED_BLOCKS: usize = 64;
@@ -84,14 +77,6 @@ fn try_append_lineage_within_frame(response: &mut BlockSyncResponse, payload: Sy
 /// Configurable via `N42_SYNC_BUFFER_SIZE` (read once at startup).
 pub(super) fn max_committed_blocks() -> usize {
     *CFG_SYNC_BUFFER_SIZE
-}
-
-/// Bytes of block data (envelopes, payloads, lineage) the committed-block
-/// ring retains; the oldest entries leave first. Every entry used to keep
-/// its full envelope for 10,000 blocks, about 1 GB at 1,200 transactions a
-/// block. Configurable via `N42_SYNC_BUFFER_BYTES` (read once at startup).
-pub(super) fn max_committed_block_bytes() -> usize {
-    *CFG_SYNC_BUFFER_BYTES
 }
 
 /// Drops the oldest committed blocks while the ring holds more than
@@ -414,7 +399,7 @@ impl ConsensusService {
         trim_committed_blocks(
             &mut self.committed_blocks,
             max_committed_blocks(),
-            max_committed_block_bytes(),
+            MAX_COMMITTED_BLOCK_BYTES,
         );
     }
 
@@ -1673,7 +1658,7 @@ impl ConsensusService {
             trim_committed_blocks(
                 &mut self.committed_blocks,
                 max_committed_blocks(),
-                max_committed_block_bytes(),
+                MAX_COMMITTED_BLOCK_BYTES,
             );
 
             imported += 1;

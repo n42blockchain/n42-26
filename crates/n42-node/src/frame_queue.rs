@@ -133,16 +133,10 @@ impl FrameQueue {
         }
     }
 
-    /// The process-wide queue; `N42_FRAME_QUEUE_TTL_SECS` (default 120).
+    /// The process-wide queue.
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<FrameQueue> = OnceLock::new();
-        GLOBAL.get_or_init(|| {
-            let seconds = std::env::var("N42_FRAME_QUEUE_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(120);
-            Self::new(Duration::from_secs(seconds.max(1)))
-        })
+        GLOBAL.get_or_init(|| Self::new(Duration::from_secs(120)))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

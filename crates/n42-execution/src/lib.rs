@@ -28,7 +28,7 @@ pub use evm_config::{
     profile1_amsterdam_execution_at, randomness_precompile_active,
 };
 pub use evm_factory::N42EvmFactory;
-pub use sender_warmup::{SenderRecoveryCache, SenderWarmup, WarmStats};
+pub use sender_warmup::{SenderRecoveryCache, SenderWarmup, WarmStats, sender_warmup_threads};
 pub use execution_path::{EvmStrategy, ExecutionPath, ExecutionWorkload};
 pub use executor::{execute_block_full, execute_block_with_witness};
 pub use read_log::{ReadLogDatabase, ReadLogEntry};

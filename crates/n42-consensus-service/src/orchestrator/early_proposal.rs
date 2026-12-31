@@ -186,7 +186,7 @@ impl ConsensusService {
                 }
                 // As for a vote that is sent again: it is asked once more later.
                 Verdict::Wait(_) => {
-                    waiting.not_before = Some(Instant::now() + Self::vote_resend_delay());
+                    waiting.not_before = Some(Instant::now() + super::VOTE_RESEND_DELAY);
                     self.early.waiting = Some(waiting);
                 }
                 Verdict::Refuse(_) => {}
