@@ -3253,8 +3253,7 @@ async fn broadcast_block_data(
     // A direct-only run must also carry small/empty block payloads directly;
     // otherwise disabling GossipSub would create a liveness hole between load
     // waves. Outside this explicit benchmark mode, keep the size threshold.
-    let direct_eligible =
-        block_direct_push_enabled() && (direct_only_requested || encoded.len() >= BLOCK_DIRECT_MIN_BYTES);
+    let direct_eligible = direct_only_requested || encoded.len() >= BLOCK_DIRECT_MIN_BYTES;
     let mut validator_peers = if direct_eligible {
         network.all_validator_peers()
     } else {
@@ -3272,7 +3271,7 @@ async fn broadcast_block_data(
         validator_peers.rotate_left(rotation);
         validator_peers.truncate(fanout);
     }
-    if block_direct_push_enabled() && !direct_eligible {
+    if !direct_eligible {
         metrics::counter!("n42_block_direct_skipped_small").increment(1);
         tracing::debug!(
             target: "n42::cl::exec_bridge",
@@ -3409,16 +3408,6 @@ async fn broadcast_block_data(
     if leader_payload_tx.send((hash, own_copy)).await.is_err() {
         debug!(target: "n42::cl::exec_bridge", %hash, "leader payload feedback receiver dropped");
     }
-}
-
-fn block_direct_push_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("N42_BLOCK_DIRECT_PUSH").ok().as_deref(),
-            Some("0") | Some("false") | Some("off")
-        )
-    })
 }
 
 fn block_direct_only_enabled() -> bool {
