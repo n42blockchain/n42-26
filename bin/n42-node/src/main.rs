@@ -5361,6 +5361,10 @@ fn main() {
                                 beacon_engine_handle,
                                 payload_builder_handle,
                             )
+                            .with_canonical_head({
+                                let provider = full_node.provider.clone();
+                                move || provider.best_block_number().ok()
+                            })
                             .with_follower_import(follower_import(
                                 full_node.evm_config.clone(),
                                 full_node.provider.clone(),

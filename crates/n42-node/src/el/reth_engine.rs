@@ -29,6 +29,8 @@ pub struct RethExecutionLayer {
     deferred: Option<super::deferred::DeferredChecker>,
     /// Range catch-up: sender verification ahead of the engine.
     sender_warmup: Option<std::sync::Arc<n42_execution::SenderWarmup>>,
+    /// The number of the engine tree's canonical head, for own blocks.
+    canonical_head: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
 }
 
 impl RethExecutionLayer {
@@ -45,6 +47,7 @@ impl RethExecutionLayer {
             last_built: std::sync::Mutex::new(None),
             deferred: None,
             sender_warmup: None,
+            canonical_head: None,
         }
     }
 
@@ -58,6 +61,7 @@ impl RethExecutionLayer {
             last_built: std::sync::Mutex::new(None),
             deferred: None,
             sender_warmup: None,
+            canonical_head: None,
         }
     }
 }
@@ -86,6 +90,16 @@ impl RethExecutionLayer {
         checker: Option<super::deferred::DeferredChecker>,
     ) -> Self {
         self.deferred = checker;
+        self
+    }
+
+    /// Own blocks go into the engine tree as executed only above this head;
+    /// without it they all go through `newPayload`.
+    pub fn with_canonical_head(
+        mut self,
+        head: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.canonical_head = Some(Box::new(head));
         self
     }
 
@@ -140,7 +154,13 @@ impl ExecutionLayer for RethExecutionLayer {
         };
         let parent = payload.parent_hash();
         // A block this node just built goes into the engine tree as executed.
-        if super::own_block::enabled() && super::own_block::try_insert(&payload).await {
+        if super::own_block::enabled()
+            && super::own_block::try_insert(
+                &payload,
+                self.canonical_head.as_ref().and_then(|head| head()),
+            )
+            .await
+        {
             return Ok(PayloadStatus::new(
                 alloy_rpc_types_engine::PayloadStatusEnum::Valid,
                 Some(payload.block_hash()),
