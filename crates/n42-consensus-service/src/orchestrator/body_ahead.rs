@@ -98,7 +98,7 @@ impl ConsensusService {
             _ if self.profile1.is_some() => "off",
             Err(_) => "malformed",
             _ if oversized => "size",
-            Ok((hash, view)) if self.pending_executions.contains(&hash) => {
+            Ok((hash, view)) if self.proposed_block == Some(hash) => {
                 info!(target: "n42::cl::exec_bridge", %hash, view, named = true, "body ahead arrived");
                 self.handle_block_data(data).await;
                 return;
@@ -135,8 +135,10 @@ impl ConsensusService {
             && (!copy_off || self.body_ahead_refused == Some(hash))
     }
 
-    /// The body of the block a proposal named. The others of its view go.
+    /// Notes the block a proposal named and gives its body, if it is held. The
+    /// others of its view go.
     pub(super) fn take_body_ahead(&mut self, hash: B256) -> Option<Vec<u8>> {
+        self.proposed_block = Some(hash);
         let at = self.bodies_ahead.iter().position(|held| held.hash == hash);
         let named = at.map(|at| self.bodies_ahead.swap_remove(at).data);
         let current = self.engine.current_view();

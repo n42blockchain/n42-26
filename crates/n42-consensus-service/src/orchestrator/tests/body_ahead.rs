@@ -125,6 +125,8 @@ async fn a_body_behind_its_proposal_is_not_held() {
     let (mut orch, mock, lead, _, view) = voter();
     let (hash, body) = ahead(view, 0x51);
     orch.handle_engine_output(EngineOutput::ExecuteBlock(hash)).await;
+    // The end of the parent's commit clears these between the two.
+    orch.pending_executions.clear();
     arrive(&mut orch, lead, body).await;
     assert!(orch.bodies_ahead.is_empty());
     assert_eq!(imports(&mock, 1).await, [hash]);

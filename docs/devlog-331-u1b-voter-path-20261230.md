@@ -73,3 +73,7 @@ view 结束或提案点了别的哈希，就丢掉。leader 已发过的节点�
 
 **已知失败。** `view_entry_journal::the_load_paths_under_test_are_the_pins_code` 在本分支失败：起点 7bca1a7b 的
 `BlockJournal::open` 已与 pin 不同，本次没有改它。
+
+**试跑查出的错误（已改）。** 起初用 `pending_executions` 判断提案是否已点名；上一块提交完成时会清空它。提案先到、正文后到、
+中间夹着这次清空时，正文被当作未点名而一直放着，该 view 丢失（两次试跑都在 7–8 个满块后停住）。现在单独记住提案点名的哈希，
+测试里在两者之间清空该表来重现。

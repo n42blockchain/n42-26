@@ -1610,6 +1610,9 @@ pub struct ConsensusService {
     body_ahead: bool,
     /// Bodies held until their proposal names them.
     bodies_ahead: Vec<body_ahead::Held>,
+    /// The last block a proposal named. `pending_executions` doesn't serve
+    /// here: a commit clears it.
+    proposed_block: Option<B256>,
     /// The last body ahead that was refused.
     body_ahead_refused: Option<B256>,
     /// V14-1 signed view report (Profile-1 validators): `None` disables it.
@@ -4286,6 +4289,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             body_ahead: body_ahead::enabled(),
             bodies_ahead: Vec::new(),
+            proposed_block: None,
             body_ahead_refused: None,
             view_report: None,
             view_cert: None,
@@ -4598,6 +4602,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             body_ahead: body_ahead::enabled(),
             bodies_ahead: Vec::new(),
+            proposed_block: None,
             body_ahead_refused: None,
             view_report: None,
             view_cert: None,
