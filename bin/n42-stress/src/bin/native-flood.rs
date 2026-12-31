@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Every remaining frame waits on a refused group that is no longer in
                         // flight (dropped after max attempts): give the held frames back.
                         blocked.clear();
-                        queue.extend(held.drain(..));
+                        queue.append(&mut held);
                         continue;
                     };
                     let mut ack = [0u8; 8];

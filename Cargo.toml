@@ -248,8 +248,9 @@ strip = false
 # Fee-disabled traceCall must retain the Geth beneficiary prestate
 # (vendor/dependency-repairs/evm2-inspectors-1.0.0/N42-PROVENANCE.md).
 evm2-inspectors = { path = "vendor/dependency-repairs/evm2-inspectors-1.0.0" }
-# evm2 1.0.0 with three repairs: the switch for the EIP-8282 builder-request calls, which
-# N42 native chains never make, the checked up-front cost, and the memory limit of a frame
+# evm2 1.0.0 with four repairs: the switch for the EIP-8282 builder-request calls, which
+# N42 native chains never make, the checked up-front cost, the memory limit of a frame,
+# and the chain id checked before an empty authorization list
 # (vendor/dependency-repairs/evm2-1.0.0/N42-PROVENANCE.md).
 evm2 = { path = "vendor/dependency-repairs/evm2-1.0.0" }
 # TestRng trait compatibility with proptest 1.11 / rand 0.10.

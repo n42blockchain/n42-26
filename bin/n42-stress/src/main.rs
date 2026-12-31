@@ -1627,7 +1627,6 @@ fn presign_all(
             .iter()
             .map(|g| g.len())
             .collect::<Vec<_>>()
-            .as_slice()
             .iter()
             .map(|n| n.to_string())
             .collect::<Vec<_>>()

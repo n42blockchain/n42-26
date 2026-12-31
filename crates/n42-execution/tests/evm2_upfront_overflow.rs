@@ -297,6 +297,28 @@ fn a_cost_of_exactly_the_maximum_still_executes() {
     }
 }
 
+#[test]
+fn a_wrong_chain_id_is_named_before_an_empty_authorization_list() {
+    for (chain_id, reason) in [(2, "chain"), (1, "authorization list")] {
+        let tx = EthTransaction::Eip7702(TxEip7702 {
+            chain_id,
+            gas_limit: GAS_LIMIT,
+            max_fee_per_gas: FEE,
+            to: RECIPIENT,
+            ..Default::default()
+        });
+        let tx = TransactionSigned::new_unhashed(tx, Signature::test_signature()).into();
+        match execute(chain(1), false, SENDER, U256::MAX, vec![tx], 0x50) {
+            Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+                error, ..
+            })) => {
+                assert!(error.to_string().contains(reason), "{chain_id}: {error}");
+            }
+            other => panic!("{chain_id}: not refused as an invalid transaction: {other:?}"),
+        }
+    }
+}
+
 /// n42-rs `crates/n42/engine-types/testdata/p1_includability_vectors.json`
 /// (origin/main b24284521), vector `refuse_balance_value_overflow`: a type-2
 /// transfer of `2^256 - 1` at a fee cap of 2 gwei, 21,000 gas, from a sender
