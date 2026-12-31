@@ -724,15 +724,6 @@ where
                     Box::new(crate::frame_queue::QueuedFrameTransactions::new(
                         queue, ordinary,
                     )) as Box<_>
-                } else if crate::frame_order::frame_order_build_enabled() {
-                    // Frames first, in arrival order; the pool-wide order only
-                    // once they are used up.
-                    let lookup_pool = self.pool.clone();
-                    Box::new(crate::frame_order::FrameOrderedTransactions::new(
-                        n42_tx_types::FrameStore::global(),
-                        move |hashes| lookup_pool.get_all(hashes),
-                        ordinary,
-                    )) as Box<_>
                 } else {
                     ordinary()
                 };

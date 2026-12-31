@@ -33,15 +33,13 @@ pub struct StoredFrame {
 struct Inner {
     frames: B256HashMap<Arc<StoredFrame>>,
     order: VecDeque<B256>,
-    /// Frames a block builder has not yet found used up, in arrival order.
-    unbuilt: VecDeque<B256>,
     /// Transaction hash to (frame root, position in the frame).
     by_transaction: B256HashMap<(B256, u32)>,
 }
 
 /// A bounded store of admitted frames; the oldest frame leaves first.
 pub struct FrameStore {
-    /// Lookups share the lock; only admission and the builder's marks take it
+    /// Lookups share the lock; only admission takes it
     /// exclusively, so import threads resolving senders do not queue.
     inner: RwLock<Inner>,
     capacity: usize,
@@ -124,7 +122,6 @@ impl FrameStore {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            inner.unbuilt.retain(|root| *root != oldest);
             if let Some(frame) = inner.frames.remove(&oldest) {
                 for hash in &frame.hashes {
                     if inner.by_transaction.get(hash).is_some_and(|(r, _)| *r == oldest) {
@@ -140,7 +137,6 @@ impl FrameStore {
                 .or_insert((root, position as u32));
         }
         inner.order.push_back(root);
-        inner.unbuilt.push_back(root);
         inner.frames.insert(
             root,
             Arc::new(StoredFrame {
@@ -185,29 +181,6 @@ impl FrameStore {
     pub fn get_all(&self, roots: &[B256]) -> Vec<Option<Arc<StoredFrame>>> {
         let inner = self.read();
         roots.iter().map(|root| inner.frames.get(root).cloned()).collect()
-    }
-
-    /// The first `limit` frames, in arrival order, that no builder has
-    /// retired yet.
-    pub fn unbuilt(&self, limit: usize) -> Vec<Arc<StoredFrame>> {
-        let inner = self.read();
-        inner
-            .unbuilt
-            .iter()
-            .take(limit)
-            .filter_map(|root| inner.frames.get(root).cloned())
-            .collect()
-    }
-
-    /// Takes frames out of the builders' walk; they stay available by root
-    /// and by transaction until they age out. A builder retires a frame once
-    /// none of its transactions is left to include.
-    pub fn retire(&self, roots: &[B256]) {
-        if roots.is_empty() {
-            return;
-        }
-        let mut inner = self.lock();
-        inner.unbuilt.retain(|root| !roots.contains(root));
     }
 
     /// Number of frames held.
@@ -280,15 +253,5 @@ mod tests {
         assert!(store.get(&root_a).is_none());
         assert_eq!(store.locate_all(&[hashes_a[0], hashes_b[1]]), vec![None, Some((root_b, 1))]);
         assert!(store.get_all(&[root_a, root_c])[1].is_some());
-
-        // Builders walk frames in arrival order until they retire them.
-        let walk = |store: &FrameStore| -> Vec<B256> {
-            store.unbuilt(8).iter().map(|frame| frame.root).collect()
-        };
-        assert_eq!(walk(&store), vec![root_b, root_c]);
-        assert_eq!(store.unbuilt(1).len(), 1);
-        store.retire(&[root_b]);
-        assert_eq!(walk(&store), vec![root_c]);
-        assert!(store.get(&root_b).is_some());
     }
 }
