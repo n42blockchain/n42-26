@@ -195,10 +195,9 @@ witness replay mode that is neither live nor intra-block PEVM. The code-grounded
 handoff and deferred qualification list are in
 [`gov5-execution-path-handoff.md`](./gov5-execution-path-handoff.md).
 
-The canonical historical replay publishes one FCU per four validated blocks by
-default, matching Reth's small bounded execution batch instead of paying one
-FCU per block. Set `N42_GOV5_REPLAY_FCU_INTERVAL=1` for the old behavior; values
-are bounded to `1..=16`. The final partial batch is always finalized.
+The canonical historical replay publishes one FCU per four validated blocks,
+matching Reth's small bounded execution batch instead of paying one
+FCU per block. The final partial batch is always finalized.
 
 Common metrics:
 
