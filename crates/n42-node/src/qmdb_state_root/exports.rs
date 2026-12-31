@@ -472,7 +472,7 @@ impl Gov5QmdbStateRootStore {
                     check(&base, committed.is_some())?;
                     let (tree, _) =
                         Self::read_base_file(&file).map_err(|error| error.to_string())?;
-                    Ok((base, tree, height))
+                    Ok((base, tree, height, file))
                 });
                 match tree {
                     Ok((base, ..)) if taken.is_some() => cut_to = Some(base),
@@ -492,9 +492,9 @@ impl Gov5QmdbStateRootStore {
                 refused: said(&refused),
             });
         }
-        let (base, tree, height) = match taken {
-            Some((base, tree, height)) => (base, Some(tree), height),
-            None => (origin, None, 0),
+        let (base, tree, height, file) = match taken {
+            Some((base, tree, height, file)) => (base, Some(tree), height, file),
+            None => (origin, None, 0, base_file_path(&path)),
         };
         let above = length - height;
         // One block more than the limit can stand in a log, but none can follow it.
@@ -525,9 +525,16 @@ impl Gov5QmdbStateRootStore {
             }
         }
         let tree = tree.map_or_else(origin_tree, Ok)?;
-        let mut store =
-            Self::persistent_on(base.hash, base.root, tree, max_replay_depth, path, stored)?
-                .with_identity(base.identity);
+        let mut store = Self::persistent_on(
+            base.hash,
+            base.root,
+            tree,
+            max_replay_depth,
+            path,
+            stored,
+            Some(&file),
+        )?
+        .with_identity(base.identity);
         let exported = newest.map_or(0, |newest: usize| newest.saturating_sub(height));
         store.exported_depth = AtomicU64::new(exported as u64);
         store.kept_exports = kept;

@@ -762,10 +762,12 @@ impl Gov5QmdbStateRootStore {
             max_replay_depth,
             path,
             stored,
+            None,
         )
     }
 
-    /// Opens the store at `path` on this base; `stored` is what lies there.
+    /// Opens the store at `path` on this base; `stored` is what lies there and
+    /// `base_file` the file `tree` was read from, if there is one.
     fn persistent_on(
         base_block_hash: B256,
         base_root: B256,
@@ -773,6 +775,7 @@ impl Gov5QmdbStateRootStore {
         max_replay_depth: usize,
         path: PathBuf,
         stored: Option<exports::StoredBlocks>,
+        base_file: Option<&Path>,
     ) -> Result<Self, Gov5QmdbStateRootError> {
         let rebuilt = B256::from(tree.root());
         if rebuilt != base_root {
@@ -782,23 +785,32 @@ impl Gov5QmdbStateRootStore {
             });
         }
         // This derived replay anchor belongs to this open store's immutable
-        // base. Background rebasing updates a different file. Recreate it from
-        // the supplied authenticated tree on open, without another RAM copy.
+        // base: exports replace other names, and none writes into a file that is
+        // there. It is a second name of the base's file, or its tree written again.
         let mut anchor = path.as_os_str().to_os_string();
         anchor.push(".replay");
         let anchor = PathBuf::from(anchor);
-        write_base_file(
-            &anchor,
-            &tree,
-            QmdbBaseIdentity {
-                chain_id: 0,
-                genesis_hash: B256::ZERO,
-                block_number: 0,
-            },
-            0,
-            base_block_hash,
-            base_root,
-        )?;
+        let linked = base_file.is_some_and(|file| {
+            link_base_file(file, &base_file_path(&anchor), base_block_hash, base_root)
+                .inspect_err(|error| {
+                    tracing::info!(target: "n42::qmdb", %error, "QMDB replay base is written, not linked");
+                })
+                .is_ok()
+        });
+        if !linked {
+            write_base_file(
+                &anchor,
+                &tree,
+                QmdbBaseIdentity {
+                    chain_id: 0,
+                    genesis_hash: B256::ZERO,
+                    block_number: 0,
+                },
+                0,
+                base_block_hash,
+                base_root,
+            )?;
+        }
         let mut store = Self::from_leaf_tree_with_replay_base(
             base_block_hash,
             base_root,
@@ -2357,6 +2369,32 @@ fn write_base_file_as(
             n42_jmt::snapshot::sync_parent_directory(path)
         })
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))
+}
+
+/// Gives the base file `source` the second name `path`, if its header names this block
+/// and root.
+///
+/// The name in between is one that nothing is ever written to: what a kill leaves of it
+/// is a name of the base itself.
+fn link_base_file(source: &Path, path: &Path, hash: B256, root: B256) -> std::io::Result<()> {
+    let header = QmdbLeafTree::read_leaf_form_header(std::fs::File::open(source)?)
+        .map_err(std::io::Error::other)?;
+    if (B256::from(header.block_hash), B256::from(header.root)) != (hash, root) {
+        return Err(std::io::Error::other("the base file is of another block"));
+    }
+    let link = path.with_extension("qmdb.link");
+    let remove = || match std::fs::remove_file(&link) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    remove()?;
+    std::fs::hard_link(source, &link)?;
+    qualification_abort_at("qmdb_replay_linked");
+    std::fs::rename(&link, path)?;
+    qualification_abort_at("qmdb_replay_renamed");
+    // Where `path` is a name of this file already, the rename leaves both.
+    remove()?;
+    n42_jmt::snapshot::sync_parent_directory(path)
 }
 
 /// Checkpoint stem of the exports. The tree can sit on an unfinalized side

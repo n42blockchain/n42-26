@@ -6,6 +6,7 @@ const EVERY: u64 = 10;
 const CHILD_DIR: &str = "N42_TEST_EXPORT_CHILD";
 const BARE_DIR: &str = "N42_TEST_EXPORT_BARE";
 const CUT_DIR: &str = "N42_TEST_EXPORT_CUT";
+const LINK_DIR: &str = "N42_TEST_EXPORT_LINK";
 
 fn hash(number: u64) -> B256 {
     B256::from(U256::from(1_000 + number))
@@ -840,6 +841,113 @@ fn a_kill_at_any_step_of_a_cut_leaves_a_log_that_opens() {
         assert_eq!(store.root_for(hash(45)).unwrap(), Some(head), "{step}");
         line.grow(&store, 10);
         assert!(!line.path.with_extension("wal.tmp").exists(), "{step}");
+    }
+}
+
+fn replay_base(line: &Line) -> PathBuf {
+    let mut anchor = line.path.clone().into_os_string();
+    anchor.push(".replay");
+    base_file_path(Path::new(&anchor))
+}
+
+fn inode(path: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
+}
+
+/// The replay base is the export's own file. It stays whole when the export's name goes,
+/// and no later start or export writes into the file the two names share.
+#[test]
+fn the_replay_base_is_a_second_name_of_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = grown(dir.path());
+    let (replay, link) = (
+        replay_base(&line),
+        replay_base(&line).with_extension("qmdb.link"),
+    );
+    let whole = std::fs::read(line.export(30)).unwrap();
+    // The second start finds the name it is to make on the same file already.
+    for _ in 0..2 {
+        drop(line.open(100).unwrap());
+        assert_eq!(inode(&replay), inode(&line.export(30)));
+        assert!(!link.exists());
+    }
+    let (store, _) = line.open(100).unwrap();
+    line.grow(&store, 25);
+    assert!(!line.export(30).exists());
+    assert!(std::fs::read(&replay).unwrap() == whole);
+    // The base has no undo record: this move loads the file.
+    let snapshot = store.snapshot_for(hash(30)).unwrap().unwrap();
+    let tree = QmdbCompatTree::from_snapshot(&snapshot).unwrap();
+    assert_eq!(
+        B256::from(tree.root()),
+        B256::from(Line::at(dir.path(), 30).tree.root())
+    );
+    assert_eq!(store.load_replay_base().unwrap().root(), tree.root());
+    drop(store);
+    let (_, start) = line.open(100).unwrap();
+    assert_eq!(inode(&replay), inode(&line.export(60)));
+    assert_eq!(start.base.hash, hash(60));
+}
+
+/// Where a second name cannot be made the tree is written, as it was before.
+#[test]
+fn a_replay_base_that_cannot_be_linked_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = grown(dir.path());
+    let replay = replay_base(&line);
+    // A directory in the way of the name in between.
+    let link = replay.with_extension("qmdb.link");
+    std::fs::create_dir(&link).unwrap();
+    std::fs::write(link.join("in the way"), []).unwrap();
+    let (store, start) = line.open(100).unwrap();
+    assert_eq!(start.base.hash, hash(30));
+    assert_ne!(inode(&replay), inode(&line.export(30)));
+    let root = B256::from(store.load_replay_base().unwrap().root());
+    assert_eq!(root, start.base.root);
+    line.grow(&store, 10);
+}
+
+/// Run by the test below in a process of its own, which ends inside the link.
+#[test]
+fn link_child() {
+    let Some(dir) = std::env::var_os(LINK_DIR) else {
+        return;
+    };
+    let _ = Line::at(Path::new(&dir), 45).open(100);
+    panic!("the link went through");
+}
+
+#[test]
+fn a_kill_between_link_and_rename_harms_no_base() {
+    for step in ["linked", "renamed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = grown(dir.path());
+        let whole = std::fs::read(line.export(30)).unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qmdb_state_root::exports::tests::link_child"])
+            .env(LINK_DIR, dir.path())
+            .env("N42_QUALIFICATION_ABORT_AT", format!("qmdb_replay_{step}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&run.status),
+            Some(6),
+            "{step}: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        let link = replay_base(&line).with_extension("qmdb.link");
+        assert_eq!(link.exists(), step == "linked");
+        // A start that takes another base first, then one on this base again.
+        std::fs::rename(line.export(30), dir.path().join("aside")).unwrap();
+        let (store, start) = line.open(100).unwrap();
+        assert_eq!(start.base.hash, hash(20), "{step}");
+        drop(store);
+        std::fs::rename(dir.path().join("aside"), line.export(30)).unwrap();
+        assert!(std::fs::read(line.export(30)).unwrap() == whole, "{step}");
+        let (store, start) = line.open(100).unwrap();
+        assert_eq!(start.base.hash, hash(30), "{step}");
+        assert!(!link.exists(), "{step}");
+        line.grow(&store, 10);
     }
 }
 
