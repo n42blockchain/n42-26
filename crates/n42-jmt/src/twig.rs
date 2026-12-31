@@ -395,4 +395,54 @@ mod tests {
         let key = account_key(&addr);
         assert_eq!(decode_code_hash(t.get(&key).unwrap()), EMPTY_CODE_HASH);
     }
+
+    /// A change without `code_change` keeps the account's code hash; storage and
+    /// deletions follow the diff.
+    #[test]
+    fn an_account_keeps_its_code_and_its_leaves_follow_the_diff() {
+        let mut t = TwigState::new();
+        let addr = Address::with_last_byte(0x33);
+        let (key, slot) = (account_key(&addr), storage_key(&addr, &U256::from(7)));
+        let code = |t: &TwigState| decode_code_hash(t.get(&key).unwrap());
+        let apply = |t: &mut TwigState, diff| {
+            t.apply_diff(&StateDiff {
+                accounts: BTreeMap::from([(addr, diff)]),
+            })
+            .unwrap()
+        };
+        let store = |from: u64, to: u64| {
+            BTreeMap::from([(
+                U256::from(7),
+                ValueChange::new(U256::from(from), U256::from(to)),
+            )])
+        };
+        let [first, second] = [B256::repeat_byte(0xAA), B256::repeat_byte(0xBB)];
+
+        let mut diff = created(addr, 100).1;
+        diff.code_change = Some(ValueChange::new(None, Some(first)));
+        diff.storage = store(0, 9);
+        apply(&mut t, diff);
+        assert_eq!(code(&t), first);
+        assert_eq!(t.get(&slot).unwrap(), U256::from(9).to_be_bytes::<32>());
+
+        let mut diff = modified_no_code(addr).1;
+        diff.storage = store(9, 0);
+        apply(&mut t, diff);
+        assert_eq!(code(&t), first, "no code change keeps the code hash");
+        assert!(t.get(&slot).is_none(), "a zero slot has no leaf");
+
+        let mut diff = modified_no_code(addr).1;
+        diff.code_change = Some(ValueChange::new(Some(first), Some(second)));
+        apply(&mut t, diff);
+        assert_eq!(code(&t), second);
+
+        let mut diff = modified_no_code(addr).1;
+        diff.change_type = AccountChangeType::Destroyed;
+        apply(&mut t, diff);
+        assert!(t.get(&key).is_none());
+
+        let (version, _) = apply(&mut t, created(addr, 5).1);
+        assert_eq!(version, 5);
+        assert_eq!(code(&t), EMPTY_CODE_HASH, "a new account has no old code");
+    }
 }

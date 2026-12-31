@@ -838,6 +838,16 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_makes_its_folder_and_a_corrupt_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/folder/twig.snapshot");
+        save_twig_snapshot(&path, &TwigState::new().snapshot()).unwrap();
+        assert!(load_twig_snapshot(&path).unwrap().is_some());
+        std::fs::write(&path, b"no snapshot").unwrap();
+        assert!(PersistentTwig::open(&path, 10).is_err());
+    }
+
+    #[test]
     fn open_empty_when_no_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.snapshot");
