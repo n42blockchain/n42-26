@@ -107,7 +107,7 @@ SHA-256，但实际调用的 `common/hash.Hash` 使用 `crypto.KeccakState`；�
 - interop observer/participant 同时监听 QUIC 与 TCP/Noise/Yamux；TCP 默认复用
   `N42_CONSENSUS_PORT` 的数字，也可由 `N42_GOV5_TCP_PORT` 单独指定，因此后启动的 Gov5
   可以主动连接 Rust；
-- `scripts/test-gov5-reverse-range-catchup.sh` 是真实反向门禁：Rust 先领先至少 3,072 块，
+- 真实反向门禁（脚本 `test-gov5-reverse-range-catchup.sh` 已于 2026-12-31 删除，见 git 历史）：Rust 先领先至少 3,072 块，
   再启动旧快照 Gov5，要求跨至少三个已完成的 1,024-block 响应，并在固定目标高度比较
   hash 与 state root；Rust 侧须预先以 committee PeerId binding 或 `N42_TRUSTED_PEERS`
   授权该 Gov5 Noise PeerId。
