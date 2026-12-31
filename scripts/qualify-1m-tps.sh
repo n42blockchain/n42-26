@@ -12,7 +12,6 @@ DURATION="${N42_BENCH_DURATION_SECS:-60}"
 TARGET_TPS="${N42_BENCH_TARGET_TPS:-1200000}"
 MIN_COMMITTED_TPS="${N42_BENCH_MIN_COMMITTED_TPS:-1000000}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-WAVE="${N42_BENCH_WAVE_TXS:-163000}"
 STRESS_BIN="${N42_STRESS_BIN:-target/release/n42-stress}"
 TRUSTED_CONFIG="${N42_BENCH_TRUSTED_CONFIG:-}"
 export N42_COMMIT_VERIFY_BIN="${N42_COMMIT_VERIFY_BIN:-target/release/n42-verify-commit}"
@@ -104,7 +103,6 @@ python3 "$SCRIPT_DIR/h2-tps-audit.py" capture --trusted-config "$TRUSTED_CONFIG"
     printf 'minimum_successful_committed_tps\t%s\n' "$MIN_COMMITTED_TPS"
     printf 'configuration_source\t%s\n' 'launcher environment; not node attestation'
     printf 'qualification_scope\t%s\n' 'h2v4_commit_qcs_qmdb_only_native_headers_and_receipts'
-    printf 'wave_transactions\t%s\n' "$WAVE"
     printf 'nodes\t%s\n' "$NODES"
     printf 'chain_id\t%s\n' "${N42_CHAIN_ID:-4242}"
     printf 'max_transactions_per_block\t%s\n' "${N42_MAX_TXS_PER_BLOCK:-48000}"
@@ -154,8 +152,6 @@ ready_marker="$ARTIFACT_DIR/ingest-ready.ns"
 start_marker="$ARTIFACT_DIR/ingest-start.ns"
 end_marker="$ARTIFACT_DIR/ingest-end.ns"
 
-N42_SYNC_INGEST_CONTINUOUS=1 \
-N42_DISABLE_TX_FORWARD=1 \
 N42_BENCH_START_GATE_FILE="$gate_file" \
 N42_BENCH_MARKER_DIR="$ARTIFACT_DIR" \
 "$STRESS_BIN" \
@@ -166,8 +162,6 @@ N42_BENCH_MARKER_DIR="$ARTIFACT_DIR" \
     --concurrency 4096 \
     --presign-load "$PRESIGNED" \
     --ingest "$ingest_csv" \
-    --wave "$WAVE" \
-    --sync-ingest-mode per-node-continuous \
     --ingest-soft-resume 300000 \
     --ingest-soft-target 380000 \
     --ingest-hard-target 430000 \

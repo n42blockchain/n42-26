@@ -36,7 +36,7 @@ High-throughput tx injection tool:
 
 - JSON-RPC batch mode
 - binary TCP inject mode
-- pre-sign and wave modes
+- pre-signed files (`--presign-save`, `--presign-load` with `--ingest`)
 - backpressure-aware sending
 
 Useful for:
