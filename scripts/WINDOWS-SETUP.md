@@ -104,8 +104,7 @@ cd ~/n42-26
 
 ```bash
 cd ~/n42-26
-chmod +x scripts/testnet-21node.sh
-./scripts/testnet-21node.sh
+./scripts/testnet.sh --nodes 21
 ```
 
 首次运行会：
@@ -119,13 +118,13 @@ chmod +x scripts/testnet-21node.sh
 
 ```bash
 # 清除所有数据重新开始
-./scripts/testnet-21node.sh --clean
+./scripts/testnet.sh --nodes 21 --clean
 
 # 只跑节点，不启 Blockscout 和 TX 生成器（省内存）
-./scripts/testnet-21node.sh --no-explorer --no-tx-gen
+./scripts/testnet.sh --nodes 21 --no-explorer --no-tx-gen
 
 # 跑节点 + Blockscout，不跑手机模拟器
-./scripts/testnet-21node.sh --no-mobile-sim --no-tx-gen
+./scripts/testnet.sh --nodes 21 --no-mobile-sim --no-tx-gen
 ```
 
 ---
