@@ -25,7 +25,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 当前基线为官方 **v2.12.1**，上游 commit
 `749867fecaafa39bdc1b176976df0cee2c8f8f37` 加二十八个 N42 补丁（按 `reth-source.lock` 顺序，
-补丁集 sha256 `7588da3a37bf2015d9506e160f38950cc4390b3afa956d95958dd3e25bcc946a`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
+补丁集 sha256 `6d7dec70e8354f013aa4a44e19bedca74df95f7b596769823773932fce35db0b`，即锁文件的 `patch_set_sha256`）。版本、补丁序列与直接依赖以
 [`reth-source.lock`](reth-source.lock) 为准；CI 检出官方源并应用 `patches/reth-*.patch`。
 
 本机原 `../reth` 是包含未提交改动的旧 checkout，不可直接作为当前构建源或覆盖修改。
@@ -110,8 +110,7 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
 | `n42-mobile-ffi` | Android/iOS C/JNI 绑定（staticlib + cdylib） |
 | `n42-network` | libp2p 服务、QUIC StarHub、共识/区块直连通道 |
 | `n42-node` | 编排器（ConsensusOrchestrator 3-way select! loop）、RPC、持久化、手机桥接、奖励分发 |
-| `n42-jmt` | Blake3 Jellyfish Merkle Tree，16 分片并行，快照 |
-| `n42-zkproof` | ZK sidecar 证明系统（SP1 zkVM 后端，trait ZkProver + MockProver） |
+| `n42-jmt` | Twig 状态树（快照与 WAL）、证据库 |
 
 ### 依赖关系要点
 
@@ -122,7 +121,6 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
   `n42-twig-core`、`alloy-primitives`/`alloy-consensus`/`alloy-eips`/`alloy-rlp`、`quinn`、`rustls`、
   `tokio`、`zstd`、`lru`、`serde`、`bincode`、`thiserror`。它自身不直接依赖 ed25519-dalek；
   `n42-tx-types`、`n42-node`、`n42-network`、`n42-stress` 直接依赖 ed25519-dalek 3.0（0x50 交易与认证帧）。
-- `n42-zkproof-guest` 用 SP1 RISC-V 工具链构建，已从 workspace 排除
 - 所有 reth 依赖通过 `../reth` 本地 path 引入
 
 ### 关键设计
@@ -134,7 +132,6 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
 - **区块传播**：compact block + 执行输出缓存（缓存命中约 3ms）
 - **状态树**：JMT + Blake3，16 分片并行更新，支持手机 Merkle proof
 - **手机奖励**：EIP-4895 withdrawals 机制，按 epoch 分发（默认 21,600 块）
-- **ZK**：`n42-zkproof-guest` 用 SP1 RISC-V 工具链构建，已从 workspace 排除
 
 ### E2E 场景编号
 
