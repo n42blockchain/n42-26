@@ -101,8 +101,13 @@ pub const SEALED_WAIT: Duration = Duration::from_millis(500);
 /// How long a child's QMDB root job waits for its parent's commit.
 const COMMIT_WAIT: Duration = Duration::from_secs(2);
 
-/// Own blocks kept; a child reads at most a short chain of them.
+/// Own blocks kept at least, whatever a build has read from the provider.
 const KEPT: usize = 4;
+
+/// Own blocks kept at most. A child reads every own block above the newest one
+/// the provider can open, and the head falls behind while the engine waits for
+/// the disk; reaching this bound is logged, since the next build may be refused.
+const KEPT_AT_MOST: usize = 8;
 
 /// An own block, sealed under its normalized header, with its state.
 #[derive(Debug)]
@@ -149,6 +154,30 @@ impl SealedState {
 struct Registry {
     /// Published blocks, oldest first. `None`: the block's insert refused it.
     blocks: VecDeque<(B256, Option<Arc<SealedOutput>>)>,
+    /// The highest block whose state a build opened from the provider: no build
+    /// needs an own block up to it any more.
+    opened: u64,
+}
+
+impl Registry {
+    /// Adds a block and returns those no build needs, or those over the bound.
+    fn add(&mut self, hash: B256, entry: Option<Arc<SealedOutput>>) -> Vec<Option<Arc<SealedOutput>>> {
+        self.blocks.retain(|(held, _)| *held != hash);
+        self.blocks.push_back((hash, entry));
+        let mut dropped = Vec::new();
+        while self.blocks.len() > KEPT {
+            let needed = self.blocks[0].1.as_ref().is_some_and(|block| block.header.number > self.opened);
+            if needed && self.blocks.len() <= KEPT_AT_MOST {
+                break;
+            }
+            if needed {
+                metrics::counter!("n42_build_on_output_kept_bound_total").increment(1);
+                tracing::warn!(target: "n42::payload", kept = KEPT_AT_MOST, opened = self.opened, newest = %hash, "own block dropped at the bound of kept blocks; the next build may lack its state");
+            }
+            dropped.extend(self.blocks.pop_front().map(|(_, block)| block));
+        }
+        dropped
+    }
 }
 
 fn registry() -> &'static (Mutex<Registry>, Condvar) {
@@ -159,12 +188,7 @@ fn registry() -> &'static (Mutex<Registry>, Condvar) {
 fn record(hash: B256, entry: Option<Arc<SealedOutput>>) {
     let (lock, published) = registry();
     let mut registry = lock.lock().unwrap_or_else(|error| error.into_inner());
-    registry.blocks.retain(|(held, _)| *held != hash);
-    registry.blocks.push_back((hash, entry));
-    let mut evicted = Vec::new();
-    while registry.blocks.len() > KEPT {
-        evicted.extend(registry.blocks.pop_front());
-    }
+    let evicted = registry.add(hash, entry);
     published.notify_all();
     drop(registry);
     // A sharded block's state may be freed here: not on this thread.
@@ -433,7 +457,12 @@ fn overlay(
 ) -> ProviderResult<StateProviderBox> {
     let grandparent = sealed.header.parent_hash;
     let inner = match open(grandparent) {
-        Ok(state) => state,
+        Ok(state) => {
+            let (lock, _) = registry();
+            let mut registry = lock.lock().unwrap_or_else(|error| error.into_inner());
+            registry.opened = registry.opened.max(sealed.header.number.saturating_sub(1));
+            state
+        }
         Err(error) => match self::sealed(grandparent) {
             Some(grandparent) => {
                 metrics::counter!("n42_build_on_output_chained_parents_total").increment(1);
@@ -932,6 +961,33 @@ mod tests {
         );
         forget(first.header.hash());
         assert!(sealed(first.header.hash()).is_none());
+    }
+
+    /// The engine stops for the disk and the head falls behind: every own block
+    /// above the newest one the provider opened is kept, up to the bound.
+    #[test]
+    fn own_blocks_are_kept_as_long_as_a_build_needs_them() {
+        let mut registry = Registry::default();
+        let mut parent = B256::ZERO;
+        let mut add = |registry: &mut Registry, number: u64| {
+            let block = sealed_on(parent, number, BundleState::default());
+            parent = block.header.hash();
+            registry.add(parent, Some(block)).len()
+        };
+        let oldest = |registry: &Registry| registry.blocks[0].1.as_ref().unwrap().header.number;
+        for number in 1..=8 {
+            assert_eq!(add(&mut registry, number), 0, "block {number}: none was opened yet");
+        }
+        assert_eq!(add(&mut registry, 9), 1, "the bound");
+        assert_eq!(oldest(&registry), 2);
+
+        registry.opened = 5;
+        assert_eq!(add(&mut registry, 10), 4, "2 to 5 are not needed any more");
+        assert_eq!(oldest(&registry), 6);
+
+        registry.opened = 10;
+        assert_eq!(add(&mut registry, 11), 2);
+        assert_eq!(registry.blocks.len(), KEPT, "the newest stay in any case");
     }
 
     #[test]
