@@ -8,7 +8,7 @@ use crate::staking::StakingManager;
 use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::{Address, B256, U256};
 use n42_execution::state_diff::StateDiff;
-use n42_jmt::{EMPTY_CODE_HASH, PersistentSbmt, PersistentTwig, account_key, storage_key};
+use n42_jmt::{EMPTY_CODE_HASH, PersistentTwig, account_key, storage_key};
 use reth_storage_api::{AccountReader, StateProviderFactory};
 use std::sync::{
     Arc, Mutex,
@@ -69,19 +69,6 @@ mod gov5_reward_source_tests {
 /// thousands of slots inside one probe interval; sampling remains useful
 /// without letting that fan out into an unbounded exact-state query.
 const MAX_TWIG_PROBE_SLOTS_PER_ACCOUNT: usize = 256;
-
-/// Adapter over the persistent SBMT tree.
-pub struct SbmtStateSink(pub Arc<Mutex<PersistentSbmt>>);
-
-impl StateSink for SbmtStateSink {
-    fn apply_diff(&self, _block_hash: B256, diff: &StateDiff) -> Result<(u64, B256), String> {
-        let mut tree = self.0.lock().unwrap_or_else(|e| {
-            tracing::warn!("sbmt mutex poisoned, recovering");
-            e.into_inner()
-        });
-        tree.apply_diff(diff).map_err(|e| e.to_string())
-    }
-}
 
 /// One deterministic account target for the Twig↔reth post-state probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,7 +336,7 @@ impl TwigStateSink {
             .map(|target| {
                 let account = tree
                     .inner()
-                    .get(&account_key(&target.address).0)
+                    .get(&account_key(&target.address))
                     .map(|value| {
                         if value.len() != 72 {
                             return Err(format!(
@@ -372,7 +359,7 @@ impl TwigStateSink {
                     .iter()
                     .map(|slot| {
                         tree.inner()
-                            .get(&storage_key(&target.address, slot).0)
+                            .get(&storage_key(&target.address, slot))
                             .map_or(Ok(U256::ZERO), |value| {
                                 if value.len() != 32 {
                                     Err(format!(

@@ -868,9 +868,8 @@ pub unsafe extern "C" fn n42_last_verify_info(
 /// block's combined SBMT state root, using pure blake3 — no block re-execution,
 /// no network. Stateless: does not require a `VerifierContext`.
 ///
-/// `proof_data` is `bincode(ShardedBmtProof)` — exactly the bytes returned in the
-/// `n42_jmtProof` RPC response's `proofHex` field (hex-decoded). `state_root`
-/// points to the 32-byte combined SBMT root from `n42_jmtRoot`.
+/// `proof_data` is `bincode(ShardedBmtProof)`, `state_root` points to the 32-byte
+/// combined SBMT root. No node of today serves such a proof; see `n42_twigProof`.
 ///
 /// Returns:
 /// - `0`  proof is valid (inclusion or exclusion);
@@ -1248,8 +1247,7 @@ mod tests {
     fn test_verify_state_proof_roundtrip() {
         use n42_bmt_core::{EMPTY_HASH, Sbmt, ShardedBmtProof, shard_tree_path, shard_tree_root};
 
-        // Build a single-shard SBMT proof from the engine (mirrors what the node's
-        // n42_jmtProof RPC returns, bincode-encoded).
+        // Build a single-shard SBMT proof from the engine, bincode-encoded.
         let key = [0x05u8; 32];
         let si = (key[0] >> 4) as usize;
         let mut shard = Sbmt::new();

@@ -1884,9 +1884,6 @@ pub struct ConsensusService {
     /// at construction). When set, finalized blocks log a deferred-state-root note.
     /// Cached as a `bool` so the orchestrator no longer calls the reth EVM helper.
     defer_state_root: bool,
-    /// Sparse Binary Merkle Tree for parallel state commitment, behind the
-    /// [`StateSink`] port. Updated asynchronously after each committed block.
-    jmt: Option<Arc<dyn StateSink>>,
     /// Twig state tree for append-only state commitments, behind the
     /// [`StateSink`] port. Updated asynchronously after each committed block.
     twig: Option<Arc<dyn StateSink>>,
@@ -3931,7 +3928,7 @@ impl ConsensusService {
     }
 
     fn try_recover_missing_sidecar_diff(&mut self, hash: B256, data: &[u8]) {
-        if self.jmt.is_none() && self.twig.is_none() {
+        if self.twig.is_none() {
             return;
         }
         let Some(view) = self
@@ -4923,7 +4920,6 @@ impl ConsensusService {
                 > 0,
             async_finalize_fcu: Self::async_finalize_fcu_enabled(),
             defer_state_root: false,
-            jmt: None,
             twig: None,
             zk_scheduler: None,
             allow_deterministic_validator_peers: true,
@@ -5247,7 +5243,6 @@ impl ConsensusService {
             fast_propose,
             async_finalize_fcu,
             defer_state_root: false,
-            jmt: None,
             twig: None,
             zk_scheduler: None,
             allow_deterministic_validator_peers: true,
@@ -6221,15 +6216,6 @@ impl ConsensusService {
         self
     }
 
-    /// Attaches an epoch schedule for dynamic validator set rotation.
-    ///
-    /// When set, the orchestrator consults the schedule at each `EpochTransition`
-    /// event and automatically stages the next epoch's validator set.
-    pub fn with_jmt(mut self, jmt: Arc<dyn StateSink>) -> Self {
-        self.jmt = Some(jmt);
-        self
-    }
-
     pub fn with_twig(mut self, twig: Arc<dyn StateSink>) -> Self {
         self.twig = Some(twig);
         self
@@ -6245,6 +6231,10 @@ impl ConsensusService {
         self
     }
 
+    /// Attaches an epoch schedule for dynamic validator set rotation.
+    ///
+    /// When set, the orchestrator consults the schedule at each `EpochTransition`
+    /// event and automatically stages the next epoch's validator set.
     pub fn with_epoch_schedule(mut self, schedule: EpochSchedule) -> Self {
         // The transition handler stages epoch N+1 after entering N, but a
         // freshly started/recovered service has not emitted such an event yet.
@@ -13696,7 +13686,7 @@ mod tests {
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
         orch.el = Some(mock_el);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
         orch.head_block_hash = previous_head;
         orch.async_finalize_fcu = false;
         orch.pending_block_data
@@ -13745,7 +13735,7 @@ mod tests {
         let good_hash = B256::repeat_byte(0x22);
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
         orch.pending_sidecar_diffs.insert(
             1,
             (good_hash, n42_execution::state_diff::StateDiff::default()),
@@ -13777,7 +13767,7 @@ mod tests {
         let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
 
         let parent = B256::repeat_byte(0x30);
         let missing_hash = B256::repeat_byte(0x31);
@@ -13867,7 +13857,7 @@ mod tests {
         let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
         let first_hash = B256::repeat_byte(0x23);
         let second_hash = B256::repeat_byte(0x24);
         orch.pending_sidecar_diffs
@@ -13895,7 +13885,7 @@ mod tests {
         let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
         let forged_hash = B256::repeat_byte(0x81);
         let canonical_hash = B256::repeat_byte(0x82);
         orch.pending_sidecar_diffs.insert(
@@ -13943,7 +13933,7 @@ mod tests {
         let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
         let (sink, applies) = SpyStateSink::new();
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.jmt = Some(sink);
+        orch.twig = Some(sink);
         let hash = B256::repeat_byte(0x25);
 
         // First worker lifetime: normally apply view 2, then let the queue drain

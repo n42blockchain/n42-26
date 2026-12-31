@@ -302,9 +302,6 @@ pub struct SharedConsensusState {
     /// BLS pubkeys of verifiers that have completed a QUIC handshake with StarHub.
     /// Only keys in this set are accepted by `submit_attestation` (RPC path).
     authorized_verifiers: Mutex<HashSet<[u8; 48]>>,
-    /// Latest SBMT/JMT root and version.
-    /// Updated asynchronously after each committed block's state diff is applied.
-    pub(crate) jmt_root: ArcSwap<Option<(u64, B256)>>,
     /// Latest twig root and version.
     /// Updated asynchronously after each committed block's state diff is applied.
     pub(crate) twig_root: ArcSwap<Option<(u64, B256)>>,
@@ -344,7 +341,6 @@ impl SharedConsensusState {
             equivocation_log: Mutex::new(VecDeque::new()),
             equivocation_file: Mutex::new(None),
             authorized_verifiers: Mutex::new(HashSet::new()),
-            jmt_root: ArcSwap::from_pointee(None),
             twig_root: ArcSwap::from_pointee(None),
             zk_latest_proof: ArcSwap::from_pointee(None),
             admin_tx: Mutex::new(None),
@@ -531,16 +527,6 @@ impl SharedConsensusState {
             e.into_inner()
         });
         set.contains(pubkey)
-    }
-
-    /// Updates the latest JMT root hash and version (called from background JMT update task).
-    pub fn update_jmt_root(&self, version: u64, root: B256) {
-        self.jmt_root.store(Arc::new(Some((version, root))));
-    }
-
-    /// Loads the latest JMT root hash and version, if available.
-    pub fn load_jmt_root(&self) -> Arc<Option<(u64, B256)>> {
-        self.jmt_root.load_full()
     }
 
     /// Updates the latest twig root hash and version.

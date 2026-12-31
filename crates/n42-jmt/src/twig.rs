@@ -1,20 +1,68 @@
 //! `StateDiff` bridge for the all-DRAM twig engine ([`n42_twig_core`]).
 //!
 //! Wraps [`ShardedTwig`] with the n42 account/storage encoding so the node can
-//! drive it the same way it drives [`crate::ShardedSbmt`]: `apply_diff` flattens a
+//! drive it: `apply_diff` flattens a
 //! `StateDiff` into canonical `(key, Option<value>)` ops (account/storage keys via
 //! the shared `account_key`/`storage_key`, `code_hash` read back from the unified
 //! KV when a `Modified` account has no `code_change`), then applies them in
 //! keyHash-sorted order. See `docs/devlog-64` (P6).
 
 use crate::keys::{KeyJob, account_key, derive_keys_batch, storage_key};
-#[cfg(test)]
-use crate::tree::decode_code_hash;
-use crate::tree::{EMPTY_CODE_HASH, decode_code_hash_checked, encode_account_value};
 
 use alloy_primitives::{Address, B256, U256};
 use n42_execution::state_diff::{AccountChangeType, StateDiff};
 use n42_twig_core::{Hash, ShardedTwig, ShardedTwigProof, TwigSnapshot};
+
+/// Fixed-size account leaf value: 72 bytes.
+/// Format: `[balance_32_be][nonce_8_be][code_hash_32]`
+const ACCOUNT_VALUE_LEN: usize = 72;
+
+/// EVM account code hash for empty bytecode: `keccak256([])`.
+///
+/// This matches reth/revm account semantics. Newly created EOAs usually arrive
+/// in `StateDiff` with `code_change = None`, so the tree-side default must be
+/// empty-code hash rather than zero.
+pub const EMPTY_CODE_HASH: B256 = B256::new([
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+]);
+
+/// Encodes an account leaf value for the state tree.
+///
+/// Format: `[balance_32_be][nonce_8_be][code_hash_32]` = 72 bytes fixed.
+/// Compact, deterministic, no serde overhead.
+fn encode_account_value(balance: &U256, nonce: u64, code_hash: &B256) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ACCOUNT_VALUE_LEN);
+    buf.extend_from_slice(&balance.to_be_bytes::<32>());
+    buf.extend_from_slice(&nonce.to_be_bytes());
+    buf.extend_from_slice(code_hash.as_slice());
+    buf
+}
+
+/// Decode the code_hash field from a 72-byte account leaf value, failing loud
+/// when the leaf is truncated or otherwise not an account value.
+fn decode_code_hash_checked(value: &[u8]) -> eyre::Result<B256> {
+    if value.len() >= ACCOUNT_VALUE_LEN {
+        Ok(B256::from_slice(&value[40..72]))
+    } else {
+        Err(eyre::eyre!(
+            "account leaf value is truncated: expected at least {ACCOUNT_VALUE_LEN} bytes, got {}",
+            value.len()
+        ))
+    }
+}
+
+/// Infallible decoder for the tests, which already hold a known
+/// account leaf. Consensus state-application paths must use
+/// [`decode_code_hash_checked`] and propagate corruption instead of substituting
+/// a hash that would change the committed root.
+#[cfg(test)]
+fn decode_code_hash(value: &[u8]) -> B256 {
+    decode_code_hash_checked(value).unwrap_or_else(|error| {
+        tracing::warn!(target: "n42::jmt", %error, "decode_code_hash failed, returning ZERO");
+        B256::ZERO
+    })
+}
 
 /// Production state tree backed by the twig engine.
 pub struct TwigState {
@@ -67,14 +115,14 @@ impl TwigState {
     ) where
         I: IntoIterator<Item = (U256, U256)>,
     {
-        let key = account_key(&address).0;
+        let key = account_key(&address);
         self.inner
             .set(key, &encode_account_value(&balance, nonce, &code_hash));
         for (slot, value) in storage {
             if value.is_zero() {
                 continue;
             }
-            let skey = storage_key(&address, &slot).0;
+            let skey = storage_key(&address, &slot);
             self.inner.set(skey, &value.to_be_bytes::<32>());
         }
     }
@@ -261,7 +309,7 @@ mod tests {
         let mut b = [0u8; 20];
         b[..8].copy_from_slice(&42u64.to_le_bytes());
         let addr = Address::from(b);
-        let key = account_key(&addr).0;
+        let key = account_key(&addr);
         assert!(t.get(&key).is_some());
         let _ = t.root();
         let p = t.prove(key).unwrap();
@@ -269,7 +317,7 @@ mod tests {
         // #11: wrong key rejected
         let mut b2 = [0u8; 20];
         b2[..8].copy_from_slice(&43u64.to_le_bytes());
-        let other = account_key(&Address::from(b2)).0;
+        let other = account_key(&Address::from(b2));
         assert!(p.verify_for_key(&root.0, &other).is_err());
     }
 
@@ -323,7 +371,7 @@ mod tests {
     fn modified_account_corrupt_leaf_fails_loud() {
         let mut t = TwigState::new();
         let addr = Address::with_last_byte(0x12);
-        let key = account_key(&addr).0;
+        let key = account_key(&addr);
         t.inner.set(key, &[0xAA, 0xBB]);
         let (addr, diff) = modified_no_code(addr);
         let mut accounts = BTreeMap::new();
@@ -344,7 +392,7 @@ mod tests {
         accounts.insert(addr, created(addr, 5).1);
         let (v, _root) = t.apply_diff(&StateDiff { accounts }).unwrap();
         assert_eq!(v, 1);
-        let key = account_key(&addr).0;
+        let key = account_key(&addr);
         assert_eq!(decode_code_hash(t.get(&key).unwrap()), EMPTY_CODE_HASH);
     }
 }

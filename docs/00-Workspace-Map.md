@@ -32,7 +32,7 @@ n42-26/
 | `crates/n42-mobile-ffi` | library | Android/iOS/C bindings for mobile verifier runtime |
 | `crates/n42-network` | library | libp2p network service and QUIC StarHub |
 | `crates/n42-node` | library | Node composition, orchestrator, RPC, persistence, rewards |
-| `crates/n42-jmt` | library | Blake3-based Jellyfish Merkle Tree implementation |
+| `crates/n42-jmt` | library | Twig state tree with snapshot and write-ahead log, evidence store |
 | `crates/n42-zkproof` | library | ZK proof scheduling, storage, prover abstraction |
 | `tests/e2e` | binary/test harness | Multi-scenario end-to-end test runner |
 

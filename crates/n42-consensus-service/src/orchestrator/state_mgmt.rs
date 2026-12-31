@@ -1293,7 +1293,7 @@ impl ConsensusService {
         // Stage every raw StateDiff before advancing reth. The prerequisite
         // imports below may immediately return Valid and drain the sidecar
         // queue, so staging after import would permanently skip an ancestor.
-        if self.jmt.is_some() || self.twig.is_some() {
+        if self.twig.is_some() {
             for (payload, _, _, _) in &validated_lineage {
                 if let Some(diff) =
                     Self::extract_state_diff_for_state_tree(payload.block_hash, &payload.block_data)

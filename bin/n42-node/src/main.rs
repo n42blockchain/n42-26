@@ -36,7 +36,7 @@ use n42_consensus_service::{
     ReplayExecutionPlan, bootstrap::Gov5BootstrapBundle, build_replay_execution_plan_with_profile,
     first_start, given_floor, void_views,
 };
-use n42_jmt::{EMPTY_CODE_HASH, PersistentSbmt, PersistentTwig};
+use n42_jmt::{EMPTY_CODE_HASH, PersistentTwig};
 use n42_network::NetworkService;
 use n42_network::{
     FinalizedRangeVerification, ShardedStarHub, ShardedStarHubConfig, TransportConfig,
@@ -3799,52 +3799,27 @@ fn main() {
         info!(target: "n42::cli", "StakingManager initialized");
 
         // QMDB/twig state tree: default backend for production and test runs.
-        // `N42_TWIG` is the primary selector; if unset, we keep QMDB enabled by
-        // default unless `N42_JMT=1` explicitly requests the reserve path.
+        // on unless `N42_TWIG` says otherwise.
         // Gov5 participant mode already commits every replay-v2 transition to
         // the authenticated QMDB execution/archive store. The generic compact
         // output sidecars cannot reconstruct Gov5 blocks (their H2 wire body
         // deliberately carries no Rust compact diff), so enabling a second
-        // Twig/JMT tree would create a permanent false gap at every commit.
+        // Twig tree would create a permanent false gap at every commit.
         let authoritative_qmdb_execution =
             qmdb_execution.is_some() || trusted_state_root_base.is_some();
         let twig_enabled = !authoritative_qmdb_execution
             && match std::env::var("N42_TWIG") {
                 Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-                Err(_) => !env_bool("N42_JMT"),
+                Err(_) => true,
             };
-        let jmt_enabled =
-            !authoritative_qmdb_execution && env_bool("N42_JMT") && !twig_enabled;
         if authoritative_qmdb_execution {
             info!(
                 target: "n42::cli",
-                "generic Twig/JMT compact-output sidecar disabled; authenticated Gov5 QMDB execution store is authoritative"
+                "generic Twig compact-output sidecar disabled; authenticated Gov5 QMDB execution store is authoritative"
             );
         }
         let twig_sidecar_healthy = Arc::new(AtomicBool::new(true));
         metrics::gauge!("n42_twig_sidecar_healthy").set(1.0);
-
-        let jmt: Option<Arc<Mutex<PersistentSbmt>>> = if jmt_enabled {
-            let snapshot_path = data_dir.join("sbmt.snapshot");
-            let interval = env_parse::<u64>("N42_SBMT_SNAPSHOT_INTERVAL").unwrap_or(1000);
-            match PersistentSbmt::open(&snapshot_path, interval) {
-                Ok(tree) => {
-                    info!(
-                        target: "n42::cli",
-                        version = tree.version(),
-                        interval,
-                        "SBMT state tree enabled (16 shards, snapshot+WAL persistent)"
-                    );
-                    Some(Arc::new(Mutex::new(tree)))
-                }
-                Err(e) => {
-                    warn!(target: "n42::cli", error = %e, "failed to open persistent SBMT; disabling state tree");
-                    None
-                }
-            }
-        } else {
-            None
-        };
 
         // Twig/QMDB state tree: the default live state commitment sidecar.
         // It remains consensus-breaking in the sense that it does not gate
@@ -3933,7 +3908,6 @@ fn main() {
         let rpc_consensus_state = consensus_state.clone();
         let rpc_staking_manager = staking_manager.clone();
         let rpc_zk_scheduler = zk_scheduler.clone();
-        let rpc_jmt = jmt.clone();
         let rpc_twig = twig.clone();
         let rpc_qmdb_archive = qmdb_archive;
         let rpc_admin_token = std::env::var("N42_ADMIN_TOKEN").ok();
@@ -4007,9 +3981,6 @@ fn main() {
                     .with_staking_manager(rpc_staking_manager);
                 if let Some(scheduler) = rpc_zk_scheduler {
                     rpc_server = rpc_server.with_zk_scheduler(scheduler);
-                }
-                if let Some(ref jmt) = rpc_jmt {
-                    rpc_server = rpc_server.with_jmt(Arc::clone(jmt));
                 }
                 if let Some(ref twig) = rpc_twig {
                     rpc_server = rpc_server.with_twig(Arc::clone(twig));
@@ -4405,72 +4376,6 @@ fn main() {
                             break;
                         };
                         candidate = parent;
-                    }
-                }
-
-                if let Some(ref jmt) = jmt {
-                    let mut tree = jmt.lock().unwrap_or_else(|e| {
-                        warn!(target: "n42::cli", "SBMT mutex poisoned during genesis seed, recovering state");
-                        e.into_inner()
-                    });
-
-                    // F6: seed genesis only on a truly fresh start.
-                    // `restored_from_disk` guards the append-slot idempotency
-                    // trap — genesis seeding does not bump the version, so a
-                    // restart before the first block commits would otherwise
-                    // reseed on top of restored state and diverge the
-                    // (append-ordered) root from every un-restarted node.
-                    if tree.version() == 0 && !tree.restored_from_disk() {
-                        // Fresh start (no snapshot/WAL restored it): seed genesis alloc.
-                        let chain_spec = full_node.provider.chain_spec();
-                        let alloc_len = chain_spec.genesis.alloc.len();
-                        for (address, account) in &chain_spec.genesis.alloc {
-                            let code_hash = account
-                                .code
-                                .as_ref()
-                                .filter(|code| !code.is_empty())
-                                .map(|code| keccak256(code.as_ref()))
-                                .unwrap_or(EMPTY_CODE_HASH);
-                            let storage = account
-                                .storage_slots()
-                                .map(|(slot, value)| (U256::from_be_bytes(slot.0), value));
-
-                            tree.inner_mut().seed_genesis_account(
-                                *address,
-                                account.balance,
-                                account.nonce.unwrap_or_default(),
-                                code_hash,
-                                storage,
-                            );
-                        }
-
-                        tree.flush().map_err(|error| {
-                            eyre::eyre!(
-                                "failed to persist genesis SBMT snapshot; refusing to start: {error}"
-                            )
-                        })?;
-
-                        let version = tree.version();
-                        let root = tree.root_hash();
-                        consensus_state.update_jmt_root(version, root);
-                        info!(
-                            target: "n42::cli",
-                            version,
-                            %root,
-                            accounts = alloc_len,
-                            "SBMT seeded from genesis alloc"
-                        );
-                    } else {
-                        // Restored from snapshot + WAL — publish the recovered root.
-                        let version = tree.version();
-                        let root = tree.root_hash();
-                        consensus_state.update_jmt_root(version, root);
-                        info!(
-                            target: "n42::cli",
-                            version,
-                            %root,
-                            "SBMT restored from snapshot/WAL"
-                        );
                     }
                 }
 
@@ -6388,11 +6293,6 @@ fn main() {
                 orchestrator = orchestrator
                     .with_allow_deterministic_validator_peers(allow_deterministic_validator_peers)
                     .with_unbound_validator_peers(profile1_unbound_validator);
-                if let Some(ref jmt) = jmt {
-                    orchestrator = orchestrator.with_jmt(std::sync::Arc::new(
-                        n42_node::sinks::SbmtStateSink(Arc::clone(jmt)),
-                    ));
-                }
                 if let Some(ref twig) = twig {
                     let probe_config = n42_node::sinks::TwigProbeConfig::from_env();
                     info!(

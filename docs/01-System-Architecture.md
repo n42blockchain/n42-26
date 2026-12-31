@@ -120,7 +120,7 @@ Primary code:
 - [`crates/n42-zkproof/src/`](../crates/n42-zkproof/src)
 
 > **当前状态树选择**：`N42_TWIG` 未设置时默认启用 QMDB 风格的 16-shard
-> binary twig；`N42_JMT=1` 是显式选择的 reserve SBMT 路径。PR #22 之后，tree
+> binary twig，`N42_TWIG=0` 关闭。PR #22 之后，tree
 > diff 仅在 execution acceptance 后按 committed view 顺序应用。目标 follower
 > commitment 规则是 QMDB root + LtHash summary；Rust 的 LtHash 与 proposal/header
 > wiring 尚未完成，详见
@@ -218,7 +218,6 @@ Each module's end-to-end integration status: constructed in `main.rs` → events
 | ZK ProofScheduler | ✅ Wired | `N42_ZK_PROOF=1` | `main.rs:535` → `consensus_loop:413` → `on_block_committed` |
 | Validator Reconfig RPC | ✅ Wired | always | `main.rs:515` → admin channel → orchestrator select! |
 | QMDB binary twig (`ShardedTwig`) | ✅ Wired | default (`N42_TWIG` unset/on) | `main.rs` → `with_twig()` → execution-validated, ordered `apply_diff` worker |
-| Reserve SBMT | ⚙️ Opt-in | `N42_JMT=1` | `main.rs` → `with_jmt()`; disabled when twig is selected |
 
 ### Open issues
 
@@ -257,7 +256,6 @@ Acts as the main cross-subsystem read/write bridge:
 - authorized mobile verifiers
 - equivocation log
 - QMDB twig root/version metadata
-- reserve SBMT root/version metadata when selected
 - ZK latest-proof metadata
 - committed-block broadcast channel
 - admin command channel (validator reconfig)

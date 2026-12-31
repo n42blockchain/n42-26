@@ -33,7 +33,7 @@ flowchart TD
     B --> G["SharedConsensusState"]
     B --> H["State persistence"]
     B --> I["Mobile packet loop"]
-    B --> J["JMT update path"]
+    B --> J["Twig update path"]
     B --> K["ZK scheduler"]
 ```
 
@@ -124,7 +124,7 @@ flowchart TD
 2. update committed QC
 3. publish `VerificationTask`
 4. persist snapshot
-5. trigger JMT/ZK side effects
+5. trigger Twig/ZK side effects
 6. update ring buffer and metrics
 
 ### Payload scheduling

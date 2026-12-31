@@ -91,7 +91,7 @@ mod tests {
     use n42_twig_core::ShardedTwig;
 
     /// Build a sharded proof by hand from the core primitives (mobile has no
-    /// access to the `ShardedSbmt` builder, which lives in `n42-jmt`).
+    /// access to a sharded builder).
     fn build_single_shard_proof(key: [u8; 32], value: &[u8]) -> (ShardedBmtProof, B256) {
         let si = (key[0] >> 4) as usize;
         let mut shard = Sbmt::new();

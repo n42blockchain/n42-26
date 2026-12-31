@@ -96,7 +96,7 @@ Shared mutable runtime state visible to non-consensus subsystems:
 - attestation history/state
 - equivocation evidence
 - verifier authorization set
-- JMT metadata
+- Twig metadata
 - ZK metadata
 - committed-block pub-sub
 
@@ -117,7 +117,7 @@ Defines the `n42_*` JSON-RPC namespace:
 - health and consensus status
 - attestation submission and querying
 - staking surfaces
-- JMT proof surfaces
+- Twig proof surfaces
 - ZK proof surfaces
 
 ### `persistence.rs`

@@ -58,7 +58,6 @@ A high-performance blockchain system combining **HotStuff-2** BFT consensus with
 - **HotStuff-2 Consensus**: 2-round optimistic commit with 3-round timeout recovery
 - **BLS12-381 Signatures**: Aggregated signatures for compact quorum certificates
 - **reth v2.12.1 Integration**: Uses upstream commit `749867fecaafa39bdc1b176976df0cee2c8f8f37` plus the twenty-eight checked-in N42 integration patches; aligned with Alloy 2.5.0 and evm2 1.0.0 (which replaced REVM in reth v2.9.0). The evm2 JIT is not enabled.
-- **Reserve SBMT Path**: `N42_JMT=1` explicitly selects the legacy-compatible 16-shard sparse binary backend and RPC surface
 - **Compact Block Propagation**: Leader caches execution output; the default follower path skips duplicate EVM execution (cache hit ~3ms)
 - **QMDB Binary Twig Backend**: The QMDB-style 16-shard binary twig tree is the default N42 state-proof backend (`N42_TWIG` defaults on)
 - **Follower Validation Modes**: Target production default is cache-hit + QMDB/LtHash commitment verification; six-follower independent full replay is the optional audit mode (see [`docs/follower-validation-modes.md`](docs/follower-validation-modes.md))
@@ -89,7 +88,7 @@ n42-26/
 │   ├── n42-chainspec/             # Chain config, ValidatorInfo
 │   ├── n42-consensus/             # HotStuff-2 state machine + reth adapter
 │   ├── n42-execution/             # EVM config wrapper, witness & state diff
-│   ├── n42-jmt/                   # Jellyfish Merkle Tree (Blake3, 16-shard parallel)
+│   ├── n42-jmt/                   # Twig state tree with snapshot + WAL, evidence store
 │   ├── n42-zkproof/               # ZK sidecar proof system (SP1 + MockProver)
 │   ├── n42-zkproof-guest/         # SP1 zkVM guest program (RISC-V ELF)
 │   ├── n42-network/               # libp2p GossipSub + QUIC StarHub
@@ -554,7 +553,7 @@ bin/n42-node                    bin/n42-stress           bin/n42-mobile-sim
       │                   └── n42-chainspec ──── n42-primitives
       ├── n42-execution ──┬── reth-evm, evm2
       │                   └── n42-chainspec
-      ├── n42-jmt ────────── jmt, blake3, rayon (16-shard parallel)
+      ├── n42-jmt ────────── n42-twig-core, blake3, reth-libmdbx
       ├── n42-zkproof ──── alloy-primitives, serde, tokio, sp1-sdk (optional)
       │     └── n42-zkproof-guest (SP1 RISC-V, built separately)
       ├── n42-network ────┬── n42-primitives
@@ -571,7 +570,7 @@ n42-mobile-ffi (Android/iOS SDK)
 
 Key design: **n42-mobile** re-executes blocks with the same engine as the nodes, so it depends on `reth-evm`, `reth-chainspec`, `reth-primitives-traits`, `reth-ethereum-primitives` and `evm2` (it has no direct `ed25519-dalek` dependency; signatures use BLS from `n42-primitives`).
 **n42-mobile-ffi** compiles as `staticlib` + `cdylib`, exposing a C ABI and JNI bridge for Android.
-**n42-jmt** provides Jellyfish Merkle Tree with Blake3 hashing and 16-shard parallelism for state proofs.
+**n42-jmt** keeps the 16-shard Twig state tree with its snapshot and write-ahead log, and the evidence store.
 **n42-zkproof** provides backend-agnostic ZK proof generation (`trait ZkProver`) with `MockProver` for testing and `Sp1Prover` for real SP1 zkVM proofs.
 **n42-zkproof-guest** is the SP1 RISC-V guest program, built separately with `cargo prove build` (excluded from workspace).
 

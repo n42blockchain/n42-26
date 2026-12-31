@@ -12,7 +12,7 @@ use jsonrpsee::core::SubscriptionResult;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
-use n42_jmt::{PersistentSbmt, PersistentTwig};
+use n42_jmt::PersistentTwig;
 use n42_primitives::{BlsPublicKey, BlsSignature};
 use n42_zkproof::ProofScheduler;
 use serde::{Deserialize, Serialize};
@@ -128,26 +128,8 @@ pub struct StakingInfoResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JmtRootResponse {
-    pub version: u64,
-    pub root: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TwigRootResponse {
     pub version: u64,
-    pub root: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmtProofResponse {
-    pub shard_index: u8,
-    pub key_hash: String,
-    pub value: Option<String>,
-    pub proof_hex: String,
-    pub shard_roots: Vec<String>,
     pub root: String,
 }
 
@@ -280,18 +262,6 @@ pub trait N42Api {
     #[method(name = "stakingInfo")]
     async fn staking_info(&self) -> RpcResult<StakingInfoResponse>;
 
-    /// Returns the latest JMT root hash and version.
-    #[method(name = "jmtRoot")]
-    async fn jmt_root(&self) -> RpcResult<JmtRootResponse>;
-
-    /// Generates a JMT proof for an account, or a storage slot if `storage_slot` is provided.
-    #[method(name = "jmtProof")]
-    async fn jmt_proof(
-        &self,
-        address: Address,
-        storage_slot: Option<U256>,
-    ) -> RpcResult<JmtProofResponse>;
-
     /// Returns the latest twig root hash and version.
     #[method(name = "twigRoot")]
     async fn twig_root(&self) -> RpcResult<TwigRootResponse>;
@@ -303,10 +273,6 @@ pub trait N42Api {
         address: Address,
         storage_slot: Option<U256>,
     ) -> RpcResult<TwigProofResponse>;
-
-    /// Returns the current JMT version (block count since genesis).
-    #[method(name = "jmtVersion")]
-    async fn jmt_version(&self) -> RpcResult<u64>;
 
     /// Returns the immutable replay-v2 QMDB archive floor and retained range size.
     #[method(name = "qmdbArchiveInfo")]
@@ -368,7 +334,6 @@ pub struct N42RpcServer {
     validator_public_key: Option<BlsPublicKey>,
     consensus_state: Arc<SharedConsensusState>,
     staking_manager: Option<Arc<Mutex<StakingManager>>>,
-    jmt: Option<Arc<Mutex<PersistentSbmt>>>,
     twig: Option<Arc<Mutex<PersistentTwig>>>,
     zk_scheduler: Option<Arc<ProofScheduler>>,
     qmdb_archive: Option<(u64, Arc<Gov5QmdbStateRootStore>)>,
@@ -381,7 +346,6 @@ impl N42RpcServer {
             validator_public_key: None,
             consensus_state,
             staking_manager: None,
-            jmt: None,
             twig: None,
             zk_scheduler: None,
             qmdb_archive: None,
@@ -396,11 +360,6 @@ impl N42RpcServer {
 
     pub fn with_staking_manager(mut self, mgr: Arc<Mutex<StakingManager>>) -> Self {
         self.staking_manager = Some(mgr);
-        self
-    }
-
-    pub fn with_jmt(mut self, jmt: Arc<Mutex<PersistentSbmt>>) -> Self {
-        self.jmt = Some(jmt);
         self
     }
 
@@ -809,76 +768,6 @@ impl N42ApiServer for N42RpcServer {
         })
     }
 
-    async fn jmt_root(&self) -> RpcResult<JmtRootResponse> {
-        let jmt_root = self.consensus_state.load_jmt_root();
-        match jmt_root.as_ref() {
-            Some((version, root)) => Ok(JmtRootResponse {
-                version: *version,
-                root: format!("{root:?}"),
-            }),
-            None => Err(ErrorObjectOwned::owned(
-                -32001,
-                "JMT not initialized or no blocks committed yet",
-                None::<()>,
-            )),
-        }
-    }
-
-    async fn jmt_proof(
-        &self,
-        address: Address,
-        storage_slot: Option<U256>,
-    ) -> RpcResult<JmtProofResponse> {
-        let jmt = self.jmt.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "JMT not enabled on this node", None::<()>)
-        })?;
-
-        let key_hash = match storage_slot {
-            Some(slot) => n42_jmt::storage_key(&address, &slot).0,
-            None => n42_jmt::account_key(&address).0,
-        };
-
-        let tree = jmt
-            .lock()
-            .map_err(|_| ErrorObjectOwned::owned(-32603, "SBMT lock poisoned", None::<()>))?;
-
-        // SBMT root_hash and prove are infallible; prove always returns a proof
-        // (inclusion or exclusion). The full ShardedBmtProof is bincode-encoded
-        // into `proof_hex` for the mobile client to deserialize and verify.
-        //
-        // IMPORTANT for verifiers: the `root` field below is the **SBMT combined
-        // root** (its own depth-4 shard merkle), NOT the block header's
-        // `state_root` (which is reth's MPT root, and is `B256::ZERO` in
-        // deferred-state-root mode). `verify_state_proof` must be given THIS root
-        // (also available via `n42_jmtRoot`). The `shard_roots` field carries the
-        // proof's 4 shard-tree siblings (`shard_path`), not the 16 shard roots it
-        // held under JMT — it is informational only; verification uses `proof_hex`.
-        let root = tree.root_hash();
-        let proof = tree.inner().prove(key_hash);
-        let proof_bytes = bincode::serialize(&proof).map_err(|e| {
-            ErrorObjectOwned::owned(-32603, format!("SBMT proof encode error: {e}"), None::<()>)
-        })?;
-
-        Ok(JmtProofResponse {
-            shard_index: proof.shard_index,
-            key_hash: hex::encode(proof.inner.key),
-            value: proof.value.as_ref().map(hex::encode),
-            proof_hex: hex::encode(&proof_bytes),
-            shard_roots: proof.shard_path.iter().map(hex::encode).collect(),
-            root: format!("{root:?}"),
-        })
-    }
-
-    async fn jmt_version(&self) -> RpcResult<u64> {
-        let jmt = self.jmt.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "JMT not enabled on this node", None::<()>)
-        })?;
-        let tree = jmt
-            .lock()
-            .map_err(|_| ErrorObjectOwned::owned(-32603, "JMT lock poisoned", None::<()>))?;
-        Ok(tree.version())
-    }
-
     async fn qmdb_archive_info(&self) -> RpcResult<QmdbArchiveInfoResponse> {
         let (archive_floor, store) = self.qmdb_archive.as_ref().ok_or_else(|| {
             ErrorObjectOwned::owned(
@@ -1024,8 +913,8 @@ impl N42ApiServer for N42RpcServer {
         })?;
 
         let key_hash = match storage_slot {
-            Some(slot) => n42_jmt::storage_key(&address, &slot).0,
-            None => n42_jmt::account_key(&address).0,
+            Some(slot) => n42_jmt::storage_key(&address, &slot),
+            None => n42_jmt::account_key(&address),
         };
 
         let mut tree = twig
@@ -1457,7 +1346,7 @@ mod tests {
         let proof_resp = rpc.twig_proof(address, None).await.unwrap();
         assert_eq!(proof_resp.root, root_resp.root);
         let proof_bytes = hex::decode(&proof_resp.proof_hex).unwrap();
-        let expected_key = n42_jmt::account_key(&address).0;
+        let expected_key = n42_jmt::account_key(&address);
         let expected_proof = {
             let tree = twig.lock().unwrap();
             tree.inner().prove(expected_key).unwrap()

@@ -119,19 +119,15 @@ flowchart TD
 - parse/validation failure should be visible in logs
 - startup may choose to degrade to fresh-start behavior depending on product policy
 
-## 6. JMT update path
-
-> **⚠️ 未接入生产**：以下流程的代码全部存在（`consensus_loop.rs:366-408`、`rpc.rs:556-625`），但 `ShardedJmt` 从未在 `main.rs` 中构造。orchestrator 和 RPC 的 `jmt` 字段始终为 `None`，所有 JMT 相关代码路径都是死代码。
+## 6. Twig update path
 
 ```mermaid
 flowchart LR
-    A["Committed block"] --> B["Extract state diff"]
-    B --> C["Background JMT apply_diff (spawn_blocking)"]
+    A["Committed, execution-validated block"] --> B["Extract state diff"]
+    B --> C["Ordered background Twig apply_diff (spawn_blocking)"]
     C --> D["Update root/version in SharedConsensusState"]
-    D --> E["RPC jmtRoot / jmtProof"]
+    D --> E["RPC twigRoot / twigProof"]
 ```
-
-JMT 在 `bin/n42-node/src/main.rs:702`（RPC）和 `:1231`（orchestrator）通过 `with_jmt()` 注入。`apply_diff` 在 `consensus_loop.rs` 的 `handle_block_committed()` 末段 `spawn_blocking` 异步执行（详见 `devlog-52-jmt-full-integration.md`），不在共识关键路径上；每 100 块自动 `prune(200)` 回收旧版本。State root 时间通过 `n42_state_root_apply_diff_ms` histogram 暴露。
 
 ## 7. ZK sidecar path
 
@@ -201,5 +197,4 @@ sequenceDiagram
 | Snapshot persistence | `crates/n42-node/src/persistence.rs` |
 | RPC surface | `crates/n42-node/src/rpc.rs` |
 | Validator reconfig | `consensus_state.rs` (AdminCommand), `orchestrator/mod.rs:1014` (handler) |
-| JMT (stub) | `orchestrator/consensus_loop.rs:366-408` (dead code) |
 | ZK proof | `n42-zkproof/src/scheduler.rs`, `consensus_loop.rs:410-437` |

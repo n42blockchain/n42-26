@@ -888,7 +888,7 @@ impl ConsensusService {
         // The diff feeds only the JMT/Twig sidecars; without one, decoding the
         // execution output a second time is wasted work on every block.
         let state_diff_ready_tx =
-            (self.jmt.is_some() || self.twig.is_some()).then(|| self.state_diff_ready_tx.clone());
+            self.twig.is_some().then(|| self.state_diff_ready_tx.clone());
         let build_complete_tx = self.build_complete_tx.clone();
         let completed_context = build_context;
         let block_guard = self.eager_import_block_guard.clone();
@@ -1302,7 +1302,7 @@ impl ConsensusService {
             let leader_ready_unix_ms = broadcast.leader_ready_unix_ms;
             let block_data_received = std::time::Instant::now();
             let eager_done_tx = self.eager_import_done_tx.clone();
-            let state_diff_ready_tx = (self.jmt.is_some() || self.twig.is_some())
+            let state_diff_ready_tx = self.twig.is_some()
                 .then(|| self.state_diff_ready_tx.clone());
             let block_guard = self.eager_import_block_guard.clone();
             let exec_cache = self.exec_output_cache.clone();

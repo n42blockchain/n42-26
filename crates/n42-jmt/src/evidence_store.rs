@@ -25,7 +25,8 @@
 //! bytes, not `ceil(1/8)`. The decoder retains v1 support for historical rows.
 //! ```
 
-use reth_libmdbx::{Database, DatabaseFlags, Environment, WriteFlags};
+use reth_libmdbx::{Database, DatabaseFlags, Environment, Geometry, WriteFlags};
+use std::path::Path;
 
 /// Consensus evidence for a committed block.
 #[derive(Debug, Clone)]
@@ -331,6 +332,27 @@ fn check_remaining(buf: &[u8], pos: usize, need: usize) -> Result<(), EvidenceDe
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Opens the MDBX environment of the evidence store, creating it when absent.
+pub fn open_jmt_env(path: impl AsRef<Path>) -> eyre::Result<Environment> {
+    let path = path.as_ref();
+    std::fs::create_dir_all(path)?;
+
+    let mut builder = Environment::builder();
+    builder.set_max_dbs(55);
+    builder.set_geometry(Geometry {
+        size: Some(64 * 1024 * 1024..1024 * 1024 * 1024 * 1024), // 64 MB .. 1 TB
+        // Use OS default page size (4KB). Matches SSD internal page, filesystem
+        // block size, and Linux page cache granularity. Minimizes write amplification
+        // for small rows.
+        ..Default::default()
+    });
+    let env = builder
+        .open(path)
+        .map_err(|e| eyre::eyre!("open MDBX env at {}: {e}", path.display()))?;
+
+    Ok(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,7 +517,7 @@ mod tests {
     #[test]
     fn mdbx_store_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let env = crate::disk_store::open_jmt_env(dir.path()).unwrap();
+        let env = super::open_jmt_env(dir.path()).unwrap();
         let store = EvidenceStore::open(env).unwrap();
 
         let ev = sample_evidence(7, true);

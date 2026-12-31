@@ -78,6 +78,5 @@ const result = await provider.call({
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `N42_JMT` | `0` | Enable JMT state tree (unrelated but commonly co-enabled) |
 | `N42_ZK_PROOF` | `0` | Enable ZK proof generation |
 | `N42_PARALLEL_EVM` | `0` | Enable Block-STM parallel execution |

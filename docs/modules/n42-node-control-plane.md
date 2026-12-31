@@ -32,7 +32,7 @@ This subsystem provides the shared coordination state and public control surface
 - committed-block broadcast channel
 - equivocation log
 - authorized verifier set
-- JMT root metadata
+- Twig root metadata
 - ZK latest proof metadata
 
 ### Flow
@@ -41,7 +41,7 @@ This subsystem provides the shared coordination state and public control surface
 flowchart LR
     A["Orchestrator"] --> B["SharedConsensusState"]
     C["Mobile bridge"] --> B
-    D["Proof/JMT background tasks"] --> B
+    D["Proof/Twig background tasks"] --> B
     B --> E["RPC readers"]
     B --> F["Mobile bridge subscriptions"]
 ```
@@ -56,7 +56,7 @@ flowchart LR
 - attestation stats/history
 - equivocation evidence
 - staking status/info
-- JMT root/proof/version
+- Twig root/proof/version
 - ZK proof lookup and verification
 
 ### Security-sensitive method

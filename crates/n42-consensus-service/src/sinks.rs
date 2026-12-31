@@ -1,7 +1,7 @@
 //! Sink ports — trait boundaries over the node-side side-effect consumers the
 //! consensus orchestrator drives (state trees, ZK proof sidecar, staking
 //! scan/persist, reward/staking withdrawal computation). The concrete adapters
-//! (`SbmtStateSink`/`TwigStateSink`/`SchedulerZkSink`/`ManagerStakingSink`/
+//! (`TwigStateSink`/`SchedulerZkSink`/`ManagerStakingSink`/
 //! `NodeWithdrawalSource`) live node-side; this crate holds only the traits.
 //! Caplin EL-seam refactor (stage 3 / 6c).
 

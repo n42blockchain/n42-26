@@ -1,4 +1,4 @@
-# Module Deep Dive: Execution, JMT, and ZK
+# Module Deep Dive: Execution, Twig, and ZK
 
 ## Scope
 
@@ -17,7 +17,7 @@ flowchart LR
     A["reth payload / block data"] --> B["n42-execution"]
     B --> C["state diff + witness"]
     C --> D["mobile packet path"]
-    C --> E["JMT apply_diff"]
+    C --> E["Twig apply_diff"]
     C --> F["ZK proof scheduling"]
 ```
 
@@ -41,21 +41,21 @@ Key files:
 
 Purpose:
 
-- maintain a Jellyfish Merkle Tree over state
+- maintain the Twig tree over state
 - support proof generation
 - support sharded updates for throughput
 
 Key modules:
 
-- `tree.rs`
-- `proof.rs`
-- `sharded.rs`
+- `twig.rs`
+- `persistent.rs`
 - `snapshot.rs`
+- `evidence_store.rs`
 
 Primary runtime relationship:
 
 - orchestrator extracts state diffs from committed blocks
-- background task applies diffs to `ShardedJmt`
+- background task applies diffs to `PersistentTwig`
 - latest root/version is exposed through RPC
 
 ## `n42-zkproof`
@@ -80,10 +80,10 @@ Key modules:
 flowchart TD
     A["Committed block"] --> B["Execution output"]
     B --> C["State diff"]
-    C --> D["JMT update"]
+    C --> D["Twig update"]
     C --> E["Mobile witness/packet path"]
     C --> F["ZK proof input"]
-    D --> G["RPC jmtRoot / jmtProof"]
+    D --> G["RPC twigRoot / twigProof"]
     F --> H["ProofStore"]
     H --> I["RPC zk* methods"]
 ```
@@ -91,6 +91,6 @@ flowchart TD
 ## Risks to track
 
 - divergence between execution result and witness generation
-- background JMT lag versus latest committed head
+- background Twig lag versus latest committed head
 - proof scheduler backlog or store corruption
 - parallel EVM fallback behavior hiding determinism bugs

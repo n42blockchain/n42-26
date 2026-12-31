@@ -267,10 +267,10 @@ int n42_verify_and_send(VerifierContext* ctx, const uint8_t* data, size_t len);
  * combined SBMT state root, using pure blake3. Stateless — no context required,
  * no block re-execution, no network.
  *
- * @param proof_data  bincode(ShardedBmtProof) — the hex-decoded `proofHex` from
- *                    the n42_jmtProof RPC response.
+ * @param proof_data  bincode(ShardedBmtProof). No node of today serves such a proof;
+ *                    see n42_twigProof.
  * @param proof_len   Length of proof_data.
- * @param state_root  Pointer to the 32-byte combined SBMT root (from n42_jmtRoot).
+ * @param state_root  Pointer to the 32-byte combined SBMT root.
  * @return  N42_OK (0) if valid, or:
  *          N42_ERR_INVALID_INPUT (-1) if proof_data/state_root is NULL or len is 0,
  *          N42_VERIFY_DECODE_ERROR (1) if the proof fails to decode,

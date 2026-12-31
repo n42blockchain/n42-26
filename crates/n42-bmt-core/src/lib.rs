@@ -5,9 +5,6 @@
 //! in-shard proof ([`BmtProof`]), the depth-4 shard-root merkle, and the
 //! end-to-end [`ShardedBmtProof`] (the type a mobile client verifies against a
 //! block's combined state root).
-//!
-//! See `crates/n42-jmt/src/sharded_bmt.rs` for the sharded *builder* side
-//! (`ShardedSbmt`), which depends on this crate.
 
 use std::cell::Cell;
 

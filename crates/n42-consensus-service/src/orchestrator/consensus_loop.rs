@@ -864,7 +864,7 @@ impl ConsensusService {
         // now hangs off advance_execution_validated_head, the single point every
         // confirmation path (eager import, finalize FCU, bg import, sync) funnels
         // through.
-        if self.jmt.is_some() || self.twig.is_some() {
+        if self.twig.is_some() {
             let lineage_data: Vec<(u64, B256, Option<n42_execution::state_diff::StateDiff>)> =
                 if execution_lineage.is_empty() {
                     self.pending_block_data
@@ -2127,7 +2127,7 @@ impl ConsensusService {
         hash: B256,
         source: &'static str,
     ) {
-        if self.jmt.is_some() || self.twig.is_some() {
+        if self.twig.is_some() {
             if let Some(existing) = self.execution_validated_sidecar_hashes.get(&view)
                 && *existing != hash
             {
@@ -2752,7 +2752,6 @@ impl ConsensusService {
         let queue = Arc::clone(&self.sidecar_apply_queue);
         let running = Arc::clone(&self.sidecar_apply_worker_running);
         let last_applied = Arc::clone(&self.last_sidecar_applied_view);
-        let jmt = self.jmt.clone();
         let twig = self.twig.clone();
         let state = self.consensus_state.clone();
         tokio::task::spawn_blocking(move || {
@@ -2803,42 +2802,6 @@ impl ConsensusService {
                 }
                 last_applied.store(view, std::sync::atomic::Ordering::Release);
 
-                if let Some(ref jmt) = jmt {
-                    let start = std::time::Instant::now();
-                    // StateSink::apply_diff locks the SBMT internally, applies
-                    // in-memory, appends the WAL (durable per block) and checkpoints
-                    // a snapshot every interval. It returns a Result because the
-                    // WAL/snapshot IO can fail.
-                    match jmt.apply_diff(block_hash, &diff) {
-                        Ok((version, root)) => {
-                            let elapsed_ms = start.elapsed().as_millis();
-                            gauge!("n42_jmt_latest_root").set(version as f64);
-                            histogram!("n42_state_root_apply_diff_ms").record(elapsed_ms as f64);
-                            info!(
-                                target: "n42::jmt",
-                                view,
-                                %block_hash,
-                                version,
-                                %root,
-                                accounts = diff.len(),
-                                storage_changes = diff.total_storage_changes(),
-                                elapsed_ms,
-                                "SBMT updated"
-                            );
-                            if let Some(ref state) = state {
-                                state.update_jmt_root(version, root);
-                            }
-                        }
-                        Err(e) => {
-                            // A failed apply poisons the sink (F1b): it now
-                            // refuses every later diff, so update_jmt_root is
-                            // never called again and the node stops publishing a
-                            // root that has silently diverged. Surface it loudly.
-                            error!(target: "n42::jmt", view, %block_hash, error = %e, "SBMT apply_diff/persist failed; sink poisoned, no further roots published");
-                            counter!("n42_jmt_sink_poisoned").increment(1);
-                        }
-                    }
-                }
                 if let Some(ref twig) = twig {
                     let start = std::time::Instant::now();
                     // StateSink::apply_diff locks the Twig tree internally.
