@@ -345,4 +345,5 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-328-falcon-tx-20261228](docs/devlog-328-falcon-tx-20261228.md) — the 0x05 Falcon-512 transaction: its height, the number a block, the roads that check it
 - [devlog-329-profile1-fork-times-20261229](docs/devlog-329-profile1-fork-times-20261229.md) — Profile 1 reads its Osaka and Amsterdam times from the genesis; a block follows the rules of its own time
 - [devlog-330-repeated-proposal-copies-20261229](docs/devlog-330-repeated-proposal-copies-20261229.md) — which certificates of a repeated proposal copy are checked
+- [devlog-333-eth-cl-20261231](docs/devlog-333-eth-cl-20261231.md) — following the beacon chain with Lighthouse as a library; a local network run of 3 h 49 min of the planned six hours
 - [devlog-334-dependencies-rust-1101-20261231](docs/devlog-334-dependencies-rust-1101-20261231.md) — cargo update, Rust 1.101.0, what stays behind and why
