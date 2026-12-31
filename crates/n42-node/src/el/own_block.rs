@@ -22,6 +22,7 @@ use reth_payload_primitives::BuiltPayloadExecutedBlock;
 use reth_primitives_traits::RecoveredBlock;
 use reth_trie_common::{HashedPostState, HashedStorage};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type CachedExecution = (BlockExecutionOutput<Receipt>, Vec<Address>);
@@ -89,6 +90,16 @@ pub(super) fn publish_early(payload: &mut ExecutionData) {
     }
 }
 
+/// The number of the highest block inserted so far.
+static HIGHEST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the engine tree may drop an executed block of this number without
+/// a word: it does so up to the number of its canonical head, which own blocks
+/// of a lost view have moved past the block that replaces them.
+fn skipped_by_the_tree(number: u64) -> bool {
+    number <= HIGHEST.load(Ordering::Relaxed)
+}
+
 /// Inserts the block `payload` names if this node built it. Returns whether
 /// the engine tree has it queued ahead of every later engine message.
 pub(super) async fn try_insert(payload: &ExecutionData) -> bool {
@@ -104,7 +115,9 @@ pub(super) async fn try_insert(payload: &ExecutionData) -> bool {
     };
     let started = std::time::Instant::now();
     let hash = payload.block_hash();
-    let prepared = {
+    let prepared = if skipped_by_the_tree(payload.block_number()) {
+        Err("not_above_an_earlier_insert")
+    } else {
         let payload = payload.clone();
         tokio::task::spawn_blocking(move || prepare(&payload, built))
             .await
@@ -126,6 +139,9 @@ pub(super) async fn try_insert(payload: &ExecutionData) -> bool {
     let queued = reth_node_builder::submit_executed_block(Box::new(block))
         .await
         .unwrap_or(false);
+    if queued {
+        HIGHEST.fetch_max(payload.block_number(), Ordering::Relaxed);
+    }
     metrics::counter!("n42_own_block_insert_total", "outcome" => if queued { "queued" } else { "not_taken" })
         .increment(1);
     metrics::histogram!("n42_own_block_insert_ms", "stage" => "prepare").record(prepare_ms);
