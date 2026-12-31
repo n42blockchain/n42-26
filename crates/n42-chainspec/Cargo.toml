@@ -11,7 +11,6 @@ n42-primitives.workspace = true
 n42-twig-core.workspace = true
 
 reth-chainspec.workspace = true
-reth-ethereum-primitives.workspace = true
 reth-primitives-traits.workspace = true
 
 alloy-consensus = { workspace = true, features = ["serde"] }
