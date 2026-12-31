@@ -158,22 +158,9 @@ pub fn batch_groups(groups: &[Vec<usize>], total: usize, workers: usize) -> Vec<
 /// dropped, since the block's revert is to the parent's value, which the
 /// graft's carries -- and two entries for one account in a block's
 /// changeset fail persistence's history index (round 43, `UnsortedInput`).
-/// The set is sorted by address, as the merge leaves it.
-pub fn append_reverts(bundle: &mut BundleState, reverts: Vec<(Address, AccountRevert)>) {
-    if reverts.is_empty() {
-        return;
-    }
-    // Sorted by address; on the worker pool,
-    // a block's 147,000 reverts being too many for one thread on the
-    // follower's critical path.
-    let mut reverts = reverts;
-    sort_reverts(&mut reverts);
-    append_sorted_reverts(bundle, reverts, false);
-}
-
-/// [`append_reverts`] for a set already sorted by address. `plain`: every
-/// one of them counts one in the bundle's size (none has storage), so the
-/// set is not walked again to size it.
+/// `reverts` is sorted by address. `plain`: every one of them counts one in
+/// the bundle's size (none has storage), so the set is not walked again to
+/// size it.
 pub(crate) fn append_sorted_reverts(bundle: &mut BundleState, reverts: Vec<(Address, AccountRevert)>, plain: bool) {
     if reverts.is_empty() {
         return;

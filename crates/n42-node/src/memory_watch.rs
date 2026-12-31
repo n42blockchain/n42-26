@@ -16,8 +16,7 @@
 //! RocksDB's memtables, the unpersisted backlog, the frame queue, and the
 //! sizes of the long-lived
 //! structures (`structures=`: entry counts and bytes by name; `_mib` names
-//! are MiB, the rest counts). Structures outside this crate's dependencies
-//! register through [`add_structure_source`].
+//! are MiB, the rest counts).
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -46,24 +45,7 @@ pub struct RocksdbMemtables {
 
 type RocksdbSource = Box<dyn Fn() -> RocksdbMemtables + Send + Sync>;
 
-/// Structure sizes by name.
-type StructureSource = Box<dyn Fn() -> Vec<(&'static str, u64)> + Send + Sync>;
-
-fn structure_sources() -> &'static std::sync::Mutex<Vec<StructureSource>> {
-    static SOURCES: std::sync::Mutex<Vec<StructureSource>> = std::sync::Mutex::new(Vec::new());
-    &SOURCES
-}
-
-/// Adds a source of structure sizes to the `N42_MEM` line. It is called on
-/// the memory-log thread and must not block on a hot lock.
-pub fn add_structure_source(source: impl Fn() -> Vec<(&'static str, u64)> + Send + Sync + 'static) {
-    structure_sources()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push(Box::new(source));
-}
-
-/// Sizes of the structures this crate can see, then the registered ones.
+/// Sizes of the structures this crate can see.
 fn structures() -> Vec<(&'static str, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut sizes = vec![
@@ -96,13 +78,6 @@ fn structures() -> Vec<(&'static str, u64)> {
             ("qmdb_read_views", stats.read_views as u64),
             ("qmdb_read_view_mib", mib(stats.read_view_bytes as u64)),
         ]);
-    }
-    for source in structure_sources()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .iter()
-    {
-        sizes.extend(source());
     }
     sizes
 }

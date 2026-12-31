@@ -81,62 +81,6 @@ pub fn set_alt_sig_enabled(enabled: bool) {
     ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether this node takes an ingested transaction's sender from the frame
-/// that carried it instead of recovering it from the signature:
-/// `N42_INGEST_VERIFY=leader`, against the default `all`.
-///
-/// The supply is a ceiling every member pays alike: each one ingests every
-/// transaction and verifies its signature there -- ~11 us of CPU each -- on
-/// the same cores its import and its build run on. Only a node about to
-/// *build* needs the sender at ingest. A follower meets every transaction
-/// again inside a block, where the vote road resolves senders anyway, so it
-/// can hold the frame's word for the sender -- a claim -- and pay the
-/// signature once, in batch, where the block is checked.
-///
-/// A claim is never an answer:
-///
-/// * the queue's lane is keyed by the claimed sender, so a wrong claim can
-///   only misplace that one transaction in that one lane; it cannot be
-///   mined, because nothing downstream takes the lane's key for a sender;
-/// * a build on this node verifies every claimed transaction before it
-///   includes it, in batch, and drops one whose signature says otherwise;
-/// * the vote road verifies every transaction of a block whose sender it
-///   holds only as a claim, compares the two, and refuses the block on a
-///   mismatch -- all before the vote is released.
-///
-/// Read once, so a node's mode cannot change under a build.
-pub fn senders_claimed_at_ingest() -> bool {
-    static CLAIMED: OnceLock<bool> = OnceLock::new();
-    *CLAIMED.get_or_init(|| {
-        std::env::var("N42_INGEST_VERIFY").is_ok_and(|mode| mode.eq_ignore_ascii_case("leader"))
-    })
-}
-
-/// `N42_INGEST_VERIFY=shard` with `N42_INGEST_SHARD=<i>/<n>`: this node's
-/// shard of the ingest's signature work, as `(i, n)`, or `None` in any other
-/// mode.
-///
-/// **A benchmark probe, unsafe under any fault** (form C of
-/// `docs/VERIFY_ONCE_DESIGN.md`). A transaction whose hash falls in shard
-/// `i` ([`shard_owner`]) is verified at ingest as under `all`; every other
-/// one is admitted under the sender its frame claimed and recorded under
-/// that claim in the sender cache -- and, unlike `leader`, *nothing
-/// downstream re-verifies it*: not the builder (`claimed_build` sees the mode
-/// off), not the vote road (it reads the cache's claim as an answer). A
-/// generator that lies, or one faulty node, puts an unverified sender in a
-/// block. It exists to measure what the sharded design (form B, with f+1
-/// owners per shard and attestations) would deliver, and nothing else.
-///
-/// A malformed or missing `N42_INGEST_SHARD` reads as `None` here; the node
-/// refuses to start on it first ([`ingest_verify_mode`]).
-pub fn ingest_shard() -> Option<(u64, u64)> {
-    static SHARD: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *SHARD.get_or_init(|| match ingest_verify_mode() {
-        Ok(IngestVerify::Shard { index, count }) => Some((index, count)),
-        _ => None,
-    })
-}
-
 /// The ingest's verification mode, from `N42_INGEST_VERIFY` (and
 /// `N42_INGEST_SHARD` for `shard`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

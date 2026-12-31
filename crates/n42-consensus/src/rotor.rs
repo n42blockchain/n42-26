@@ -1,8 +1,5 @@
 use sha2::{Digest, Sha256};
 
-/// Default number of relay nodes selected per view.
-const DEFAULT_RELAY_COUNT: usize = 3;
-
 /// Assignment of relay nodes and their propagation targets for a given view.
 #[derive(Debug, Clone)]
 pub struct RelayAssignment {
@@ -74,15 +71,6 @@ pub fn compute_relay_assignment(
     RelayAssignment {
         relays: relay_indices.into_iter().zip(targets).collect(),
     }
-}
-
-/// Convenience wrapper using the default relay count (3).
-pub fn compute_default_relay_assignment(
-    view: u64,
-    validator_count: u32,
-    leader: u32,
-) -> RelayAssignment {
-    compute_relay_assignment(view, validator_count, leader, DEFAULT_RELAY_COUNT)
 }
 
 /// Cached relay assignment using the default relay count (3).

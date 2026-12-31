@@ -367,16 +367,6 @@ impl SharedConsensusState {
         self.validator_set.load_full()
     }
 
-    /// Loads the current validator set snapshot.
-    pub fn load_validator_set(&self) -> Arc<ValidatorSet> {
-        self.try_load_validator_set().unwrap_or_else(|| {
-            tracing::error!("validator_set unexpectedly uninitialized");
-            Arc::new(
-                ValidatorSet::try_new(&[], 0).expect("empty validator set should always be valid"),
-            )
-        })
-    }
-
     /// Replaces the current validator set snapshot.
     pub fn update_validator_set(&self, validator_set: ValidatorSet) {
         self.validator_set.store(Some(Arc::new(validator_set)));
@@ -567,11 +557,6 @@ impl SharedConsensusState {
     pub fn update_zk_proof(&self, block_number: u64, block_hash: B256) {
         self.zk_latest_proof
             .store(Arc::new(Some((block_number, block_hash))));
-    }
-
-    /// Loads the latest ZK proof info (block_number, block_hash), if available.
-    pub fn load_zk_latest_proof(&self) -> Arc<Option<(u64, B256)>> {
-        self.zk_latest_proof.load_full()
     }
 
     /// Installs the admin command channel sender (called once during node startup).

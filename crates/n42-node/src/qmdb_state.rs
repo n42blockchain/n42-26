@@ -14,8 +14,7 @@ use n42_twig_core::qmdb_compat::{
     QmdbCompatTree, QmdbOperation, QmdbOperationError, encode_gov5_account_value, gov5_account_key,
     gov5_storage_key,
 };
-use n42_tx_types::{Block, Receipt};
-use reth_execution_types::BlockExecutionOutput;
+use n42_tx_types::Block;
 use reth_primitives_traits::SealedBlock;
 use reth_trie_common::bundle_state::BundleState;
 use std::collections::HashSet;
@@ -167,14 +166,6 @@ fn push_account_operations(
                 .map(|present| present.to_be_bytes::<32>().to_vec()),
         });
     }
-}
-
-/// Convenience boundary used by a state-root job, keeping the receipt type localized to the
-/// concrete Ethereum execution node.
-pub fn gov5_qmdb_operations_from_output(
-    output: &BlockExecutionOutput<Receipt>,
-) -> Vec<QmdbOperation> {
-    gov5_qmdb_operations(&output.state)
 }
 
 /// Derive the executor's restored-write key from the parent, actual execution

@@ -22,7 +22,7 @@ pub use envelope::{N42PooledTxEnvelope, N42PooledTxType, N42TxEnvelope, N42TxTyp
 pub use falcon::{ALG_FALCON512, FALCON_TX_TYPE_ID, FalconError, FalconTx, TxFalcon};
 pub use frame::{
     AttestVerdict, FRAME_ATTESTATION_LEN, FrameAttestation, FrameGateways, MAX_FRAME_ATTESTATIONS,
-    binary_merkle_root, frame_attest_message, frame_blocks_requested, frame_root, frame_tree_root,
+    binary_merkle_root, frame_attest_message, frame_root, frame_tree_root,
     frame_tree_root_of,
 };
 pub use frame_store::{FrameStore, StoredFrame, frame_ref_blocks_enabled};
@@ -30,8 +30,8 @@ pub use primitives::{Block, BlockBody, N42Primitives, Receipt};
 pub use rpc::{AltSigRpcReceipt, N42RpcReceipt};
 pub use sender_cache::{
     AltSigSenderCache, IngestVerify, alt_sig_enabled, bench_unsafe_acknowledged,
-    ed25519_batch_size, ingest_shard, ingest_verify_mode, parse_ingest_verify,
-    senders_claimed_at_ingest, set_alt_sig_enabled, shard_owner, trusting_ingest_refusal,
+    ed25519_batch_size, ingest_verify_mode, parse_ingest_verify,
+    set_alt_sig_enabled, shard_owner, trusting_ingest_refusal,
 };
 
 #[cfg(test)]

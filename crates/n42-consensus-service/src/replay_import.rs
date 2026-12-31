@@ -60,13 +60,8 @@ pub enum ReplayImportPlanError {
 /// submitting them. Finalized-range v1 does not carry ommers, withdrawals,
 /// execution requests, or full block access lists, so any header requiring
 /// those values is rejected instead of synthesizing them.
-pub fn build_replay_execution_plan(
-    range: &VerifiedFinalizedRange,
-) -> Result<ReplayExecutionPlan, ReplayImportPlanError> {
-    build_replay_execution_plan_with_profile(range, N42HeaderProfile::Ethereum)
-}
-
-/// Builds a replay plan using explicitly selected, chain-bound header semantics.
+///
+/// The header semantics are selected explicitly and bound to the chain.
 pub fn build_replay_execution_plan_with_profile(
     range: &VerifiedFinalizedRange,
     header_profile: N42HeaderProfile,
@@ -92,24 +87,6 @@ pub fn build_replay_execution_plan_with_profile(
         verification: verification.clone(),
         payloads,
     })
-}
-
-/// Converts a structurally verified Gov5 gossip block into an Engine payload
-/// while proving that Engine's lossy header representation reconstructs to the
-/// exact H2-authenticated outer block hash.
-pub fn build_gov5_execution_data(
-    block_hash: alloy_primitives::B256,
-    header: &Header,
-    transactions: &[N42TxEnvelope],
-) -> Result<ExecutionData, ReplayImportPlanError> {
-    build_execution_data(
-        block_hash,
-        header,
-        transactions,
-        &[],
-        None,
-        N42HeaderProfile::Gov5H2,
-    )
 }
 
 /// The Engine API payload of a gov5 block received over the wire. Rewards

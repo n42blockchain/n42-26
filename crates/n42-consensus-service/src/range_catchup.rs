@@ -572,10 +572,6 @@ impl RangeCatchup {
         self.buffer.len()
     }
 
-    pub fn buffered_bytes(&self) -> usize {
-        self.buffer_bytes
-    }
-
     /// The importer position: the height and hash the next release builds
     /// on (ahead of the execution head after imports without a forkchoice
     /// update).

@@ -16,7 +16,7 @@ pub mod qmdb_leaf_tree;
 mod simd;
 
 use flat::FlatIndex;
-pub use simd::{hash_singleblock_batch, kernel_name as simd_kernel_name};
+pub use simd::hash_singleblock_batch;
 
 /// 32-byte hash / key.
 pub type Hash = [u8; 32];

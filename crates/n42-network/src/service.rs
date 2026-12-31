@@ -1272,10 +1272,6 @@ impl NetworkHandle {
         self.send_priority(NetworkCommand::BroadcastH2V4(envelope))
     }
 
-    pub fn broadcast_gov5_block(&self, rlp: Vec<u8>) -> Result<(), NetworkError> {
-        self.send_priority(NetworkCommand::BroadcastGov5Block(rlp))
-    }
-
     pub fn announce_block(&self, data: Vec<u8>) -> Result<(), NetworkError> {
         self.send_priority(NetworkCommand::AnnounceBlock(data))
     }
@@ -1325,17 +1321,6 @@ impl NetworkHandle {
         request: BlockSyncRequest,
     ) -> Result<(), NetworkError> {
         self.send(NetworkCommand::RequestSync { peer, request })
-    }
-
-    pub fn send_sync_response(
-        &self,
-        request_id: u64,
-        response: BlockSyncResponse,
-    ) -> Result<(), NetworkError> {
-        self.send(NetworkCommand::SendSyncResponse {
-            request_id,
-            response,
-        })
     }
 
     pub async fn request_sync_reliable(
@@ -1527,18 +1512,6 @@ impl NetworkHandle {
     pub async fn broadcast_gov5_block_reliable(&self, rlp: Vec<u8>) -> Result<(), NetworkError> {
         Self::send_with_backpressure(&self.priority_tx, NetworkCommand::BroadcastGov5Block(rlp))
             .await
-    }
-
-    pub async fn send_direct_reliable(
-        &self,
-        peer: PeerId,
-        msg: ConsensusMessage,
-    ) -> Result<(), NetworkError> {
-        Self::send_with_backpressure(
-            &self.priority_tx,
-            NetworkCommand::SendDirect { peer, message: msg },
-        )
-        .await
     }
 
     pub async fn announce_block_reliable(&self, data: Vec<u8>) -> Result<(), NetworkError> {
@@ -4162,7 +4135,7 @@ impl NetworkService {
             proposal.view,
             self.validator_count,
             proposal.proposer,
-            3, // DEFAULT_RELAY_COUNT
+            3,
         );
 
         // Find my targets if I'm a relay for this view

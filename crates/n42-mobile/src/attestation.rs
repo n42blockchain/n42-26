@@ -79,11 +79,6 @@ impl VerifierRegistry {
     pub fn is_empty(&self) -> bool {
         self.pubkeys.is_empty()
     }
-
-    /// Returns all registered pubkeys in index order.
-    pub fn all_pubkeys(&self) -> &[[u8; 48]] {
-        &self.pubkeys
-    }
 }
 
 /// A completed BLS aggregate attestation proof for a single block.

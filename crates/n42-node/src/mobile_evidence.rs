@@ -61,18 +61,6 @@ pub fn spawn_mobile_evidence_writeback_with_config(
     }));
 }
 
-pub async fn run_mobile_evidence_writeback(
-    rx: mpsc::Receiver<AttestationEvent>,
-    evidence_store: Arc<EvidenceStore>,
-) {
-    run_mobile_evidence_writeback_with_config(
-        rx,
-        evidence_store,
-        MobileEvidenceWriteConfig::default(),
-    )
-    .await;
-}
-
 pub async fn run_mobile_evidence_writeback_with_config(
     mut rx: mpsc::Receiver<AttestationEvent>,
     evidence_store: Arc<EvidenceStore>,

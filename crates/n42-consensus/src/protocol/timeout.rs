@@ -167,7 +167,7 @@ impl ConsensusEngine {
     /// node's lock. It can't lower that lock: only a QC of a higher view replaces
     /// one. Any other QC of view 0 is refused.
     ///
-    /// The R2 commit-domain fallback in `verify_qc_any_domain` reads the
+    /// The R2 commit-domain fallback in `verify_qc_any_domain_or_known` reads the
     /// cached `changes_hash` for this QC's block; on cache miss it falls back
     /// to zero (acceptable: a TC's high_qc usually points at an already
     /// committed block whose proposal is no longer in the pending cache).

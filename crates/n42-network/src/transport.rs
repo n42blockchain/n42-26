@@ -486,17 +486,6 @@ fn discovery_enabled(config: &TransportConfig) -> (bool, bool) {
     }
 }
 
-/// Builds the libp2p Swarm with QUIC transport and N42Behaviour.
-///
-/// Uses QUIC for low-latency encrypted transport (TLS 1.3 built-in).
-pub fn build_swarm(
-    keypair: Keypair,
-    config: TransportConfig,
-    genesis_hash: B256,
-) -> eyre::Result<Swarm<N42Behaviour>> {
-    build_swarm_with_validator_index(keypair, config, None, genesis_hash)
-}
-
 /// Builds the read-only interop observer swarm with both native QUIC and
 /// gov5-compatible TCP/Noise/Yamux transports.
 ///

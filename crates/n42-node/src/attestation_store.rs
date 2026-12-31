@@ -131,11 +131,6 @@ impl AttestationStore {
         self.snapshot.reward_points.get(pubkey_hex)
     }
 
-    /// Returns all reward points.
-    pub fn all_reward_points(&self) -> &HashMap<String, VerifierRewardPoints> {
-        &self.snapshot.reward_points
-    }
-
     /// Returns the most recent attestation, if any.
     pub fn latest_attestation(&self) -> Option<&AggregatedAttestation> {
         self.snapshot.attestations.back()
@@ -172,12 +167,6 @@ impl AttestationStore {
         save_attestation_snapshot(&self.path, &self.snapshot)?;
         self.dirty = false;
         Ok(())
-    }
-
-    /// Forces a save regardless of dirty flag.
-    pub fn force_save(&mut self) -> io::Result<()> {
-        self.dirty = true;
-        self.save()
     }
 }
 

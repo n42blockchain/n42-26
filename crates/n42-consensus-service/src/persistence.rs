@@ -1957,11 +1957,6 @@ pub fn load_last_vote_views(path: &Path) -> io::Result<(u64, u64)> {
     load_vote_log(path).map(|r| (r.last_voted_view, r.last_commit_voted_view))
 }
 
-/// Backwards-compatible R1-only accessor used by existing diagnostics/tests.
-pub fn load_last_voted_view(path: &Path) -> io::Result<u64> {
-    load_last_vote_views(path).map(|(prepare_view, _)| prepare_view)
-}
-
 /// Path of the durable lock kept beside the vote log.
 pub fn durable_lock_path(vote_log_path: &Path) -> PathBuf {
     vote_log_path.with_file_name("locked_qc.bin")

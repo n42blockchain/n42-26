@@ -517,10 +517,6 @@ pub struct BmtProof {
 }
 
 impl BmtProof {
-    /// Whether this is an inclusion proof.
-    pub fn is_inclusion(&self) -> bool {
-        self.value_hash.is_some()
-    }
 
     /// Number of sibling hashes on the authentication path (= proof depth).
     pub fn path_len(&self) -> usize {

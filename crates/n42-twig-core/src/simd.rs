@@ -85,17 +85,6 @@ fn kernel() -> Kernel {
     }
 }
 
-/// Active kernel name (diagnostics / benches).
-pub fn kernel_name() -> &'static str {
-    match kernel() {
-        Kernel::Scalar => "scalar",
-        #[cfg(target_arch = "x86_64")]
-        Kernel::Avx2 => "avx2-8way",
-        #[cfg(target_arch = "x86_64")]
-        Kernel::Avx512 => "avx512-16way",
-    }
-}
-
 /// `nodes[p] = hash_node(nodes[2p], nodes[2p+1])` for every `p` in `parents`,
 /// batched across SIMD lanes when available.
 ///
