@@ -1,21 +1,8 @@
-//! Firewood-style persistence: in-memory JMT + periodic background snapshots.
+//! The [`TwigState`] in memory with a write-ahead log and snapshots.
 //!
-//! P0 prototype validating the "internal nodes fully in-memory, no per-update
-//! SSD IO" direction from the QMDB/NOMT gap analysis. The tree runs entirely on
-//! [`MemTreeStore`] — every internal/leaf node lives in RAM, so Merkleization
-//! performs **zero** disk IO on the hot path (contrast with [`crate::DiskTreeStore`],
-//! which persists every node to MDBX and pointer-chases on reads). Durability
-//! comes from value-level snapshots flushed every `snapshot_interval` versions,
-//! optionally on a background thread so the apply path is never blocked on IO.
-//!
-//! ## Limitation (P0 scope)
-//!
-//! Crash-recovery granularity == snapshot interval: versions applied after the
-//! last successful snapshot are lost on crash. Production durability needs a
-//! write-ahead log of `StateDiff`s between snapshots to close this gap (tracked
-//! as a follow-up in the gap-analysis devlog). This prototype exists to measure
-//! the upper-bound speedup of eliminating node SSD IO, not to provide
-//! production-grade durability.
+//! The tree runs in RAM, so an update reads no node from disk. Each block's
+//! `StateDiff` is appended to the log and synced before the tree changes; a
+//! snapshot every `snapshot_interval` versions cuts the log.
 
 use crate::snapshot::{sync_parent_directory, write_snapshot_bytes};
 use crate::twig::TwigState;

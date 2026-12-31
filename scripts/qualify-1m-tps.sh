@@ -298,7 +298,6 @@ metric_names = [
     "n42_sender_sharded_merge_ms_count",
     "n42_sender_sharded_heap_runs_total",
     "n42_sender_sharded_batched_transactions_total",
-    "n42_parallel_evm_blocks_total",
 ]
 
 def metric_sum(phase, name):

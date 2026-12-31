@@ -73,9 +73,3 @@ const result = await provider.call({
 | `max == 0` for `getRandomInRange` | Precompile reverts |
 | Input too short for `0x01`/`0x02` (< 33 bytes) | Precompile reverts |
 | Unknown selector | Precompile reverts |
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `N42_PARALLEL_EVM` | `0` | Enable Block-STM parallel execution |

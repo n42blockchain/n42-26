@@ -143,8 +143,7 @@ impl TwigState {
     }
 
     /// Flatten a `StateDiff` into per-op `(key, Option<(offset, len)>)` metadata
-    /// plus one flat value arena (mirrors [`crate::ShardedSbmt`]'s prepare;
-    /// `code_hash` read back from the unified KV).
+    /// plus one flat value arena (`code_hash` read back from the unified KV).
     ///
     /// Key derivation (one blake3 per op) runs SIMD-batched up front via
     /// [`derive_keys_batch`]; the second pass consumes the keys in the same
