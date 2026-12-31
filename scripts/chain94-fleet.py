@@ -360,13 +360,10 @@ def _start(args, children, cancelled):
     execution_owner = getattr(args, "execution_owner", None)
     if execution_owner is not None and not 0 <= execution_owner < count:
         raise ValueError(f"--execution-owner must name one of the {count} nodes")
-    gov5_reuse = os.environ.get("N42_GOV5_REUSE_BUILDER_EXECUTION", "1")
-    if gov5_reuse not in {"0", "1"}:
-        raise ValueError("N42_GOV5_REUSE_BUILDER_EXECUTION must be 0 or 1")
     run = dict(foreground=bool(getattr(args, "foreground", False)), low_memory=low_memory, disable_tx_forward=disable_forward, max_txs_per_block=max_txs, build_budget_ms=build_budget, rpc_max_response_mb=rpc_max_response_mb, binary=str(binary), sha256=digest(binary), started=time.time(),
                block_interval_ms=consensus_config["slot_time_ms"],
                immediate_persistence=dict(persistence_threshold=0, state_masking_blocks=0, memory_block_buffer_target=0),
-               import_single_flight=single_flight, extra_env=extra_env, execution_owner=execution_owner, extra_node_args=extra_node_args, fast_transfers=args.fast_transfers, parallel_build=args.parallel_build, parallel_import=args.parallel_import, qmdb_reads=args.qmdb_reads, gov5_reuse_builder_execution=gov5_reuse,
+               import_single_flight=single_flight, extra_env=extra_env, execution_owner=execution_owner, extra_node_args=extra_node_args, fast_transfers=args.fast_transfers, parallel_build=args.parallel_build, parallel_import=args.parallel_import, qmdb_reads=args.qmdb_reads,
                log_offsets={str(i): (runtime / f"logs/node{i}.log").stat().st_size
                             if (runtime / f"logs/node{i}.log").exists() else 0 for i in range(count)})
     write_json(runtime / "run.json", run)
@@ -385,7 +382,6 @@ def _start(args, children, cancelled):
             "N42_GOV5_H2_PARTICIPANT": "1", "N42_GOV5_HEADER_PROFILE": "1",
             "N42_GOV5_LEGACY_SIGNING": "0" if fresh else "1", "N42_GOV5_NATIVE_PRODUCER": "1",
             "N42_GOV5_QMDB_EXECUTION": "1",
-            "N42_GOV5_REUSE_BUILDER_EXECUTION": gov5_reuse,
             "N42_FAST_TRANSFER": "1" if args.fast_transfers else "0",
             "N42_PARALLEL_BUILD": "1" if args.parallel_build else "0",
             "N42_PARALLEL_IMPORT": "1" if args.parallel_import else "0",
@@ -401,7 +397,7 @@ def _start(args, children, cancelled):
             "N42_STARHUB_PORT": str(ports["mobile"] + index),
             "N42_LISTEN_IP": "127.0.0.1", "N42_NO_AUTO_CONNECT": "1",
             "N42_ENABLE_MDNS": "0", "N42_ENABLE_DHT": "0", "N42_ENABLE_HTTP_RPC": "1",
-            "N42_LOW_MEMORY": "1" if low_memory else "0", "N42_COMPACT_BLOCK": "0",
+            "N42_LOW_MEMORY": "1" if low_memory else "0",
             "N42_DISABLE_TX_FORWARD": "1" if disable_forward else "0",
             "N42_BLOCK_INTERVAL_MS": str(consensus_config["slot_time_ms"]),
             "N42_TRUSTED_PEERS": ",".join(f"/ip4/127.0.0.1/tcp/{ports['consensus']+i}/p2p/{peer}" for i, peer in enumerate(manifest["peers"]) if i != index),

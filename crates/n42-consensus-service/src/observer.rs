@@ -1315,7 +1315,6 @@ impl ObserverOrchestrator {
 
         // Compact Block: load execution output to skip EVM re-execution.
         let compact_injected = if let Some(ref exec_compressed) = broadcast.execution_output
-            && crate::orchestrator::compact_block_enabled()
             && let Some(ref cache) = self.exec_output_cache
         {
             cache.inject(hash, exec_compressed, "observer_import")

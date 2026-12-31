@@ -1788,7 +1788,6 @@ impl ConsensusService {
 
         // Compact Block: load execution output into payload cache before `new_payload`.
         let compact_injected = if let Some(ref exec_compressed) = broadcast.execution_output
-            && super::execution_bridge::compact_block_enabled()
             && let Some(ref cache) = exec_cache
         {
             cache.inject(block_hash, exec_compressed, "consensus_loop")

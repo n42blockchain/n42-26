@@ -67,14 +67,14 @@ diagnostic, not the throughput baseline.
 
 | Component | Status |
 |---|---|
-| Leader execution-output serialization and follower `payload_cache` injection | Implemented; enabled by default through `N42_COMPACT_BLOCK` |
+| Leader execution-output serialization and follower `payload_cache` injection | Implemented; always on (its switch went 2026-12-31) |
 | QMDB-style binary twig proof backend | Implemented; `N42_TWIG` defaults on |
 | Apply sidecar diffs only after reth accepts execution, in committed-view order | Implemented by PR #22 |
 | Refuse to advance/build on an execution-invalid committed block | Implemented by PR #21/#22 |
 | Rust LtHash accumulator with Go byte-for-byte vectors | **Missing** |
 | QMDB root + LtHash summary committed by the proposal/header | **Missing** |
 | Atomic speculative preview/rollback for leader QMDB/LtHash commitments | **Missing** |
-| Explicit `cache-lthash` / `full-replay` configuration | **Missing**; `N42_COMPACT_BLOCK=0` only provides an indirect legacy full-EVM path |
+| Explicit `cache-lthash` / `full-replay` configuration | **Missing** |
 | Seven-node parity test for both modes | **Missing** |
 
 Until the missing rows land, documentation and benchmarks must not claim that

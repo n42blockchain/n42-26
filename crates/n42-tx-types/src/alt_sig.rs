@@ -426,7 +426,7 @@ pub fn verify_batch(txs: &[&AltSigTx]) -> Vec<Result<Address, AltSigError>> {
         return out;
     }
     let messages: Vec<&[u8]> = hashes.iter().map(|h| h.as_slice()).collect();
-    if batch_holds(&messages, &sigs, &keys) {
+    if batch_equation_holds(&messages, &sigs, &keys) {
         for &i in &index {
             out[i] = Ok(txs[i].tx.sender());
         }
@@ -444,17 +444,6 @@ pub fn verify_batch(txs: &[&AltSigTx]) -> Vec<Result<Address, AltSigError>> {
         }
     }
     out
-}
-
-/// Whether a batch verifies: [`batch_equation_holds`], or ed25519-dalek's own batch
-/// verification with `N42_ED25519_MERGE=0`.
-fn batch_holds(messages: &[&[u8]], signatures: &[EdSignature], keys: &[VerifyingKey]) -> bool {
-    static MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *MERGE.get_or_init(|| std::env::var("N42_ED25519_MERGE").map_or(true, |v| v != "0")) {
-        batch_equation_holds(messages, signatures, keys)
-    } else {
-        ed25519_dalek::verify_batch(messages, signatures, keys).is_ok()
-    }
 }
 
 /// ed25519-dalek's batch verification (`ed25519_dalek::verify_batch`, 3.0; the equation and

@@ -5,8 +5,7 @@
 //! signal handler instead, so it runs as the node's own user.
 //!
 //! With `N42_PPROF_SECS=<n>` set, a thread watches `<datadir>/pprof.start`.
-//! Creating that file starts one capture of `n` seconds at `N42_PPROF_HZ`
-//! (default 499); the file is removed and the report is written next to it as
+//! Creating that file starts one capture of `n` seconds at 499 Hz; the file is removed and the report is written next to it as
 //! `pprof-<unix seconds>.txt`: the hottest functions by self samples and by
 //! inclusive samples, and the sample count per thread name, plus every stack
 //! in folded form (`pprof-<unix seconds>.folded`, root first) for caller
@@ -28,10 +27,7 @@ pub(crate) fn spawn_from_env(datadir: PathBuf) {
     else {
         return;
     };
-    let hz = std::env::var("N42_PPROF_HZ")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(499);
+    let hz = 499;
     let trigger = datadir.join("pprof.start");
     tracing::info!(target: "n42::pprof", trigger = %trigger.display(), secs, hz, "pprof capture armed");
     std::thread::Builder::new()

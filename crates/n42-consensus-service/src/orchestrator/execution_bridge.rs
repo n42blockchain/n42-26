@@ -16,17 +16,6 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{Instrument, debug, error, info, warn};
 
-/// Whether Compact Block (follower EVM skip) is enabled.
-/// Controlled by `N42_COMPACT_BLOCK` env var: "0" to disable, anything else or absent = enabled.
-pub fn compact_block_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("N42_COMPACT_BLOCK")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    })
-}
-
 /// Whether validators on one machine share one execution of each block.
 /// Controlled by `N42_SHARED_EXECUTION=1`; off by default.
 ///
@@ -112,7 +101,7 @@ fn should_broadcast_execution_output(h2_v4_participant: bool) -> bool {
 }
 
 fn should_broadcast_execution_output_with(h2_v4_participant: bool, shared_execution: bool) -> bool {
-    compact_block_enabled() && (!h2_v4_participant || shared_execution)
+    !h2_v4_participant || shared_execution
 }
 
 fn elapsed_since_unix_ms(start_ms: u64) -> Option<u64> {
@@ -1473,11 +1462,10 @@ impl ConsensusService {
                 // This lets reth skip EVM re-execution (cache hit path), reducing import from
                 // ~209ms to ~22ms. Safety: state root is still verified by reth's new_payload.
                 let compact_injected = execution_output_compressed.as_ref().is_some_and(|exec| {
-                    compact_block_enabled()
-                        && exec_cache
-                            .as_ref()
-                            .map(|c| c.inject_for_payload(&execution_data, exec, "block_data_eager"))
-                            .unwrap_or(false)
+                    exec_cache
+                        .as_ref()
+                        .map(|c| c.inject_for_payload(&execution_data, exec, "block_data_eager"))
+                        .unwrap_or(false)
                 });
                 let ready_to_compact_inject_ms = execution_output_compressed
                     .as_ref()
@@ -1771,7 +1759,6 @@ impl ConsensusService {
 
         // Compact Block: load execution output into payload cache before `new_payload`.
         let compact_injected = if let Some(ref exec_compressed) = broadcast.execution_output
-            && compact_block_enabled()
             && let Some(ref cache) = self.exec_output_cache
         {
             cache.inject(broadcast.block_hash, exec_compressed, "import_and_notify")
@@ -2081,7 +2068,6 @@ impl ConsensusService {
             // Compact Block: load on retry path too.
             let compact_injected = if let Some(ref exec_compressed) =
                 retry_broadcast.execution_output
-                && compact_block_enabled()
                 && let Some(ref cache) = self.exec_output_cache
             {
                 cache.inject(retry_hash, exec_compressed, "retry_syncing")
@@ -2589,15 +2575,10 @@ pub(super) async fn handle_built_payload(
         // performs full post-execution and QMDB validation before proposal.
         if hash != original_hash
             && let Some(ref cache) = exec_output_cache
+            && (!normalized.preserves_execution_input
+                || !cache.rekey_gov5_built(original_hash, hash))
         {
-            let reuse_enabled = std::env::var_os("N42_GOV5_REUSE_BUILDER_EXECUTION")
-                .is_none_or(|value| value != "0");
-            if !reuse_enabled
-                || !normalized.preserves_execution_input
-                || !cache.rekey_gov5_built(original_hash, hash)
-            {
-                cache.evict(original_hash);
-            }
+            cache.evict(original_hash);
         }
         execution_data = normalized.payload;
         metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "normalize")
@@ -3723,7 +3704,7 @@ mod payload_copy_tests {
 mod eager_import_guard_tests {
     use super::{
         BuiltPayloadLinkError, EAGER_IMPORT_GUARD_CAPACITY, EagerImportGuard,
-        compact_block_enabled, payload_was_fully_validated,
+        payload_was_fully_validated,
         should_broadcast_execution_output_with, validate_built_payload_linkage,
     };
     use alloy_primitives::B256;
@@ -3784,14 +3765,8 @@ mod eager_import_guard_tests {
         // An H2-v4 follower executes the normalized payload itself unless the
         // operator opted into shared execution for co-located validators.
         assert!(!should_broadcast_execution_output_with(true, false));
-        assert_eq!(
-            should_broadcast_execution_output_with(true, true),
-            compact_block_enabled()
-        );
-        assert_eq!(
-            should_broadcast_execution_output_with(false, false),
-            compact_block_enabled()
-        );
+        assert!(should_broadcast_execution_output_with(true, true));
+        assert!(should_broadcast_execution_output_with(false, false));
     }
 
     #[test]

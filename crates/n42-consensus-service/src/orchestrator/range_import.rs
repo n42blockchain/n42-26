@@ -11,11 +11,12 @@
 //! per-block notification (vote release, deferred finalization, lineage
 //! proof) still runs once per block, in block order, after that update.
 //!
-//! `N42_RANGE_PIPELINE=<n>`: payloads prepared and admitted ahead of the
-//! engine (default 4, at most 32); `0` keeps the serial path.
+//! [`RANGE_PIPELINE_DEPTH`] payloads are prepared and admitted ahead of the
+//! engine; the serial path stays for a service without one and for the tests
+//! that compare the two.
 //!
 //! Stage 2: the pipelined path also verifies the transaction senders of the
-//! next `N42_RANGE_SENDER_AHEAD` blocks (default 8, at most 32; `0` off)
+//! next [`RANGE_SENDER_AHEAD`] blocks
 //! ahead of the engine, on the execution layer's own small pool
 //! ([`n42_execution::SenderWarmup`]), into the caches the engine's payload
 //! conversion reads. The window counts from the block the engine is on, so
@@ -34,39 +35,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-/// Default depth of the pipelined import.
-const DEFAULT_RANGE_PIPELINE_DEPTH: usize = 4;
+/// Payloads prepared and admitted ahead of the engine.
+pub(super) const RANGE_PIPELINE_DEPTH: usize = 4;
 
-/// Default sender warm-up window, in blocks ahead of the engine.
-const DEFAULT_RANGE_SENDER_AHEAD: usize = 8;
-
-/// Largest sender warm-up window: at ~1,200 transactions a block, 32 blocks
-/// are ~38k entries of the 131,072-entry secp256k1 cache.
-pub(super) const MAX_RANGE_SENDER_AHEAD: usize = 32;
-
-/// `N42_RANGE_SENDER_AHEAD`, read once.
-pub(super) fn range_sender_ahead_from_env() -> usize {
-    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| {
-        std::env::var("N42_RANGE_SENDER_AHEAD")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_RANGE_SENDER_AHEAD)
-            .min(MAX_RANGE_SENDER_AHEAD)
-    })
-}
-
-/// `N42_RANGE_PIPELINE`, read once.
-pub(super) fn range_pipeline_depth_from_env() -> usize {
-    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DEPTH.get_or_init(|| {
-        std::env::var("N42_RANGE_PIPELINE")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_RANGE_PIPELINE_DEPTH)
-            .min(32)
-    })
-}
+/// Sender warm-up window, in blocks ahead of the engine: at ~1,200
+/// transactions a block, ~10k entries of the 131,072-entry secp256k1 cache.
+pub(super) const RANGE_SENDER_AHEAD: usize = 8;
 
 /// Where the wall time of a range catch-up goes, per block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,7 +456,7 @@ impl ConsensusService {
     }
 
     /// The serial import of a ready batch, block by block (the path before
-    /// Stage 1, kept for `N42_RANGE_PIPELINE=0`).
+    /// Stage 1).
     pub(super) async fn import_range_batch_serial(
         &mut self,
         ready: Vec<ReadyBlock>,

@@ -8,7 +8,7 @@ mod execution_bridge;
 mod journal_replay;
 mod publish_gate;
 pub mod frame_ref;
-pub use execution_bridge::{compact_block_enabled, shared_execution_enabled};
+pub use execution_bridge::shared_execution_enabled;
 mod range_import;
 mod range_sync;
 mod rejoin;
@@ -1477,11 +1477,11 @@ pub struct ConsensusService {
     /// Stage timings of the current range catch-up run (devlog-195).
     catchup_timings: range_import::CatchupTimings,
     /// Payloads prepared ahead of the engine in range catch-up; 0 imports
-    /// block by block (`N42_RANGE_PIPELINE`).
+    /// block by block (tests only).
     range_pipeline_depth: usize,
     /// Blocks ahead of the engine whose senders the pipelined range import
     /// verifies into the engine's caches; 0 leaves them to the engine
-    /// (`N42_RANGE_SENDER_AHEAD`).
+    /// (0 = off, tests only).
     range_sender_ahead: usize,
     /// Peers that failed to serve an authenticated block hash during the
     /// current bounded retry round. A mixed Rust/Gov set may gossip a child
@@ -1854,7 +1854,8 @@ pub struct ConsensusService {
     /// Enabled by `N42_FAST_PROPOSE=1`. Default: false (grid-aligned slots).
     fast_propose: bool,
     /// Moves finalize forkchoiceUpdated off the consensus select-loop hot path.
-    /// Enabled by default; `N42_ASYNC_FINALIZE_FCU=0` is the controlled fallback.
+    /// Always on outside unit tests, which keep the synchronous completion
+    /// path unless they opt in.
     async_finalize_fcu: bool,
     /// Deferred state-root mode (env `N42_DEFER_STATE_ROOT`, read once by the node
     /// at construction). When set, finalized blocks log a deferred-state-root note.
@@ -3589,13 +3590,7 @@ impl ConsensusService {
     }
 
     fn async_finalize_fcu_enabled() -> bool {
-        std::env::var("N42_ASYNC_FINALIZE_FCU")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            // Unit tests keep the synchronous completion path unless they opt
-            // in explicitly; production uses the asynchronous state machine.
-            .unwrap_or(if cfg!(test) { 0 } else { 1 })
-            > 0
+        !cfg!(test)
     }
 
     fn mobile_packet_generation_enabled() -> bool {
@@ -4741,8 +4736,8 @@ impl ConsensusService {
             cp1_next_block: None,
             cp1_next_block_cleanup: None,
             catchup_timings: Default::default(),
-            range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
-            range_sender_ahead: range_import::range_sender_ahead_from_env(),
+            range_pipeline_depth: range_import::RANGE_PIPELINE_DEPTH,
+            range_sender_ahead: range_import::RANGE_SENDER_AHEAD,
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_wrong_body_at: HashMap::new(),
             h2_v4_fetch_warned_at: HashMap::new(),
@@ -5063,8 +5058,8 @@ impl ConsensusService {
             cp1_next_block: None,
             cp1_next_block_cleanup: None,
             catchup_timings: Default::default(),
-            range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
-            range_sender_ahead: range_import::range_sender_ahead_from_env(),
+            range_pipeline_depth: range_import::RANGE_PIPELINE_DEPTH,
+            range_sender_ahead: range_import::RANGE_SENDER_AHEAD,
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_wrong_body_at: HashMap::new(),
             h2_v4_fetch_warned_at: HashMap::new(),
