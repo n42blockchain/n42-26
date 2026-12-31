@@ -903,7 +903,7 @@ impl N42ApiServer for N42RpcServer {
     }
 
     async fn qmdb_archive_state(&self, block_hash: B256) -> RpcResult<QmdbArchiveStateResponse> {
-        let (_, store) = self.qmdb_archive.as_ref().ok_or_else(|| {
+        let (floor, store) = self.qmdb_archive.as_ref().ok_or_else(|| {
             ErrorObjectOwned::owned(
                 -32001,
                 "replay-v2 QMDB archive is not enabled on this node",
@@ -922,7 +922,7 @@ impl N42ApiServer for N42RpcServer {
             .ok_or_else(|| {
                 ErrorObjectOwned::owned(
                     -32001,
-                    format!("QMDB archive block is below the floor or not retained: {block_hash}"),
+                    format!("QMDB archive block {block_hash} is not known, or not kept: nothing is kept below block {floor}"),
                     None::<()>,
                 )
             })?;
@@ -949,7 +949,7 @@ impl N42ApiServer for N42RpcServer {
         block_hash: B256,
         key: B256,
     ) -> RpcResult<QmdbArchiveProofResponse> {
-        let (_, store) = self.qmdb_archive.as_ref().ok_or_else(|| {
+        let (floor, store) = self.qmdb_archive.as_ref().ok_or_else(|| {
             ErrorObjectOwned::owned(
                 -32001,
                 "replay-v2 QMDB archive is not enabled on this node",
@@ -968,7 +968,7 @@ impl N42ApiServer for N42RpcServer {
             .ok_or_else(|| {
                 ErrorObjectOwned::owned(
                     -32001,
-                    "QMDB archive block is unavailable or key is absent",
+                    format!("the key is absent, or QMDB archive block {block_hash} is not known or not kept: nothing is kept below block {floor}"),
                     None::<()>,
                 )
             })?;

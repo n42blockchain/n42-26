@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 const EVERY: u64 = 10;
 const CHILD_DIR: &str = "N42_TEST_EXPORT_CHILD";
 const BARE_DIR: &str = "N42_TEST_EXPORT_BARE";
+const CUT_DIR: &str = "N42_TEST_EXPORT_CUT";
 
 fn hash(number: u64) -> B256 {
     B256::from(U256::from(1_000 + number))
@@ -150,12 +151,10 @@ fn restarts_move_the_base_and_the_chain_goes_past_the_limit() {
         );
         last = base;
         line.grow(&store, 7);
-        // The newest, the one below it and the base of this run at most.
-        assert!(line.heights().len() <= 3);
+        // The newest, the two below it and the one the log begins at, at most.
+        assert!(line.heights().len() <= 4);
     }
     assert!(last >= 70);
-    // The base of the last run is the one below the newest; no unfinished file.
-    assert_eq!(line.heights().len(), 2);
     assert!(
         files(dir.path())
             .keys()
@@ -166,7 +165,25 @@ fn restarts_move_the_base_and_the_chain_goes_past_the_limit() {
         std::fs::remove_file(line.export(height)).unwrap();
     }
     let before = files(dir.path());
-    let error = line.open(LIMIT).unwrap_err();
+    let error = line.open(200).unwrap_err();
+    assert!(
+        matches!(&error, Gov5QmdbStateRootError::NoBaseOfCutLog { refused, .. } if refused == "there is none"),
+        "{error}"
+    );
+    assert!(files(dir.path()) == before);
+}
+
+/// A log without an export ends at the limit, and the origin carries it where it fits.
+#[test]
+fn without_an_export_the_origin_carries_the_log_up_to_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = Line::at(dir.path(), 0);
+    let (mut store, _) = line.open(200).unwrap();
+    store.rebase_every = 1_000;
+    line.grow(&store, 100);
+    drop(store);
+    let before = files(dir.path());
+    let error = line.open(30).unwrap_err();
     assert!(matches!(
         &error,
         Gov5QmdbStateRootError::NoBaseInReach { .. }
@@ -176,13 +193,12 @@ fn restarts_move_the_base_and_the_chain_goes_past_the_limit() {
             .to_string()
             .contains("no export of the tree can be the base: there is none")
     );
-    assert_eq!(files(dir.path()), before);
+    assert!(files(dir.path()) == before);
     // One block above the limit can stand in a log, and none can follow it.
     assert!(line.open(line.height as usize - 1).is_err());
     let (store, start) = line.open(line.height as usize).unwrap();
     assert_eq!(start.room, 1);
     drop(store);
-    // And its log is whole: with the room for it the origin carries it all.
     let (store, start) = line.open(200).unwrap();
     assert!(!start.from_export);
     let head = line.root();
@@ -214,7 +230,9 @@ fn an_export_that_is_not_sound_is_never_the_base() {
         wait_for_export(&store);
     }
     drop(store);
-    assert_eq!(line.heights(), [40, 30]);
+    assert_eq!(line.heights(), [40, 30, 20]);
+    // One export is left that a start can take.
+    std::fs::remove_file(line.export(20)).unwrap();
     let good = Line::at(made.path(), 30);
     let whole = std::fs::read(line.export(30)).unwrap();
     // The export at 30 with one word of its header changed; the digest is right.
@@ -411,12 +429,12 @@ fn the_kept_export_is_the_newest_on_the_line_of_the_new_one() {
         .compute_and_commit(hash(29), left, B256::from(tree.root()), operations(3))
         .unwrap();
     wait_for_export(&store);
-    assert_eq!(line.heights(), [30, 20]);
+    assert_eq!(line.heights(), [30, 20, 10]);
     assert_eq!(exported_blocks(&line.path).unwrap()[0].hash, left);
     line.grow(&store, 10);
-    assert_eq!(line.heights(), [30, 20]);
+    assert_eq!(line.heights(), [30, 20, 10]);
     line.grow(&store, 1);
-    assert_eq!(line.heights(), [40, 20]);
+    assert_eq!(line.heights(), [40, 20, 10]);
 }
 
 /// A new export is too near the head for the next start: what an older one that does not
@@ -432,7 +450,7 @@ fn an_export_removes_none_that_the_next_start_may_need() {
         let mut line = Line::at(dir.path(), 0);
         let (store, _) = line.open(100).unwrap();
         line.grow(&store, 39);
-        assert_eq!(line.heights(), [30, 20]);
+        assert_eq!(line.heights(), [30, 20, 10]);
         (dir, line, store)
     };
 
@@ -443,14 +461,14 @@ fn an_export_removes_none_that_the_next_start_may_need() {
     assert!(std::fs::File::open(&old[0]).is_err(), "not as root");
     line.grow(&store, 1);
     old.iter().for_each(|file| mode(file, 0o600));
-    assert_eq!(line.heights(), [40, 30, 20]);
+    assert_eq!(line.heights(), [40, 30, 20, 10]);
 
     // The directory takes a file but does not list.
     let (dir, mut line, store) = made();
     mode(dir.path(), 0o300);
     line.grow(&store, 1);
     mode(dir.path(), 0o700);
-    assert_eq!(line.heights(), [40, 30, 20]);
+    assert_eq!(line.heights(), [40, 30, 20, 10]);
 
     // The base of a run stays when the export above it turns out to be damaged.
     let (dir, line, store) = made();
@@ -459,7 +477,7 @@ fn an_export_removes_none_that_the_next_start_may_need() {
     let (store, start) = line.open(100).unwrap();
     assert_eq!(start.base.hash, hash(30));
     line.grow(&store, 11);
-    assert_eq!(line.heights(), [50, 40, 30]);
+    assert_eq!(line.heights(), [50, 40, 30, 20]);
     drop(store);
     let mut bytes = std::fs::read(line.export(40)).unwrap();
     let middle = bytes.len() - 60;
@@ -480,7 +498,7 @@ fn bare_path_child() {
     let mut line = Line::at(Path::new(""), 0);
     let (store, _) = line.open(100).unwrap();
     line.grow(&store, 30);
-    assert_eq!(line.heights(), [30, 20]);
+    assert_eq!(line.heights(), [30, 20, 10]);
     // A block beside 30 is exported under the same name.
     let mut tree = Line::at(Path::new(""), 29).tree;
     tree.apply_sorted_ops(operations(3)).unwrap();
@@ -491,7 +509,7 @@ fn bare_path_child() {
         .unwrap();
     store.export_in_background();
     wait_for_export(&store);
-    assert_eq!(line.heights(), [30, 20]);
+    assert_eq!(line.heights(), [30, 20, 10]);
     assert_eq!(exported_blocks(&line.path).unwrap()[0].hash, beside);
 }
 
@@ -526,16 +544,21 @@ fn the_export_of_the_program_before_is_taken() {
     std::fs::rename(line.export(30), &old).unwrap();
     let (store, start) = line.open(20).unwrap();
     assert_eq!((start.from_export, start.above), (true, 8));
+    // The start cut the log down to block 10, so that export stays.
     line.grow(&store, 2);
-    assert!(old.exists() && line.heights() == [40, 30]);
+    assert!(old.exists() && line.heights() == [40, 30, 10]);
     line.grow(&store, 10);
-    // It is the base of this run and goes in the next one.
-    assert!(old.exists() && line.heights() == [50, 40, 30]);
+    assert!(old.exists() && line.heights() == [50, 40, 30, 10]);
     drop(store);
+    // Now the log begins at the old file's block, and one start later no more.
     let (store, start) = line.open(20).unwrap();
     assert_eq!((start.from_export, start.above), (true, 10));
     line.grow(&store, 10);
-    assert!(!old.exists() && line.heights() == [60, 50, 40]);
+    assert!(old.exists() && line.heights() == [60, 50, 40, 30]);
+    drop(store);
+    let (store, _) = line.open(20).unwrap();
+    line.grow(&store, 10);
+    assert!(!old.exists() && line.heights() == [70, 60, 50, 40]);
 }
 
 /// Run by the test below in a process of its own, which ends inside an export.
@@ -571,10 +594,10 @@ fn a_kill_at_any_step_of_an_export_leaves_a_base_in_reach() {
             String::from_utf8_lossy(&run.stdout)
         );
         let left: &[u64] = match step {
-            "unsynced" | "synced" => &[40, 30],
-            // The base of that run stays beside the two newest.
-            "removed" => &[60, 50, 30],
-            _ => &[50, 40, 30],
+            "unsynced" | "synced" => &[40, 30, 20],
+            // The one the log begins at stays beside the three newest.
+            "removed" => &[60, 50, 40, 20],
+            _ => &[50, 40, 30, 20],
         };
         assert_eq!(line.heights(), left, "{step}");
         // The origin is out of reach: only an export carries this start.
@@ -585,12 +608,238 @@ fn a_kill_at_any_step_of_an_export_leaves_a_base_in_reach() {
         assert_eq!(store.root_for(hash(head)).unwrap(), Some(root), "{step}");
         assert_eq!(start.base.hash, hash(head - 10), "{step}");
         line.grow(&store, 25);
-        assert_eq!(line.heights().len(), 3, "{step}");
+        assert_eq!(line.heights().len(), 4, "{step}");
         assert!(
             files(dir.path())
                 .keys()
                 .all(|file| file.extension().unwrap() != "tmp")
         );
+    }
+}
+
+/// A directory with 45 blocks and the exports 40, 30 and 20. The first is too near the
+/// head, so a start stands on 30 and cuts the log down to 20.
+fn grown(dir: &Path) -> Line {
+    let mut line = Line::at(dir, 0);
+    let (store, _) = line.open(100).unwrap();
+    // A block that leaves the chain below the cut, and one above it.
+    line.grow(&store, 15);
+    beside(&line, &store);
+    line.grow(&store, 20);
+    beside(&line, &store);
+    line.grow(&store, 10);
+    assert_eq!(line.heights(), [40, 30, 20]);
+    line
+}
+
+/// Commits a block beside the next one, `!hash` of it.
+fn beside(line: &Line, store: &Gov5QmdbStateRootStore) {
+    let mut tree = QmdbCompatTree::new();
+    tree.set([0xff; 32], vec![1]);
+    for number in 1..=line.height {
+        tree.apply_sorted_ops(operations(number)).unwrap();
+    }
+    tree.apply_sorted_ops(operations(3)).unwrap();
+    let (parent, root) = (hash(line.height), B256::from(tree.root()));
+    store
+        .compute_and_commit(parent, !hash(line.height + 1), root, operations(3))
+        .unwrap();
+}
+
+fn damage(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    let middle = bytes.len() - 60;
+    bytes[middle] ^= 1;
+    std::fs::write(file, bytes).unwrap();
+}
+
+fn log_and_checkpoint(line: &Line) -> (Vec<u8>, Vec<u8>) {
+    let read = |path: &Path| std::fs::read(path).unwrap();
+    (read(&wal_path(&line.path)), read(&line.path))
+}
+
+/// The blocks in the log, and the number the checkpoint says it begins at.
+fn logged(line: &Line) -> (HashSet<B256>, Option<u64>) {
+    let stored = read_stored_blocks(&line.path).unwrap().unwrap();
+    (stored.blocks.into_keys().collect(), stored.cut_at)
+}
+
+/// What a cut down to block 20 leaves: 21 to 45 and the block beside 36.
+fn kept_blocks() -> HashSet<B256> {
+    (21..=45).map(hash).chain([!hash(36)]).collect()
+}
+
+#[test]
+fn a_start_with_two_sound_exports_cuts_the_log_down_to_the_older() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = grown(dir.path());
+    assert_eq!(logged(&line).0.len(), 47);
+    let whole = log_and_checkpoint(&line).0;
+    let (store, start) = line.open(100).unwrap();
+    assert_eq!((start.base.hash, start.above), (hash(30), 15));
+    assert_eq!(logged(&line), (kept_blocks(), Some(120)));
+    // A program before the cut reads the version first and refuses.
+    let (cut, checkpoint) = log_and_checkpoint(&line);
+    assert!(checkpoint.starts_with(&3u32.to_le_bytes()) && whole.ends_with(&cut));
+    // Records are found where they are now: a move below the undo reads them.
+    let head = line.root();
+    let at = |height| B256::from(Line::at(dir.path(), height).tree.root());
+    for height in [31, 45, 30, 36] {
+        let snapshot = store.snapshot_for(hash(height)).unwrap().unwrap();
+        let tree = QmdbCompatTree::from_snapshot(&snapshot).unwrap();
+        assert_eq!(B256::from(tree.root()), at(height), "{height}");
+    }
+    assert_eq!(store.root_for(hash(45)).unwrap(), Some(head));
+    assert!(store.root_for(!hash(36)).unwrap().is_some());
+    drop(store);
+
+    // Nothing is left to cut: the next start changes neither file.
+    let before = log_and_checkpoint(&line);
+    let (store, start) = line.open(100).unwrap();
+    assert_eq!((start.base.hash, start.above), (hash(30), 15));
+    assert!(log_and_checkpoint(&line) == before);
+    line.grow(&store, 25);
+    assert_eq!(line.heights(), [70, 60, 50, 20]);
+    drop(store);
+
+    // And the one after it cuts again.
+    let (store, start) = line.open(100).unwrap();
+    assert_eq!(start.base.hash, hash(60));
+    let (blocks, from) = logged(&line);
+    assert_eq!((blocks, from), ((51..=70).map(hash).collect(), Some(150)));
+    line.grow(&store, 1);
+}
+
+#[test]
+fn the_log_stays_whole_without_a_second_sound_export_or_a_committed_head() {
+    type Change = fn(&Line);
+    let cases: [(&str, Change, Option<B256>); 4] = [
+        ("damaged", |line| damage(&line.export(20)), Some(hash(45))),
+        (
+            "missing",
+            |line| std::fs::remove_file(line.export(20)).unwrap(),
+            Some(hash(45)),
+        ),
+        ("no commit", |_| (), None),
+        ("a commit not in the log", |_| (), Some(hash(500))),
+    ];
+    for (name, change, committed) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = grown(dir.path());
+        change(&line);
+        let before = log_and_checkpoint(&line);
+        let (store, start) = line.open_with(100, committed, &|_, _| Ok(())).unwrap();
+        assert_eq!(start.base.hash, hash(30), "{name}");
+        assert!(log_and_checkpoint(&line) == before, "{name}");
+        line.grow(&store, 1);
+    }
+}
+
+/// After the cut any one export that is sound carries a start; with none the start ends
+/// and changes nothing.
+#[test]
+fn a_cut_log_opens_on_any_sound_export() {
+    for (damaged, base) in [
+        (vec![20], Some(30)),
+        (vec![30], Some(20)),
+        (vec![40, 30], Some(20)),
+        (vec![40, 30, 20], None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = grown(dir.path());
+        drop(line.open(100).unwrap());
+        damaged.iter().for_each(|at| damage(&line.export(*at)));
+        let before = files(dir.path());
+        match (line.open(100), base) {
+            (Ok((store, start)), Some(base)) => {
+                assert_eq!(start.base.hash, hash(base), "{damaged:?}");
+                let head = line.root();
+                assert_eq!(store.root_for(hash(45)).unwrap(), Some(head));
+                line.grow(&store, 10);
+            }
+            (Err(Gov5QmdbStateRootError::NoBaseOfCutLog { number, refused }), None) => {
+                assert_eq!(number, 120);
+                assert!(refused.contains("block 130") && refused.contains("block 120"));
+                assert!(files(dir.path()) == before);
+            }
+            (opened, _) => panic!("{damaged:?}: {:?}", opened.err()),
+        }
+    }
+}
+
+/// A disk that is full while the new log or the new checkpoint is written.
+#[test]
+fn a_cut_that_cannot_be_written_leaves_the_log_and_the_start_goes_on() {
+    for full in ["wal.tmp", "tmp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = grown(dir.path());
+        let before = log_and_checkpoint(&line);
+        let tmp = line.path.with_extension(full);
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let (store, start) = line.open(100).unwrap();
+        assert_eq!(start.base.hash, hash(30), "{full}");
+        assert!(log_and_checkpoint(&line) == before, "{full}");
+        assert!(!line.path.with_extension("wal.tmp").exists(), "{full}");
+        line.grow(&store, 16);
+        // Whichever base the checkpoint names, its export is there.
+        assert_eq!(line.heights(), [60, 50, 40, 30, 20], "{full}");
+        drop(store);
+        let _ = std::fs::remove_file(&tmp);
+        drop(line.open(100).unwrap());
+        assert_eq!(logged(&line).1, Some(140), "{full}");
+    }
+}
+
+/// Run by the test below in a process of its own, which ends inside the cut.
+#[test]
+fn cut_child() {
+    let Some(dir) = std::env::var_os(CUT_DIR) else {
+        return;
+    };
+    let _ = Line::at(Path::new(&dir), 45).open(100);
+    panic!("the cut went through");
+}
+
+#[test]
+fn a_kill_at_any_step_of_a_cut_leaves_a_log_that_opens() {
+    for step in ["unsynced", "synced", "named", "renamed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = grown(dir.path());
+        let whole = log_and_checkpoint(&line);
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qmdb_state_root::exports::tests::cut_child"])
+            .env(CUT_DIR, dir.path())
+            .env("N42_QUALIFICATION_ABORT_AT", format!("qmdb_cut_{step}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&run.status),
+            Some(6),
+            "{step}: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        let left = log_and_checkpoint(&line);
+        assert_eq!(left.0 == whole.0, step != "renamed", "{step}");
+        assert_eq!(
+            left.1 == whole.1,
+            matches!(step, "unsynced" | "synced"),
+            "{step}"
+        );
+        // Also where the start after the kill finds no second export: the log stays as
+        // the kill left it.
+        if step == "named" {
+            damage(&line.export(20));
+            drop(line.open(100).unwrap());
+            assert!(log_and_checkpoint(&line) == left);
+            damage(&line.export(20));
+        }
+        let (store, start) = line.open(100).unwrap();
+        assert_eq!(start.base.hash, hash(30), "{step}");
+        assert_eq!(logged(&line), (kept_blocks(), Some(120)), "{step}");
+        let head = line.root();
+        assert_eq!(store.root_for(hash(45)).unwrap(), Some(head), "{step}");
+        line.grow(&store, 10);
+        assert!(!line.path.with_extension("wal.tmp").exists(), "{step}");
     }
 }
 
@@ -603,19 +852,20 @@ fn peak_rss_mib() -> u64 {
     kib.parse::<u64>().unwrap() / 1024
 }
 
-/// A start on an export with a million blocks above it and as many below, 20 writes a
+/// A start on an export 24,000 blocks below the end of a log of 84,000 blocks, 400 writes a
 /// block. The first run (a new directory in `N42_TEST_EXPORT_BENCH`) writes the files,
 /// the second measures, so the peak is the start's own.
 #[test]
 #[ignore = "a measurement, run twice"]
 fn bench_start_on_an_export() {
-    const BLOCKS: u64 = 1_000_000;
+    const BLOCKS: u64 = 84_000;
+    const EXPORTS: [u64; 2] = [40_000, 60_000];
     let dir = PathBuf::from(std::env::var_os("N42_TEST_EXPORT_BENCH").unwrap());
     let line = Line::at(&dir, 0);
     let writes = |number: u64| {
-        let mut operations = (0..20)
+        let mut operations = (0..400)
             .map(|n| QmdbOperation {
-                key: blake3::hash(&((number * 20 + n) % 2_000_000).to_le_bytes()).into(),
+                key: blake3::hash(&((number * 400 + n) % 2_000_000).to_le_bytes()).into(),
                 value: Some([number.to_be_bytes(); 8].concat()),
             })
             .collect::<Vec<_>>();
@@ -627,7 +877,7 @@ fn bench_start_on_an_export() {
         let (store, _) = line.open(10).unwrap();
         let mut tree = line.origin_tree();
         let mut wal = std::io::BufWriter::new(open_wal_file(&wal_path(&line.path)).unwrap().file);
-        for number in 1..=2 * BLOCKS {
+        for number in 1..=BLOCKS {
             let operations = writes(number);
             tree.apply_sorted_ops(operations.clone()).unwrap();
             let block = StoredQmdbBlock {
@@ -640,7 +890,7 @@ fn bench_start_on_an_export() {
                 .unwrap()
                 .unwrap();
             wal.write_all(&frame).unwrap();
-            if number == BLOCKS {
+            if EXPORTS.contains(&number) {
                 let base = QmdbBase {
                     identity: QmdbBaseIdentity {
                         block_number: 100 + number,
@@ -658,11 +908,12 @@ fn bench_start_on_an_export() {
     }
     let started = std::time::Instant::now();
     let (store, start) = line
-        .open_with(4_194_304, Some(hash(2 * BLOCKS)), &|_, _| Ok(()))
+        .open_with(4_194_304, Some(hash(BLOCKS)), &|_, _| Ok(()))
         .unwrap();
     println!(
-        "open: {:?}, {} blocks above the base (export: {}), peak {} MiB, {} live entries",
+        "open: {:?}, log {} MB, {} blocks above the base (export: {}), peak {} MiB, {} live entries",
         started.elapsed(),
+        std::fs::metadata(wal_path(&line.path)).unwrap().len() / 1_000_000,
         start.above,
         start.from_export,
         peak_rss_mib(),

@@ -379,6 +379,9 @@ enum WalFault {
 const QMDB_WAL_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const QMDB_WAL_CHECKSUM_BYTES: usize = 32;
 const PERSISTED_BRANCH_STATE_VERSION: u32 = 2;
+/// The same fields, then the number of the base block: the base is an export and the
+/// log holds nothing below it.
+const CUT_BRANCH_STATE_VERSION: u32 = 3;
 
 /// What a leaf-form base file identifies itself as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +405,8 @@ pub struct Gov5QmdbStateRootStore {
     rebase_every: u64,
     /// How far above the base the newest export is.
     exported_depth: AtomicU64,
+    /// The exports no other one replaces: the one the log begins at, or this run's base.
+    kept_exports: Vec<B256>,
     rebase_in_flight: Arc<AtomicBool>,
     state: Mutex<QmdbBranchState>,
     /// Serializes commits end to end (tree work, insert, WAL append). WAL order
@@ -560,6 +565,10 @@ pub enum Gov5QmdbStateRootError {
         limit: usize,
         refused: String,
     },
+    #[error(
+        "the QMDB log begins at block {number}, and no export of the tree can be the base: {refused}. Nothing was changed"
+    )]
+    NoBaseOfCutLog { number: u64, refused: String },
 }
 
 impl From<QmdbLeafFormIoError> for Gov5QmdbStateRootError {
@@ -676,6 +685,7 @@ impl Gov5QmdbStateRootStore {
                 .filter(|value| *value > 0)
                 .unwrap_or(DEFAULT_QMDB_REBASE_BLOCKS),
             exported_depth: AtomicU64::new(0),
+            kept_exports: vec![base_block_hash],
             rebase_in_flight: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(QmdbBranchState {
                 blocks: HashMap::new(),
@@ -820,8 +830,9 @@ impl Gov5QmdbStateRootStore {
                 {
                     return Err(Gov5QmdbStateRootError::PersistedBaseMismatch);
                 }
-                // The WAL is append-only, so a moved base keeps its own frame.
-                if !same_base {
+                // The WAL is append-only, so a moved base keeps its own frame, and so does
+                // the base of a cut that ended before the new log had its name.
+                if !same_base || persisted.cut_at.is_some() {
                     blocks.remove(&store.base_block_hash);
                 }
                 let mut state = store
@@ -2061,7 +2072,13 @@ impl Gov5QmdbStateRootStore {
                     return;
                 }
                 let at = state.tree_at;
-                let old = exports::superseded(&path, &state.blocks, self.base_block_hash, at);
+                let old = exports::superseded(
+                    &path,
+                    &state.blocks,
+                    self.base_block_hash,
+                    &self.kept_exports,
+                    at,
+                );
                 (state.tree.clone(), at, state.tree_depth, old)
             }
             Err(_) => {
@@ -6354,7 +6371,7 @@ mod tests {
 
         let mut checkpoint: PersistedQmdbBranchState =
             bincode::deserialize(&std::fs::read(&path).unwrap()).unwrap();
-        checkpoint.version = PERSISTED_BRANCH_STATE_VERSION + 1;
+        checkpoint.version = CUT_BRANCH_STATE_VERSION + 1;
         let bytes = bincode::serialize(&checkpoint).unwrap();
         std::fs::write(&path, &bytes).unwrap();
 
