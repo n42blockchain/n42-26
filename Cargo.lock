@@ -6661,24 +6661,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "n42-decision-relay"
-version = "0.5.1"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "alloy-signer",
- "alloy-signer-local",
- "alloy-sol-types",
- "eyre",
- "reqwest 0.13.6",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "n42-el-rpc"
 version = "0.5.1"
 dependencies = [
