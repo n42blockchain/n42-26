@@ -130,7 +130,7 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
 - **签名**：BLS12-381 聚合签名，紧凑 QC
 - **网络**：libp2p GossipSub + QUIC；StarHub 管理手机 QUIC 连接；TX 转发给 leader（O(n) 而非 O(n²) gossip）
 - **区块传播**：compact block + 执行输出缓存（缓存命中约 3ms）
-- **状态树**：JMT + Blake3，16 分片并行更新，支持手机 Merkle proof
+- **状态树**：Twig + Blake3，16 分片并行更新，支持手机 Merkle proof
 - **手机奖励**：EIP-4895 withdrawals 机制，按 epoch 分发（默认 21,600 块）
 
 ### E2E 场景编号
