@@ -13,9 +13,7 @@ use std::time::Duration;
 use crate::block_direct::BlockDirectCodec;
 use crate::consensus_direct::ConsensusDirectCodec;
 use crate::gossipsub::message_id_fn;
-use crate::gossipsub::topics::{
-    blob_sidecar_topic, block_announce_topic, consensus_topic, mempool_topic,
-};
+use crate::gossipsub::topics::{blob_sidecar_topic, block_announce_topic, consensus_topic};
 use crate::gov5_rpc::{
     GOV5_BLOCK_BY_HASH_PROTOCOL, GOV5_BLOCK_PUSH_PROTOCOL, GOV5_BODIES_BY_RANGE_PROTOCOL,
     GOV5_HOTSTUFF_DIRECT_PROTOCOL, GOV5_STATUS_PROTOCOL, Gov5BlockByHashCodec, Gov5BlockPushCodec,
@@ -967,17 +965,6 @@ fn build_peer_score_params() -> PeerScoreParams {
             mesh_message_deliveries_weight: 0.0,
             invalid_message_deliveries_weight: -5.0,
             invalid_message_deliveries_decay: 0.9,
-            ..Default::default()
-        },
-    );
-
-    params.topics.insert(
-        mempool_topic().hash(),
-        TopicScoreParams {
-            topic_weight: 0.2,
-            mesh_message_deliveries_weight: 0.0,
-            invalid_message_deliveries_weight: -2.0,
-            invalid_message_deliveries_decay: 0.95,
             ..Default::default()
         },
     );

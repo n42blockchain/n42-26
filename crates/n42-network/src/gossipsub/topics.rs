@@ -53,7 +53,7 @@ pub fn verification_receipts_topic() -> IdentTopic {
     IdentTopic::new("/n42/verification/1")
 }
 
-/// GossipSub topic for transaction pool (mempool) synchronization.
+/// Reserved: older nodes gossiped transactions here. Nothing joins it; transactions go to the leader.
 pub fn mempool_topic() -> IdentTopic {
     IdentTopic::new("/n42/mempool/1")
 }

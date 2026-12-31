@@ -98,7 +98,6 @@ pub fn validate_message(
     data: &[u8],
     consensus_topic_hash: &TopicHash,
     block_topic_hash: &TopicHash,
-    mempool_topic_hash: &TopicHash,
     blob_sidecar_topic_hash: &TopicHash,
     gov5_block_topic_hash: Option<&TopicHash>,
 ) -> gossipsub::MessageAcceptance {
@@ -107,7 +106,6 @@ pub fn validate_message(
         data,
         consensus_topic_hash,
         block_topic_hash,
-        mempool_topic_hash,
         blob_sidecar_topic_hash,
         gov5_block_topic_hash,
         crate::transport::MAX_GOSSIP_MESSAGE_SIZE,
@@ -123,7 +121,6 @@ pub fn validate_message_with_gov5_block_cap(
     data: &[u8],
     consensus_topic_hash: &TopicHash,
     block_topic_hash: &TopicHash,
-    mempool_topic_hash: &TopicHash,
     blob_sidecar_topic_hash: &TopicHash,
     gov5_block_topic_hash: Option<&TopicHash>,
     gov5_block_cap: usize,
@@ -134,7 +131,7 @@ pub fn validate_message_with_gov5_block_cap(
 
     // Per-topic size limits.
     // Block data can reach several MB; consensus messages are small (~130-500 bytes).
-    // Mempool transactions capped at 128KB; blob sidecars at 1MB.
+    // Blob sidecars at 1MB.
     let max_size = if gov5_block_topic_hash.is_some_and(|hash| topic == hash) {
         gov5_block_cap
     } else if topic == block_topic_hash {
@@ -150,8 +147,6 @@ pub fn validate_message_with_gov5_block_cap(
         // once sat below what the publisher could emit: a block with more than
         // ~7 sidecars went out as a single frame every receiver then rejected.
         crate::transport::MAX_BLOB_GOSSIP_MESSAGE_SIZE
-    } else if topic == mempool_topic_hash {
-        128 * 1024 // 128KB for individual transactions
     } else {
         1024 * 1024 // 1MB for consensus and other topics
     };
@@ -173,9 +168,7 @@ pub fn validate_message_with_gov5_block_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gossipsub::topics::{
-        blob_sidecar_topic, block_announce_topic, consensus_topic, mempool_topic,
-    };
+    use crate::gossipsub::topics::{blob_sidecar_topic, block_announce_topic, consensus_topic};
     use alloy_primitives::B256;
     use n42_primitives::{BlsSecretKey, ConsensusMessage, Vote};
     use serde::Deserialize;
@@ -243,10 +236,6 @@ mod tests {
         );
     }
 
-    fn mem_hash() -> TopicHash {
-        mempool_topic().hash()
-    }
-
     fn blob_hash() -> TopicHash {
         blob_sidecar_topic().hash()
     }
@@ -281,7 +270,6 @@ mod tests {
             &encoded,
             &topic_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -298,7 +286,6 @@ mod tests {
             &[],
             &topic_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -316,7 +303,6 @@ mod tests {
             &oversized,
             &topic_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -334,7 +320,6 @@ mod tests {
             &at_limit,
             &consensus_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -352,7 +337,6 @@ mod tests {
             &oversized,
             &consensus_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -370,7 +354,6 @@ mod tests {
             &large_data,
             &consensus_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -390,7 +373,6 @@ mod tests {
             &oversized,
             &consensus_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -408,7 +390,6 @@ mod tests {
             &garbage,
             &topic_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -426,7 +407,6 @@ mod tests {
             &[1, 2, 3],
             &consensus_topic_hash,
             &block_hash,
-            &mem_hash(),
             &blob_hash(),
             None,
         );
@@ -444,38 +424,6 @@ mod tests {
             &[],
             &consensus_topic_hash,
             &block_hash,
-            &mem_hash(),
-            &blob_hash(),
-            None,
-        );
-        assert!(matches!(result, gossipsub::MessageAcceptance::Reject));
-    }
-
-    #[test]
-    fn test_validate_message_mempool_size_limit() {
-        let consensus_hash = consensus_topic().hash();
-        let block_hash = block_announce_topic().hash();
-        let mp_hash = mem_hash();
-
-        let data = vec![0u8; 64 * 1024];
-        let result = validate_message(
-            &mp_hash,
-            &data,
-            &consensus_hash,
-            &block_hash,
-            &mp_hash,
-            &blob_hash(),
-            None,
-        );
-        assert!(matches!(result, gossipsub::MessageAcceptance::Accept));
-
-        let oversized = vec![0u8; 128 * 1024 + 1];
-        let result = validate_message(
-            &mp_hash,
-            &oversized,
-            &consensus_hash,
-            &block_hash,
-            &mp_hash,
             &blob_hash(),
             None,
         );

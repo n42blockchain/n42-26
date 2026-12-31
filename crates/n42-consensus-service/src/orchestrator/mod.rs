@@ -4939,10 +4939,6 @@ impl ConsensusService {
         }
     }
 
-    pub(super) async fn enqueue_tx_import(&self, data: Vec<u8>, reason: &'static str) {
-        self.enqueue_tx_import_batch(vec![data], reason).await;
-    }
-
     pub(super) async fn enqueue_tx_import_batch(&self, batch: TxImportBatch, reason: &'static str) {
         let Some(tx) = self.tx_import_tx.as_ref().cloned() else {
             return;
@@ -7779,10 +7775,6 @@ impl ConsensusService {
                         "authenticated Gov5 block fetch exhausted connected peers for this retry round"
                     );
                 }
-            }
-            NetworkEvent::TransactionReceived { source: _, data } => {
-                self.enqueue_tx_import(data, "p2p transaction received")
-                    .await;
             }
             NetworkEvent::Gov5TransactionsReceived { source: _, txs } => {
                 // Into the local pool like eth_sendRawTransaction; the pool

@@ -23,7 +23,7 @@ use crate::gossipsub::handlers::{
 };
 use crate::gossipsub::topics::{
     blob_sidecar_topic, block_announce_topic, consensus_topic, gov5_block_topic, gov5_h2_topic,
-    gov5_tx_topic, h2_v4_topic, mempool_topic, verification_receipts_topic,
+    gov5_tx_topic, h2_v4_topic, verification_receipts_topic,
 };
 use crate::gov5_block::{Gov5BlockError, attributable_hash, decode_wire_block_rlp};
 use crate::gov5_rpc::{
@@ -709,7 +709,6 @@ pub enum NetworkCommand {
         message: ConsensusMessage,
     },
     AnnounceBlock(Vec<u8>),
-    BroadcastTransaction(Vec<u8>),
     /// Publish transactions (RLP network form, as the pool bridge emits them)
     /// on gov5's `transaction_v2` topic, batched to gov5's caps. Participant
     /// mode only; elsewhere the command is dropped.
@@ -949,10 +948,6 @@ pub enum NetworkEvent {
         data: BlockBytes,
     },
     VerificationReceipt {
-        source: PeerId,
-        data: Vec<u8>,
-    },
-    TransactionReceived {
         source: PeerId,
         data: Vec<u8>,
     },
@@ -1251,10 +1246,6 @@ impl NetworkHandle {
 
     pub fn announce_block(&self, data: Vec<u8>) -> Result<(), NetworkError> {
         self.send_priority(NetworkCommand::AnnounceBlock(data))
-    }
-
-    pub fn broadcast_transaction(&self, data: Vec<u8>) -> Result<(), NetworkError> {
-        self.send(NetworkCommand::BroadcastTransaction(data))
     }
 
     /// Publish locally admitted transactions (RLP network form) on gov5's
@@ -1743,7 +1734,6 @@ pub struct NetworkService {
     /// Outbound requests and the peer each went to.
     pending_consensus_msg_sends: HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
     block_announce_topic_hash: gossipsub::TopicHash,
-    mempool_topic_hash: gossipsub::TopicHash,
     blob_sidecar_topic_hash: gossipsub::TopicHash,
     verification_receipts_topic_hash: gossipsub::TopicHash,
     /// Maps internal request ID → libp2p ResponseChannel for sending sync replies.
@@ -1833,8 +1823,6 @@ pub struct NetworkService {
     /// Test hook (AM41): when to publish the oversized gossip frame.
     #[cfg(feature = "test-hooks")]
     gossip_oversize_at: Option<std::time::Instant>,
-    /// When true, skip GossipSub tx publishing/forwarding to avoid event queue flooding.
-    tx_gossip_disabled: bool,
     /// Whether validators without explicit `p2p_peer_id` bindings may fall back
     /// to deterministic PeerIds derived from their public validator index.
     allow_deterministic_peer_ids: bool,
@@ -2030,7 +2018,7 @@ impl NetworkService {
     ///
     /// Splitting the channels ensures that consensus messages (Vote, Proposal, CommitVote,
     /// PrepareQC, Decide, Timeout, NewView) are never queued behind high-volume data
-    /// events (TxForward, BlockAnnouncement, TransactionReceived).
+    /// events (TxForward, BlockAnnouncement).
     pub fn new(
         swarm: Swarm<N42Behaviour>,
     ) -> Result<
@@ -2228,19 +2216,10 @@ impl NetworkService {
         let (consensus_event_tx, consensus_event_rx) = mpsc::channel(2048);
         let (event_tx, event_rx) = mpsc::channel(8192);
 
-        // TX gossip is disabled by default (TX Forward to Leader replaces it).
-        // Set N42_ENABLE_TX_GOSSIP=1 to re-enable legacy GossipSub tx flooding.
-        let tx_gossip_disabled = std::env::var("N42_ENABLE_TX_GOSSIP").is_err();
-        if tx_gossip_disabled {
-            tracing::info!(
-                "TX gossip disabled (default): using TX Forward to Leader. Set N42_ENABLE_TX_GOSSIP=1 to re-enable."
-            );
-        }
         let topics = [
             consensus_topic(),
             block_announce_topic(),
             verification_receipts_topic(),
-            mempool_topic(),
             blob_sidecar_topic(),
         ];
         // Profile 1 (AM34 items 4-5): the G2 topics only, joined below; none
@@ -2260,13 +2239,9 @@ impl NetworkService {
                 ));
             }
         };
-        for (i, topic) in topics.iter().enumerate() {
+        for topic in &topics {
             if profile1.is_some() {
                 break;
-            }
-            // Skip mempool topic (index 3) when tx gossip is disabled
-            if tx_gossip_disabled && i == 3 {
-                continue;
             }
             swarm
                 .behaviour_mut()
@@ -2322,13 +2297,11 @@ impl NetworkService {
             consensus,
             block_announce,
             verification,
-            mempool,
             blob_sidecar,
         ] = topics;
         let consensus_topic_hash = consensus.hash();
         let block_announce_topic_hash = block_announce.hash();
         let verification_receipts_topic_hash = verification.hash();
-        let mempool_topic_hash = mempool.hash();
         let blob_sidecar_topic_hash = blob_sidecar.hash();
         let gov5_h2_topic_hash = gov5_h2_observer_topic.map(|topic| topic.hash());
         let gov5_block_topic_hash = gov5_block_observer_topic.map(|topic| topic.hash());
@@ -2411,7 +2384,6 @@ impl NetworkService {
             keep_unsent: false,
             pending_consensus_msg_sends: HashMap::new(),
             block_announce_topic_hash,
-            mempool_topic_hash,
             blob_sidecar_topic_hash,
             verification_receipts_topic_hash,
             pending_sync_channels: HashMap::new(),
@@ -2445,7 +2417,6 @@ impl NetworkService {
             gossip_stalls: StallTracker::default(),
             #[cfg(feature = "test-hooks")]
             gossip_oversize_at: None,
-            tx_gossip_disabled,
             allow_deterministic_peer_ids,
             recent_block_announcements: RecentBlockAnnouncementDedup::default(),
             my_validator_index: None,
@@ -3653,7 +3624,6 @@ impl NetworkService {
             &message.data,
             &self.consensus_topic_hash,
             &self.block_announce_topic_hash,
-            &self.mempool_topic_hash,
             &self.blob_sidecar_topic_hash,
             self.gov5_block_topic_hash.as_ref(),
             self.gov5_block_gossip_wire_cap(),
@@ -3873,10 +3843,6 @@ impl NetworkService {
                     }
                 }
             }
-            _ if *topic == self.mempool_topic_hash => NetworkEvent::TransactionReceived {
-                source,
-                data: message.data,
-            },
             _ if *topic == self.blob_sidecar_topic_hash => NetworkEvent::BlobSidecarReceived {
                 source,
                 data: message.data,
@@ -7095,11 +7061,6 @@ impl NetworkService {
             NetworkCommand::AnnounceBlock(data) => {
                 self.gossipsub_publish(block_announce_topic(), data, "block announcement");
             }
-            NetworkCommand::BroadcastTransaction(data) => {
-                if !self.tx_gossip_disabled {
-                    self.gossipsub_publish(mempool_topic(), data, "transaction");
-                }
-            }
             NetworkCommand::PublishGov5Transactions(txs) => {
                 let Some(topic) = self.gov5_tx_topic.clone() else {
                     tracing::debug!(target: "n42::interop::tx", "refusing gov5 transaction publish outside participant mode");
@@ -7397,7 +7358,7 @@ mod tests {
             consensus_topic(),
             block_announce_topic(),
             verification_receipts_topic(),
-            mempool_topic(),
+            crate::gossipsub::topics::mempool_topic(),
             blob_sidecar_topic(),
         ] {
             assert!(!subscribed(&service).contains(&native.hash()), "{native}");
@@ -9238,16 +9199,6 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_broadcast_transaction() {
-        let (handle, mut rx, _prx) = test_handle();
-        handle.broadcast_transaction(vec![0xAA, 0xBB]).unwrap();
-        match rx.try_recv().unwrap() {
-            NetworkCommand::BroadcastTransaction(data) => assert_eq!(data, vec![0xAA, 0xBB]),
-            other => panic!("expected BroadcastTransaction, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn test_handle_dial() {
         let (handle, mut rx, _prx) = test_handle();
         let addr: Multiaddr = "/ip4/127.0.0.1/udp/9400/quic-v1".parse().unwrap();
@@ -9315,7 +9266,7 @@ mod tests {
         assert!(matches!(
             NetworkHandle::send_with_backpressure(
                 &closed_tx,
-                NetworkCommand::BroadcastTransaction(vec![1]),
+                NetworkCommand::AnnounceBlock(vec![1]),
             )
             .await,
             Err(NetworkError::ChannelClosed)
@@ -9323,12 +9274,12 @@ mod tests {
 
         let (full_tx, _full_rx) = mpsc::channel(1);
         full_tx
-            .try_send(NetworkCommand::BroadcastTransaction(vec![0]))
+            .try_send(NetworkCommand::AnnounceBlock(vec![0]))
             .unwrap();
         assert!(matches!(
             NetworkHandle::send_with_backpressure(
                 &full_tx,
-                NetworkCommand::BroadcastTransaction(vec![1]),
+                NetworkCommand::AnnounceBlock(vec![1]),
             )
             .await,
             Err(NetworkError::ChannelFull)
