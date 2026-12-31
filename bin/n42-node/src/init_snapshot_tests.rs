@@ -1773,7 +1773,11 @@ impl Gov5Chain {
     /// The datadir the import wrote, opened as a node opens it: on the chain
     /// spec bound to gov5's block zero.
     fn open(&self) -> (Factory, PathBuf) {
-        let mut args = self.args(&[]);
+        self.open_with(&[])
+    }
+
+    fn open_with(&self, extra: &[&str]) -> (Factory, PathBuf) {
+        let mut args = self.args(extra);
         let file = File::open(self.path("genesis.range")).unwrap();
         let range = decode_finalized_range_stream(file, 1143, self.genesis_hash).unwrap();
         Arc::make_mut(&mut args.env.chain).genesis_header =
@@ -1887,6 +1891,71 @@ fn a_head_import_with_its_ancestors_knows_every_hash() {
     assert_eq!(start_check(&datadir).unwrap(), Some(300));
     grow(&datadir.0, 301);
     assert_eq!(start_check(&datadir).unwrap(), Some(301));
+}
+
+/// Past the first static file nothing is written between block zero and the
+/// block below the ancestors; the rest reads as before, the files grow over
+/// their ends, and the datadir opens again.
+#[test]
+fn a_head_import_starts_its_files_at_the_ancestors() {
+    let chain = Gov5Chain::new(600);
+    let config = chain.path("reth.toml");
+    let per_file: String = [
+        "headers",
+        "transactions",
+        "receipts",
+        "transaction_senders",
+        "account_change_sets",
+        "storage_change_sets",
+    ]
+    .map(|segment| format!("{segment} = 100\n"))
+    .concat();
+    std::fs::write(
+        &config,
+        format!("[static_files.blocks_per_file]\n{per_file}"),
+    )
+    .unwrap();
+    let file = chain.write_ancestors(chain.headers.iter().cloned());
+    // The second time on the same datadir: nothing to do, nothing wrong.
+    for _ in 0..2 {
+        chain
+            .init(&["--ancestor-headers", &file, "--config", &config])
+            .unwrap();
+    }
+    let datadir = chain.open_with(&["--config", &config]);
+    let files = datadir.0.static_file_provider();
+    for segment in StaticFileSegment::iter() {
+        let first = files.find_fixed_range(segment, 344);
+        assert!(files.directory().join(segment.filename(&first)).exists());
+        for block in [100, 200] {
+            let skipped = reth_static_file_types::SegmentRangeInclusive::new(block, block + 99);
+            let path = files.directory().join(segment.filename(&skipped));
+            assert!(!path.exists(), "{path:?}");
+        }
+    }
+    {
+        let provider = datadir.0.database_provider_ro().unwrap();
+        assert_eq!(provider.block_hash(0).unwrap(), Some(chain.genesis_hash));
+        assert_eq!(provider.block_hash(344).unwrap(), Some(B256::ZERO));
+        for below in [1, 99, 100, 250, 343] {
+            assert_eq!(provider.block_hash(below).unwrap(), None, "{below}");
+            assert_eq!(provider.header_by_number(below).unwrap(), None);
+        }
+        for header in &chain.headers[344..] {
+            let number = header.header.number;
+            assert_eq!(provider.block_hash(number).unwrap(), Some(header.hash()));
+            assert_eq!(
+                provider.header_by_number(number).unwrap().as_ref(),
+                Some(&header.header)
+            );
+        }
+    }
+    assert_eq!(start_check(&datadir).unwrap(), Some(600));
+    // On in the head's file, then into the next one.
+    for to in [650, 720] {
+        grow(&datadir.0, to);
+        assert_eq!(start_check(&datadir).unwrap(), Some(to));
+    }
 }
 
 /// Below block 256 the window ends at block 1; block 1 needs no ancestor.

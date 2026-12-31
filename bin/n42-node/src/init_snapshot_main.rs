@@ -53,17 +53,20 @@ use n42_node::header_window::blockhash_window;
 use n42_node::qmdb_state::{gov5_qmdb_genesis_tree, gov5_replay_execution_genesis};
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
+use reth_db::DatabaseEnv;
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
     table::{DupSort, Table},
     tables,
     transaction::{DbTx, DbTxMut},
 };
+use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_primitives_traits::SealedHeader;
 use reth_primitives_traits::{Account, Bytecode, StorageEntry};
 use reth_provider::{
-    BlockHashReader, BlockNumReader, BlockWriter, DBProvider, DatabaseProviderFactory,
-    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
+    BlockHashReader, BlockNumReader, BlockWriter, ChainSpecProvider, DBProvider,
+    DatabaseProviderFactory, ProviderFactory, RocksDBProviderFactory, StageCheckpointWriter,
+    StaticFileProviderFactory, StaticFileWriter, providers::StaticFileProviderBuilder,
 };
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
@@ -347,16 +350,17 @@ fn cp1_init(
     refuse_used_node_dir(&node_dir)?;
     let unfinished = cp1_import::Unfinished::mark(&marked)?;
     import_step("marked");
-    let Environment {
-        provider_factory, ..
-    } = args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+    let env = args
+        .env
+        .init::<N42Node>(AccessRights::RW, runtime.clone())?;
+    let last = env.provider_factory.last_block_number()?;
+    let provider_factory = start_files_at(env, pivot.0 - anchor.ancestors.len() as u64, runtime)?;
     import_step("datadir opened");
 
     // The chain: dummy headers below max(P-255, 1), the real headers
     // above, block P, and every stage checkpointed at P.
     {
         let provider_rw = provider_factory.database_provider_rw()?;
-        let last = provider_rw.last_block_number()?;
         if last != 0 {
             return Err(eyre::eyre!(
                 "the datadir is at block {last}; CP1 init needs a datadir without blocks"
@@ -549,9 +553,71 @@ fn cp1_init(
     })
 }
 
+type Factory = ProviderFactory<NodeTypesWithDBAdapter<N42Node, DatabaseEnv>>;
+
+/// Lets the static files of an empty datadir go on in the file of the block
+/// below `lowest`, the first real header, with nothing between it and block
+/// zero: no file and no placeholder. That block is the one placeholder left.
+///
+/// Reth keeps one open writer a segment, and after the genesis it stands in
+/// the first file; so the files are opened again.
+fn start_files_at(
+    env: Environment<N42Node>,
+    lowest: u64,
+    runtime: reth_tasks::Runtime,
+) -> eyre::Result<Factory> {
+    let factory = env.provider_factory;
+    let files = factory.static_file_provider();
+    let Some(first) = lowest.checked_sub(1) else {
+        return Ok(factory);
+    };
+    let first_file = |segment| files.find_fixed_range(segment, first).start() == 0;
+    let segments: Vec<_> = StaticFileSegment::iter()
+        .filter(|segment| files.get_highest_static_file_block(*segment) == Some(0))
+        .filter(|segment| !first_file(*segment))
+        .collect();
+    if segments.is_empty() {
+        return Ok(factory);
+    }
+    drop(files);
+    let (chain, rocksdb) = (factory.chain_spec(), factory.rocksdb_provider());
+    let db = factory.db_ref().clone();
+    drop(factory);
+    let config = &env.config;
+    let files = StaticFileProviderBuilder::read_write(env.data_dir.static_files())
+        .with_blocks_per_file_for_segments(
+            &config
+                .static_files
+                .blocks_per_file_with_pruning(config.prune.segments.receipts),
+        )
+        .build::<n42_tx_types::N42Primitives>()?;
+    for segment in segments {
+        let mut writer = files.get_writer(first, segment)?;
+        if segment.is_headers() {
+            let placeholder = alloy_consensus::Header {
+                number: first,
+                ..Default::default()
+            };
+            writer.user_header_mut().set_block_range(first, first);
+            writer.append_header_direct(&placeholder, U256::ZERO, &B256::ZERO)?;
+        } else {
+            writer.initialize_pruned_anchor(first)?;
+        }
+    }
+    files.commit()?;
+    Ok(ProviderFactory::new(
+        db,
+        chain,
+        files,
+        rocksdb,
+        Default::default(),
+        runtime,
+    )?)
+}
+
 /// Writes the chain of an empty datadir up to `head`: placeholder headers with
-/// the hash zero from block 1, the real `ancestors` (ascending, ending at the
-/// head's parent; may be empty) with their hashes, the head as an empty block,
+/// the hash zero from where the files end, the real `ancestors` (ascending,
+/// ending at the head's parent; may be empty) with their hashes, the head as an empty block,
 /// and every stage checkpointed there. The caller commits.
 ///
 /// The ancestors are found by hash too; the placeholders stay unindexed.
@@ -578,13 +644,13 @@ where
             continue;
         }
         let mut writer = sf.latest_writer(segment)?;
-        for block in 1..number {
+        for block in writer.next_block_number()..number {
             writer.increment_block(block)?;
         }
     }
     {
         let mut writer = sf.latest_writer(StaticFileSegment::Headers)?;
-        for number in 1..lowest {
+        for number in writer.next_block_number()..lowest {
             writer.append_header(
                 &alloy_consensus::Header {
                     number,
@@ -1135,13 +1201,14 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         remember_gov5_native_header(&ancestor.raw);
     }
 
-    let Environment {
-        provider_factory, ..
-    } = args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+    let env = args
+        .env
+        .init::<N42Node>(AccessRights::RW, runtime.clone())?;
+    let last = env.provider_factory.last_block_number()?;
+    let provider_factory = start_files_at(env, number - ancestors.len() as u64, runtime)?;
 
     {
         let provider_rw = provider_factory.database_provider_rw()?;
-        let last = provider_rw.last_block_number()?;
         if last == 0 && number > 0 {
             // No body indices for the ancestors: their bodies are unknown, so
             // nothing may read them as (empty) blocks.
