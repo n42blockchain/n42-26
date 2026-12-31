@@ -19,6 +19,6 @@ the answer.
 
 **Tests.** `new_heads_do_not_wait_for_the_next_commit`, `new_heads_started_before_the_forkchoice_update_get_that_block`,
 `a_published_head_below_latest_is_not_waited_for`, `between_a_commit_and_its_forkchoice_update_latest_is_the_block_before`. Also the empty lists of a LOG0 and of a
-receipt without logs in `eth_getBlockReceipts` and in a `logs` subscription: they stay `[]`.they stay `[]`.
+receipt without logs in `eth_getBlockReceipts` and in a `logs` subscription: they stay `[]`.
 
 **Limit.** The numbers are those of a mock chain in the test; the fault was seen on 1210, the change has not run on a fleet.

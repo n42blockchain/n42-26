@@ -59,8 +59,8 @@ struct Entry {
     until: Until,
     topic: gossipsub::IdentTopic,
     data: Vec<u8>,
-    /// Set on one of the two copies (one per gossip topic) of a message: the
-    /// bytes of the direct stream.
+    /// The bytes for the direct stream, on the copy for the chain's own topic. A
+    /// Decide's second copy, for the older topic, carries none.
     direct: Option<Vec<u8>>,
     since: Instant,
     pause: Duration,

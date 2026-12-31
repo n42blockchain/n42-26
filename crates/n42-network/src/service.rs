@@ -6669,10 +6669,10 @@ impl NetworkService {
                     tracing::warn!(target: "n42::interop::h2v4", "refusing H2-v4 publish outside participant mode");
                     return;
                 }
-                // Publish both migration transports and also fan out the
+                // Publish on the chain's own topic and also fan out the
                 // canonical payload over Gov5's reliable Rotor/direct stream.
                 // Direct delivery is required for leader/vote latency even
-                // while either GossipSub mesh is still converging.
+                // while the GossipSub mesh is still converging.
                 let use_time = (
                     crate::gossipsub::profile1::h2_message_view(&envelope.message),
                     unsent::Until::of(&envelope.message),
