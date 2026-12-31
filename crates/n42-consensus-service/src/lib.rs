@@ -36,6 +36,7 @@ pub mod replay_import;
 pub mod sinks;
 pub mod validator_peers;
 pub mod view_entry;
+mod whole_bytes;
 
 pub use observer::ObserverOrchestrator;
 pub use orchestrator::ConsensusService;
