@@ -2,6 +2,16 @@
 
 This page is the stable index for high-throughput records. It separates production-like Ethereum transaction runs from benchmark-only upper-bound experiments so future readers do not compare incompatible numbers.
 
+## Extreme-TPS Route (one execution node, Ed25519 0x50 transactions)
+
+Seven validators of one client on one machine share one execution node (E = 1). These figures do not compare with
+the tables below. In U1-H the voters hold the header only, no bodies, and availability is not checked.
+
+| Record | TPS | Shape | Source | Notes |
+| --- | ---: | --- | --- | --- |
+| U1-H, 2026-12-31 | **2,375,163** | 3 legs of 300,000,000 tx | `docs/devlog-336-u1h-root-earlier-20261231.md` | Official. Median of 2,342,737 / 2,375,163 / 2,437,224; the median leg replayed serially with 0 mismatches. |
+| U1-H, 2026-12-29 | 2,229,926 | 3 legs of 300,000,000 tx | `/data/n42-build/perf/n42-26/U1-SPLIT-26-20261229.md` | The official figure before it; median of three, replayed with 0 mismatches. |
+
 ## Production-Like / Ethereum Transaction Path
 
 These runs go through the normal transaction path and are the right references for general chain throughput discussions.
