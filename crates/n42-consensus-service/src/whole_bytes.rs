@@ -1,6 +1,9 @@
 //! `#[serde(with = "...")]` for large `Vec<u8>` fields: written and read in one
 //! piece. serde takes a plain `Vec<u8>` byte by byte. bincode's bytes are the
 //! same either way: the length as `u64`, then the bytes.
+//!
+//! Decode these types from a slice only, never with `deserialize_from`: a slice
+//! refuses a false length before any room is taken for it.
 
 use alloy_primitives::Bytes;
 use serde::{Deserialize, Deserializer, Serializer};
