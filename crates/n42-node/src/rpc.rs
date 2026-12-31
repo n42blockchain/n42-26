@@ -14,7 +14,6 @@ use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
 use n42_jmt::PersistentTwig;
 use n42_primitives::{BlsPublicKey, BlsSignature};
-use n42_zkproof::ProofScheduler;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
@@ -146,34 +145,6 @@ pub struct TwigProofResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ZkProofResponse {
-    pub block_number: u64,
-    pub block_hash: String,
-    pub proof_type: String,
-    pub prover_backend: String,
-    pub proof_size: usize,
-    pub generation_ms: u64,
-    pub verified: bool,
-    pub proof_hex: String,
-    pub public_values_hex: String,
-    pub created_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ZkStatusResponse {
-    pub enabled: bool,
-    pub backend: String,
-    pub proof_interval: u64,
-    pub proofs_stored: usize,
-    pub latest_proof_block: Option<u64>,
-    pub total_generated: u64,
-    pub total_failed: u64,
-    pub in_progress: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct QmdbArchiveStateResponse {
     pub block_hash: String,
     pub root: String,
@@ -290,26 +261,6 @@ pub trait N42Api {
         key: B256,
     ) -> RpcResult<QmdbArchiveProofResponse>;
 
-    /// Returns the ZK proof for a given block number.
-    #[method(name = "zkProof")]
-    async fn zk_proof(&self, block_number: u64) -> RpcResult<ZkProofResponse>;
-
-    /// Returns the ZK proof for a given block hash.
-    #[method(name = "zkProofByHash")]
-    async fn zk_proof_by_hash(&self, block_hash: B256) -> RpcResult<ZkProofResponse>;
-
-    /// Returns the latest generated ZK proof.
-    #[method(name = "zkLatest")]
-    async fn zk_latest(&self) -> RpcResult<ZkProofResponse>;
-
-    /// Verifies the ZK proof for a given block number.
-    #[method(name = "zkVerify")]
-    async fn zk_verify(&self, block_number: u64) -> RpcResult<bool>;
-
-    /// Returns ZK proof subsystem status and statistics.
-    #[method(name = "zkStatus")]
-    async fn zk_status(&self) -> RpcResult<ZkStatusResponse>;
-
     /// Proposes adding a new validator. Activates at next CommitQC (commit-then-activate).
     /// Requires a valid admin token as the first parameter.
     #[method(name = "proposeAddValidator")]
@@ -335,7 +286,6 @@ pub struct N42RpcServer {
     consensus_state: Arc<SharedConsensusState>,
     staking_manager: Option<Arc<Mutex<StakingManager>>>,
     twig: Option<Arc<Mutex<PersistentTwig>>>,
-    zk_scheduler: Option<Arc<ProofScheduler>>,
     qmdb_archive: Option<(u64, Arc<Gov5QmdbStateRootStore>)>,
     admin_token: Option<String>,
 }
@@ -347,7 +297,6 @@ impl N42RpcServer {
             consensus_state,
             staking_manager: None,
             twig: None,
-            zk_scheduler: None,
             qmdb_archive: None,
             admin_token: None,
         }
@@ -365,11 +314,6 @@ impl N42RpcServer {
 
     pub fn with_twig(mut self, twig: Arc<Mutex<PersistentTwig>>) -> Self {
         self.twig = Some(twig);
-        self
-    }
-
-    pub fn with_zk_scheduler(mut self, scheduler: Arc<ProofScheduler>) -> Self {
-        self.zk_scheduler = Some(scheduler);
         self
     }
 
@@ -946,118 +890,6 @@ impl N42ApiServer for N42RpcServer {
         })
     }
 
-    async fn zk_proof(&self, block_number: u64) -> RpcResult<ZkProofResponse> {
-        let scheduler = self.zk_scheduler.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "ZK proof not enabled on this node", None::<()>)
-        })?;
-        let result = scheduler
-            .proof_store()
-            .get_by_block(block_number)
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    -32001,
-                    format!("no ZK proof found for block {block_number}"),
-                    None::<()>,
-                )
-            })?;
-        Ok(proof_result_to_response(&result))
-    }
-
-    async fn zk_proof_by_hash(&self, block_hash: B256) -> RpcResult<ZkProofResponse> {
-        let scheduler = self.zk_scheduler.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "ZK proof not enabled on this node", None::<()>)
-        })?;
-        let result = scheduler
-            .proof_store()
-            .get_by_hash(&block_hash)
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    -32001,
-                    format!("no ZK proof found for block hash {block_hash:?}"),
-                    None::<()>,
-                )
-            })?;
-        Ok(proof_result_to_response(&result))
-    }
-
-    async fn zk_latest(&self) -> RpcResult<ZkProofResponse> {
-        let scheduler = self.zk_scheduler.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "ZK proof not enabled on this node", None::<()>)
-        })?;
-        let result = scheduler.proof_store().latest().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "no ZK proofs generated yet", None::<()>)
-        })?;
-        Ok(proof_result_to_response(&result))
-    }
-
-    async fn zk_verify(&self, block_number: u64) -> RpcResult<bool> {
-        let scheduler = self.zk_scheduler.as_ref().ok_or_else(|| {
-            ErrorObjectOwned::owned(-32001, "ZK proof not enabled on this node", None::<()>)
-        })?;
-        let result = scheduler
-            .proof_store()
-            .get_by_block(block_number)
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    -32001,
-                    format!("no ZK proof found for block {block_number}"),
-                    None::<()>,
-                )
-            })?;
-        // Re-verify using the prover instance. Use spawn_blocking to avoid
-        // blocking the tokio thread (SP1 verification involves crypto work).
-        let prover = scheduler.prover().clone();
-        let verify_result = tokio::task::spawn_blocking(move || prover.verify(&result))
-            .await
-            .map_err(|e| {
-                ErrorObjectOwned::owned(
-                    -32603,
-                    format!("verification task failed: {e}"),
-                    None::<()>,
-                )
-            })?;
-        match verify_result {
-            Ok(valid) => Ok(valid),
-            Err(e) => {
-                warn!(target: "n42::zk::rpc", block_number, error = %e, "ZK proof re-verification error");
-                Err(ErrorObjectOwned::owned(
-                    -32603,
-                    format!("verification error: {e}"),
-                    None::<()>,
-                ))
-            }
-        }
-    }
-
-    async fn zk_status(&self) -> RpcResult<ZkStatusResponse> {
-        match &self.zk_scheduler {
-            Some(scheduler) => {
-                let latest_block = scheduler.proof_store().latest().map(|p| p.block_number);
-                let stats = scheduler.proof_store().stats();
-                Ok(ZkStatusResponse {
-                    enabled: true,
-                    backend: scheduler.backend_name().to_string(),
-                    proof_interval: scheduler.proof_interval(),
-                    proofs_stored: scheduler.proof_store().len(),
-                    latest_proof_block: latest_block,
-                    total_generated: stats.generated,
-                    total_failed: stats.failed,
-                    in_progress: scheduler.in_progress_count(),
-                })
-            }
-            None => Ok(ZkStatusResponse {
-                enabled: false,
-                backend: String::new(),
-                proof_interval: 0,
-                proofs_stored: 0,
-                latest_proof_block: None,
-                total_generated: 0,
-                total_failed: 0,
-                in_progress: 0,
-            }),
-        }
-    }
-
     async fn propose_add_validator(
         &self,
         admin_token: String,
@@ -1119,21 +951,6 @@ impl N42ApiServer for N42RpcServer {
             .map_err(|_| ErrorObjectOwned::owned(-32603, "consensus loop dropped reply", None::<()>))?
             .map(|()| "validator remove queued; will be included in Proposal when this node is leader, stages at CommitQC, activates at epoch boundary".to_string())
             .map_err(|e| ErrorObjectOwned::owned(-32003, e, None::<()>))
-    }
-}
-
-fn proof_result_to_response(result: &n42_zkproof::ZkProofResult) -> ZkProofResponse {
-    ZkProofResponse {
-        block_number: result.block_number,
-        block_hash: format!("{:?}", result.block_hash),
-        proof_type: format!("{}", result.proof_type),
-        prover_backend: result.prover_backend.clone(),
-        proof_size: result.proof_bytes.len(),
-        generation_ms: result.generation_ms,
-        verified: result.verified,
-        proof_hex: hex::encode(&result.proof_bytes),
-        public_values_hex: hex::encode(&result.public_values),
-        created_at: result.created_at,
     }
 }
 

@@ -33,7 +33,6 @@ This subsystem provides the shared coordination state and public control surface
 - equivocation log
 - authorized verifier set
 - Twig root metadata
-- ZK latest proof metadata
 
 ### Flow
 
@@ -57,7 +56,6 @@ flowchart LR
 - equivocation evidence
 - staking status/info
 - Twig root/proof/version
-- ZK proof lookup and verification
 
 ### Security-sensitive method
 

@@ -11,7 +11,6 @@ N42 is a high-performance blockchain node that combines:
 - a libp2p-based validator network
 - a QUIC-based mobile verifier side channel
 - a default QMDB-style binary twig state-proof backend
-- optional asynchronous ZK proof generation
 
 The system is intentionally split into an on-critical-path validator plane and an off-critical-path verification plane.
 
@@ -29,7 +28,6 @@ flowchart LR
     BOOT --> MBR["MobileVerificationBridge"]
     BOOT --> RPC["JSON-RPC server"]
     BOOT -->|"default: N42_TWIG"| TREE["QMDB-style ShardedTwig"]
-    BOOT -->|"N42_ZK_PROOF=1"| ZK["ProofScheduler"]
     BOOT --> REWARD["MobileRewardManager"]
     BOOT --> STAKE["StakingManager"]
     BOOT --> ADMIN["Admin Channel (mpsc)"]
@@ -38,7 +36,6 @@ flowchart LR
     ORCH --> NET
     ORCH --> RETH
     ORCH -->|"execution-validated StateDiff"| TREE
-    ORCH --> ZK
     ORCH --> MBR
     ORCH --> STAKE
     RPC --> ADMIN
@@ -110,14 +107,12 @@ Primary code:
 Purpose:
 
 - maintain the QMDB-style binary twig root and proofs
-- generate and store asynchronous ZK proofs
 - expose proof queries via RPC
 
 Primary code:
 
 - [`crates/n42-twig-core/src/`](../crates/n42-twig-core/src)
 - [`crates/n42-jmt/src/twig.rs`](../crates/n42-jmt/src/twig.rs)
-- [`crates/n42-zkproof/src/`](../crates/n42-zkproof/src)
 
 > **当前状态树选择**：`N42_TWIG` 未设置时默认启用 QMDB 风格的 16-shard
 > binary twig，`N42_TWIG=0` 关闭。PR #22 之后，tree
@@ -155,7 +150,6 @@ flowchart TD
         G["RPC server"]
         H["reth engine API"]
         I["QMDB-style ShardedTwig"]
-        J["ZK scheduler"]
         K["Reward manager"]
         L["StakingManager"]
         M["Admin channel"]
@@ -171,7 +165,6 @@ flowchart TD
     C --> D
     C --> H
     C --> I
-    C --> J
     C --> L
     E --> F
     F --> K
@@ -197,7 +190,6 @@ flowchart TD
 - mobile receipt aggregation
 - mobile rewards
 - QMDB binary twig background updates
-- ZK proof generation
 - many observability and persistence tasks
 
 This split matters operationally: a failure in mobile verification should not prevent consensus progress unless the implementation incorrectly couples the two.
@@ -215,7 +207,6 @@ Each module's end-to-end integration status: constructed in `main.rs` → events
 | MobileRewardManager | ✅ Wired | always | `main.rs:863` → `execution_bridge:232` → EIP-4895 withdrawals |
 | StakingManager | ✅ Wired | always | `main.rs:528` → block scan + reward address resolve |
 | Crash Recovery | ✅ Wired | always | `main.rs:440` → `ConsensusEngine::with_recovered_state` |
-| ZK ProofScheduler | ✅ Wired | `N42_ZK_PROOF=1` | `main.rs:535` → `consensus_loop:413` → `on_block_committed` |
 | Validator Reconfig RPC | ✅ Wired | always | `main.rs:515` → admin channel → orchestrator select! |
 | QMDB binary twig (`ShardedTwig`) | ✅ Wired | default (`N42_TWIG` unset/on) | `main.rs` → `with_twig()` → execution-validated, ordered `apply_diff` worker |
 
@@ -256,7 +247,6 @@ Acts as the main cross-subsystem read/write bridge:
 - authorized mobile verifiers
 - equivocation log
 - QMDB twig root/version metadata
-- ZK latest-proof metadata
 - committed-block broadcast channel
 - admin command channel (validator reconfig)
 

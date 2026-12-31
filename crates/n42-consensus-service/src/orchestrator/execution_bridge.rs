@@ -885,7 +885,7 @@ impl ConsensusService {
         let current_view = build_context.view;
         let blob_store = self.blob_store.clone();
         let eager_import_done_tx = self.eager_import_done_tx.clone();
-        // The diff feeds only the JMT/Twig sidecars; without one, decoding the
+        // The diff feeds only the Twig sidecar; without it, decoding the
         // execution output a second time is wasted work on every block.
         let state_diff_ready_tx =
             self.twig.is_some().then(|| self.state_diff_ready_tx.clone());

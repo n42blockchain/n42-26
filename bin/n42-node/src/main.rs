@@ -66,7 +66,6 @@ use n42_primitives::BlsSecretKey;
 use n42_twig_core::qmdb_compat::{
     QmdbPortableSnapshot, QmdbPortableVerification, verify_portable_stream,
 };
-use n42_zkproof::{MockProver, ProofScheduler, ProofStore};
 use reth_chainspec::{
     ChainSpec, ChainSpecProvider, EthereumHardfork, EthereumHardforks, ForkCondition,
 };
@@ -3850,64 +3849,8 @@ fn main() {
             None
         };
 
-        // ZK proof sidecar: create scheduler if N42_ZK_PROOF=1.
-        // N42_ZK_BACKEND: "mock" (default) or "sp1" (requires sp1 feature + guest ELF)
-        // N42_ZK_MODE: "mock" (default), "cpu" (real proof, slow)
-        let zk_scheduler = if env_bool("N42_ZK_PROOF") {
-            let interval: u64 = env_parse("N42_ZK_INTERVAL").unwrap_or(300);
-            let backend = std::env::var("N42_ZK_BACKEND").unwrap_or_else(|_| "mock".to_string());
-            let prover: Arc<dyn n42_zkproof::ZkProver> = match backend.as_str() {
-                #[cfg(feature = "sp1")]
-                "sp1" => {
-                    let mode_str = std::env::var("N42_ZK_MODE").unwrap_or_else(|_| "mock".to_string());
-                    let mode = n42_zkproof::Sp1Mode::from_str_lossy(&mode_str);
-                    match n42_zkproof::Sp1Prover::from_env(mode) {
-                        Ok(p) => {
-                            info!(target: "n42::cli", ?mode, "SP1 prover backend loaded");
-                            Arc::new(p)
-                        }
-                        Err(e) => {
-                            warn!(target: "n42::cli", error=%e, "SP1 prover init failed, falling back to mock");
-                            Arc::new(MockProver::new())
-                        }
-                    }
-                }
-                #[cfg(not(feature = "sp1"))]
-                "sp1" => {
-                    warn!(
-                        target: "n42::cli",
-                        "N42_ZK_BACKEND=sp1 but binary was built without --features sp1, falling back to mock"
-                    );
-                    Arc::new(MockProver::new())
-                }
-                "mock" => Arc::new(MockProver::new()),
-                other => {
-                    warn!(
-                        target: "n42::cli",
-                        backend = other,
-                        "unknown ZK backend, falling back to mock"
-                    );
-                    Arc::new(MockProver::new())
-                }
-            };
-            let backend_name = prover.name().to_string();
-            let store = Arc::new(ProofStore::new(1000));
-            let zk_state = consensus_state.clone();
-            let callback: n42_zkproof::ProofCallback = Arc::new(move |block_number, block_hash| {
-                zk_state.update_zk_proof(block_number, block_hash);
-            });
-            let scheduler = Arc::new(
-                ProofScheduler::new(prover, interval, store).with_callback(callback),
-            );
-            info!(target: "n42::cli", interval, backend = %backend_name, "ZK proof sidecar enabled");
-            Some(scheduler)
-        } else {
-            None
-        };
-
         let rpc_consensus_state = consensus_state.clone();
         let rpc_staking_manager = staking_manager.clone();
-        let rpc_zk_scheduler = zk_scheduler.clone();
         let rpc_twig = twig.clone();
         let rpc_qmdb_archive = qmdb_archive;
         let rpc_admin_token = std::env::var("N42_ADMIN_TOKEN").ok();
@@ -3979,9 +3922,6 @@ fn main() {
                 let mut rpc_server = N42RpcServer::new(rpc_consensus_state)
                     .with_validator_public_key(rpc_validator_public_key)
                     .with_staking_manager(rpc_staking_manager);
-                if let Some(scheduler) = rpc_zk_scheduler {
-                    rpc_server = rpc_server.with_zk_scheduler(scheduler);
-                }
                 if let Some(ref twig) = rpc_twig {
                     rpc_server = rpc_server.with_twig(Arc::clone(twig));
                 }
@@ -6308,11 +6248,6 @@ fn main() {
                             Arc::clone(&twig_sidecar_healthy),
                             probe_config,
                         ),
-                    ));
-                }
-                if let Some(scheduler) = zk_scheduler {
-                    orchestrator = orchestrator.with_zk_scheduler(std::sync::Arc::new(
-                        n42_node::sinks::SchedulerZkSink(scheduler),
                     ));
                 }
                 if let Some(rx) = admin_rx.lock().unwrap_or_else(|e| e.into_inner()).take() {

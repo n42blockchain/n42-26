@@ -26,7 +26,7 @@ use crate::epoch_schedule::EpochSchedule;
 use crate::exec_cache::ExecutionOutputCache;
 use crate::net_port::ConsensusNetwork;
 use crate::range_catchup::FAULT_WINDOW;
-use crate::sinks::{StakingSink, StateSink, WithdrawalSource, ZkSink};
+use crate::sinks::{StakingSink, StateSink, WithdrawalSource};
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, ForkchoiceState, PayloadStatusEnum};
 use metrics::{counter, gauge, histogram};
@@ -1887,9 +1887,6 @@ pub struct ConsensusService {
     /// Twig state tree for append-only state commitments, behind the
     /// [`StateSink`] port. Updated asynchronously after each committed block.
     twig: Option<Arc<dyn StateSink>>,
-    /// ZK proof scheduler behind the [`ZkSink`] port: generates ZK proofs
-    /// asynchronously as a sidecar. Enabled by `N42_ZK_PROOF=1`.
-    zk_scheduler: Option<Arc<dyn ZkSink>>,
     /// Whether deterministic validator PeerIds may be derived when no explicit
     /// `p2p_peer_id` bindings are configured.
     allow_deterministic_validator_peers: bool,
@@ -1899,7 +1896,7 @@ pub struct ConsensusService {
     /// Admin command receiver for RPC-originated validator reconfig requests.
     admin_rx: Option<mpsc::Receiver<crate::consensus_state::AdminCommand>>,
     /// MDBX-backed store for per-block consensus evidence (QC + mobile attestation).
-    /// Shares the JMT MDBX environment. Written after each committed block.
+    /// Written after each committed block.
     evidence_store: Option<Arc<n42_jmt::EvidenceStore>>,
     /// Per-peer rate limiter for messages that would otherwise force the engine
     /// into the BLS-heavy QC view-jump path. See `view_jump_throttle.rs`.
@@ -4921,7 +4918,6 @@ impl ConsensusService {
             async_finalize_fcu: Self::async_finalize_fcu_enabled(),
             defer_state_root: false,
             twig: None,
-            zk_scheduler: None,
             allow_deterministic_validator_peers: true,
             unbound_validator_peers: false,
             admin_rx: None,
@@ -5244,7 +5240,6 @@ impl ConsensusService {
             async_finalize_fcu,
             defer_state_root: false,
             twig: None,
-            zk_scheduler: None,
             allow_deterministic_validator_peers: true,
             unbound_validator_peers: false,
             admin_rx: None,
@@ -6218,16 +6213,6 @@ impl ConsensusService {
 
     pub fn with_twig(mut self, twig: Arc<dyn StateSink>) -> Self {
         self.twig = Some(twig);
-        self
-    }
-
-    /// Attaches a ZK proof scheduler for asynchronous proof generation.
-    ///
-    /// When set, the orchestrator triggers ZK proof generation after each
-    /// committed block (at the configured interval). Proofs are generated
-    /// in `spawn_blocking` and never block the consensus path.
-    pub fn with_zk_scheduler(mut self, sink: Arc<dyn ZkSink>) -> Self {
-        self.zk_scheduler = Some(sink);
         self
     }
 
@@ -8776,7 +8761,6 @@ mod tests {
                 .push(txs);
             Ok(())
         }
-
 
         fn request_sync(
             &self,

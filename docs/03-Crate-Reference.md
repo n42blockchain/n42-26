@@ -13,9 +13,8 @@
 | `n42-network` | validator and mobile network plumbing | `NetworkService`, `StarHub`, `ShardedStarHub` | primitives, libp2p, quinn | ✅ Active |
 | `n42-mobile` | phone-side protocol and verification | packets, receipts, attestation builder | primitives | ✅ Active |
 | `n42-mobile-ffi` | mobile SDK bindings | C/JNI exported functions | mobile, chainspec | ✅ Active |
-| `n42-node` | orchestration and product assembly | `ConsensusOrchestrator`, RPC, persistence | consensus, network, mobile, Twig, ZK | ✅ Active |
+| `n42-node` | orchestration and product assembly | `ConsensusOrchestrator`, RPC, persistence | consensus, network, mobile, Twig | ✅ Active |
 | `n42-jmt` | Twig state tree, evidence store | `PersistentTwig`, `EvidenceStore` | n42-twig-core, blake3, libmdbx | ✅ Active |
-| `n42-zkproof` | proof scheduling and storage | `ProofScheduler`, `ProofStore` | SP1/mock backend | ✅ Active (conditional) |
 
 ## Module hotspots by crate
 
@@ -53,13 +52,6 @@
 - persistence: `persistent.rs`, `snapshot.rs`
 - evidence of committed blocks: `evidence_store.rs`
 
-### `n42-zkproof`
-
-- scheduler: `scheduler.rs`
-- proving backend: `prover.rs`, `sp1_prover.rs`
-- persistence: `store.rs`
-- error boundary: `error.rs`
-
 ## Entry binaries
 
 | Binary | Operational role |
@@ -72,7 +64,7 @@
 
 | State surface | Producers | Consumers |
 |---|---|---|
-| `SharedConsensusState` | orchestrator, mobile bridge, Twig, ZK | RPC, bridge, startup/recovery |
+| `SharedConsensusState` | orchestrator, mobile bridge, Twig | RPC, bridge, startup/recovery |
 | `ConsensusSnapshot` | orchestrator persistence | startup bootstrap |
 | `AttestationStore` | mobile bridge | reward manager, later queries |
 | `VerificationTask` | committed-block notifier | RPC subscription, mobile bridge |

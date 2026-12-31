@@ -858,7 +858,7 @@ impl ConsensusService {
 
         // State-tree sidecars: STAGE the diff now (the broadcast data is at hand),
         // apply it only once reth confirms the block executable. Applying at
-        // commit time advanced the JMT/Twig trees on blocks reth could later
+        // commit time advanced the Twig tree on blocks reth could later
         // reject - the same three-state divergence class the Go stack hit live
         // (sidecar state walking away from the authoritative state). The apply
         // now hangs off advance_execution_validated_head, the single point every
@@ -902,7 +902,7 @@ impl ConsensusService {
                         target: "n42::twig",
                         view = lineage_view,
                         %lineage_hash,
-                        "committed sidecar diff still computing; pausing QMDB/SBMT updates at this view"
+                        "committed sidecar diff still computing; pausing Twig updates at this view"
                     );
                     counter!("n42_sidecar_diff_deferred_total").increment(1);
                 }
@@ -915,35 +915,6 @@ impl ConsensusService {
             }
         }
         let sidecar_done_at = Instant::now();
-
-        // ZK proof sidecar: schedule proof generation (async, non-blocking).
-        // Uses committed_block_count (monotonically increasing) for interval check,
-        // not view (which can skip on timeouts).
-        if let Some(ref scheduler) = self.zk_scheduler
-            && let Some(data) = self.pending_block_data.get(&block_hash)
-        {
-            let block_count = self.committed_block_count;
-            // Extract decompressed CompactBlockExecution JSON from the raw
-            // BlockDataBroadcast. This is the same decompress path used by
-            // JMT and staking scan.
-            let bundle_json = match Self::extract_bundle_state_json(block_hash, data) {
-                Some(json) => json,
-                None => {
-                    warn!(target: "n42::zk", block_count, "ZK input: failed to extract bundle_state_json, using empty (proof will be incomplete)");
-                    Vec::new()
-                }
-            };
-            let input = n42_zkproof::BlockExecutionInput {
-                block_hash,
-                block_number: block_count,
-                parent_hash: self.head_block_hash,
-                header_rlp: Vec::new(),
-                transactions_rlp: Vec::new(),
-                bundle_state_json: bundle_json,
-                parent_state_root: B256::ZERO,
-            };
-            scheduler.on_block_committed(block_count, input);
-        }
 
         // Scan committed block for staking/unstaking transactions.
         if self.staking_sink.is_some() {
@@ -2928,37 +2899,6 @@ impl ConsensusService {
         Some(diff)
     }
 
-    /// Extract decompressed CompactBlockExecution JSON bytes from raw BlockDataBroadcast.
-    /// Returns `None` if the data is missing, malformed, or has no execution output.
-    fn extract_bundle_state_json(block_hash: B256, data: &[u8]) -> Option<Vec<u8>> {
-        let broadcast = Self::decode_block_data_broadcast(block_hash, data, "bundle_state_json")?;
-        let exec_bytes = match broadcast.execution_output.as_ref() {
-            Some(exec_bytes) => exec_bytes,
-            None => {
-                debug!(
-                    target: "n42::cl::consensus_loop",
-                    %block_hash,
-                    "block data broadcast missing execution output for bundle JSON extraction"
-                );
-                return None;
-            }
-        };
-        match super::zstd_decompress_pooled(
-            exec_bytes,
-            super::MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE,
-        ) {
-            Ok(bundle_json) => Some(bundle_json),
-            Err(error) => {
-                warn!(
-                    target: "n42::cl::consensus_loop",
-                    %block_hash,
-                    error = %error,
-                    "failed to decompress execution output for bundle JSON extraction"
-                );
-                None
-            }
-        }
-    }
 }
 
 /// Whether a refused finalize of the committed block at `view` only means a

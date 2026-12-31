@@ -78,5 +78,4 @@ const result = await provider.call({
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `N42_ZK_PROOF` | `0` | Enable ZK proof generation |
 | `N42_PARALLEL_EVM` | `0` | Enable Block-STM parallel execution |

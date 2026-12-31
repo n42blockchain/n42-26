@@ -18,7 +18,6 @@ n42-mobile.workspace = true
 n42-network.workspace = true
 n42-jmt.workspace = true
 n42-twig-core.workspace = true
-n42-zkproof.workspace = true
 
 reth-chainspec.workspace = true
 reth-consensus.workspace = true

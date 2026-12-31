@@ -1,4 +1,4 @@
-# Module Deep Dive: Execution, Twig, and ZK
+# Module Deep Dive: Execution and Twig
 
 ## Scope
 
@@ -6,7 +6,6 @@ This document groups the data-plane libraries:
 
 - `n42-execution`
 - `n42-jmt`
-- `n42-zkproof`
 
 These modules are tightly related even though they are in separate crates.
 
@@ -18,7 +17,6 @@ flowchart LR
     B --> C["state diff + witness"]
     C --> D["mobile packet path"]
     C --> E["Twig apply_diff"]
-    C --> F["ZK proof scheduling"]
 ```
 
 ## `n42-execution`
@@ -58,22 +56,6 @@ Primary runtime relationship:
 - background task applies diffs to `PersistentTwig`
 - latest root/version is exposed through RPC
 
-## `n42-zkproof`
-
-Purpose:
-
-- abstract proof generation backend
-- schedule proofs asynchronously
-- store proof artifacts and metadata
-- expose verification information through RPC
-
-Key modules:
-
-- `scheduler.rs`
-- `prover.rs`
-- `sp1_prover.rs`
-- `store.rs`
-
 ## Cross-subsystem data flow
 
 ```mermaid
@@ -82,15 +64,10 @@ flowchart TD
     B --> C["State diff"]
     C --> D["Twig update"]
     C --> E["Mobile witness/packet path"]
-    C --> F["ZK proof input"]
     D --> G["RPC twigRoot / twigProof"]
-    F --> H["ProofStore"]
-    H --> I["RPC zk* methods"]
 ```
 
 ## Risks to track
 
 - divergence between execution result and witness generation
 - background Twig lag versus latest committed head
-- proof scheduler backlog or store corruption
-- parallel EVM fallback behavior hiding determinism bugs

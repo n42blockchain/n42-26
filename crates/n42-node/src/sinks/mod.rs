@@ -1,7 +1,7 @@
-//! Node-side sink adapters. The `StateSink`/`ZkSink`/`StakingSink`/
+//! Node-side sink adapters. The `StateSink`/`StakingSink`/
 //! `WithdrawalSource` port traits live in `n42-consensus-service`; this module
-//! provides the in-process adapters over the node's state trees, ZK scheduler,
-//! and staking/reward managers (Caplin stage 3 / 6).
+//! provides the in-process adapters over the node's state tree and
+//! staking/reward managers (Caplin stage 3 / 6).
 
 use crate::mobile_reward::MobileRewardManager;
 use crate::staking::StakingManager;
@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub use n42_consensus_service::sinks::{StakingSink, StateSink, WithdrawalSource, ZkSink};
+pub use n42_consensus_service::sinks::{StakingSink, StateSink, WithdrawalSource};
 
 /// Native Gov5 credits, replacing N42's unrelated mobile/staking withdrawals.
 /// Precomputed from the genesis, so malformed amounts fail at startup.
@@ -485,15 +485,6 @@ impl StateSink for TwigStateSink {
             metrics::gauge!("n42_twig_sidecar_healthy").set(1.0);
         }
         Ok((version, root))
-    }
-}
-
-/// Adapter over the ZK proof scheduler.
-pub struct SchedulerZkSink(pub Arc<n42_zkproof::ProofScheduler>);
-
-impl ZkSink for SchedulerZkSink {
-    fn on_block_committed(&self, block_number: u64, input: n42_zkproof::BlockExecutionInput) {
-        self.0.on_block_committed(block_number, input);
     }
 }
 

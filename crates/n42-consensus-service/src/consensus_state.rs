@@ -305,8 +305,6 @@ pub struct SharedConsensusState {
     /// Latest twig root and version.
     /// Updated asynchronously after each committed block's state diff is applied.
     pub(crate) twig_root: ArcSwap<Option<(u64, B256)>>,
-    /// Latest ZK proof block number and hash (updated by ProofScheduler).
-    pub(crate) zk_latest_proof: ArcSwap<Option<(u64, B256)>>,
     /// Admin command channel sender; set once the orchestrator is wired up.
     admin_tx: Mutex<Option<tokio::sync::mpsc::Sender<AdminCommand>>>,
     /// Epoch status snapshot updated by the consensus engine after each relevant event.
@@ -342,7 +340,6 @@ impl SharedConsensusState {
             equivocation_file: Mutex::new(None),
             authorized_verifiers: Mutex::new(HashSet::new()),
             twig_root: ArcSwap::from_pointee(None),
-            zk_latest_proof: ArcSwap::from_pointee(None),
             admin_tx: Mutex::new(None),
             epoch_status: ArcSwap::from_pointee(EpochStatus::default()),
             pool_pending: AtomicUsize::new(0),
@@ -537,12 +534,6 @@ impl SharedConsensusState {
     /// Loads the latest twig root hash and version, if available.
     pub fn load_twig_root(&self) -> Arc<Option<(u64, B256)>> {
         self.twig_root.load_full()
-    }
-
-    /// Updates the latest ZK proof block number and hash.
-    pub fn update_zk_proof(&self, block_number: u64, block_hash: B256) {
-        self.zk_latest_proof
-            .store(Arc::new(Some((block_number, block_hash))));
     }
 
     /// Installs the admin command channel sender (called once during node startup).

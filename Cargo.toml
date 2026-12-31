@@ -19,11 +19,9 @@ members = [
     "crates/n42-jmt",
     "crates/n42-bmt-core",
     "crates/n42-twig-core",
-    "crates/n42-zkproof",
     "tests/e2e",
 ]
 exclude = [
-    "crates/n42-zkproof-guest",  # Built with SP1 RISC-V toolchain, not host toolchain
 ]
 resolver = "2"
 
@@ -48,7 +46,6 @@ n42-node = { path = "crates/n42-node" }
 n42-jmt = { path = "crates/n42-jmt" }
 n42-bmt-core = { path = "crates/n42-bmt-core" }
 n42-twig-core = { path = "crates/n42-twig-core" }
-n42-zkproof = { path = "crates/n42-zkproof" }
 
 # Reth 2.12.1 dependencies (upstream base 749867fecaafa39bdc1b176976df0cee2c8f8f37 + N42 patch series)
 reth-chainspec = { path = "../reth/crates/chainspec" }

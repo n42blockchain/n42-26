@@ -9,7 +9,7 @@ The primary bootstrap executable:
 - parses CLI and env
 - loads consensus config and validator key
 - creates reth node components
-- starts network, StarHub, mobile bridge, RPC, Twig, ZK, reward, and orchestrator tasks
+- starts network, StarHub, mobile bridge, RPC, Twig, reward, and orchestrator tasks
 
 Primary file:
 
@@ -120,7 +120,6 @@ Not every scenario belongs in correctness CI. Use `tests/e2e/README.md` for the 
 ### Bucket 4: state proof systems
 
 - Twig root/proof queries
-- ZK proof scheduler and retrieval
 
 ## Documentation gap to keep in mind
 

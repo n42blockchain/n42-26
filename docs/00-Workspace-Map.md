@@ -33,7 +33,6 @@ n42-26/
 | `crates/n42-network` | library | libp2p network service and QUIC StarHub |
 | `crates/n42-node` | library | Node composition, orchestrator, RPC, persistence, rewards |
 | `crates/n42-jmt` | library | Twig state tree with snapshot and write-ahead log, evidence store |
-| `crates/n42-zkproof` | library | ZK proof scheduling, storage, prover abstraction |
 | `tests/e2e` | binary/test harness | Multi-scenario end-to-end test runner |
 
 ## Layering model
@@ -46,7 +45,6 @@ flowchart TD
     B --> E["n42-execution"]
     B --> F["n42-mobile"]
     B --> G["n42-jmt"]
-    B --> H["n42-zkproof"]
     B --> I["n42-primitives"]
     C --> I
     D --> I
@@ -75,11 +73,6 @@ flowchart TD
 - `crates/n42-mobile-ffi`
 - `crates/n42-network/src/mobile/*`
 - `crates/n42-node/src/mobile_*`
-
-### ZK and proof plane
-
-- `crates/n42-zkproof`
-- `crates/n42-zkproof-guest`
 
 ### Operations and validation
 

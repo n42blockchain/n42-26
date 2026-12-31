@@ -41,7 +41,6 @@ n42-jmt.workspace = true
 n42-network.workspace = true
 n42-primitives.workspace = true
 n42-twig-core.workspace = true
-n42-zkproof.workspace = true
 
 reth-chainspec.workspace = true
 reth-ethereum-cli.workspace = true
@@ -108,7 +107,6 @@ default = ["jemalloc", "asm-keccak"]
 # Assembly Keccak-f (keccak-asm) instead of the portable Rust permutation.
 asm-keccak = ["alloy-primitives/asm-keccak"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
-sp1 = ["n42-zkproof/sp1"]
 # Unprivileged on-demand CPU profiles (`pprof_capture.rs`); build with `--profile profiling`.
 pprof = ["dep:pprof"]
 # Opt-in jemalloc heap profiling (`heap_profile.rs`): builds jemalloc with

@@ -97,7 +97,6 @@ Shared mutable runtime state visible to non-consensus subsystems:
 - equivocation evidence
 - verifier authorization set
 - Twig metadata
-- ZK metadata
 - committed-block pub-sub
 
 ### `mobile_bridge.rs`
@@ -118,7 +117,6 @@ Defines the `n42_*` JSON-RPC namespace:
 - attestation submission and querying
 - staking surfaces
 - Twig proof surfaces
-- ZK proof surfaces
 
 ### `persistence.rs`
 

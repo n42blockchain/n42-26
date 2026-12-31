@@ -13,7 +13,6 @@ n42-execution.workspace = true
 n42-network.workspace = true
 n42-twig-core.workspace = true
 n42-jmt.workspace = true
-n42-zkproof.workspace = true
 
 # Execution-domain type deps (pragmatic boundary: NO reth-node-builder / reth-evm /
 # reth-payload-* / reth-transaction-pool / reth-execution-types).

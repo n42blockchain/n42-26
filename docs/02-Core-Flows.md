@@ -129,16 +129,6 @@ flowchart LR
     D --> E["RPC twigRoot / twigProof"]
 ```
 
-## 7. ZK sidecar path
-
-```mermaid
-flowchart LR
-    A["Committed block"] --> B["ProofScheduler enqueue"]
-    B --> C["MockProver or SP1 prover"]
-    C --> D["ProofStore persist"]
-    D --> E["RPC zkProof / zkLatest / zkVerify"]
-```
-
 ## 8. Reward settlement path
 
 ```mermaid
@@ -197,4 +187,3 @@ sequenceDiagram
 | Snapshot persistence | `crates/n42-node/src/persistence.rs` |
 | RPC surface | `crates/n42-node/src/rpc.rs` |
 | Validator reconfig | `consensus_state.rs` (AdminCommand), `orchestrator/mod.rs:1014` (handler) |
-| ZK proof | `n42-zkproof/src/scheduler.rs`, `consensus_loop.rs:410-437` |
