@@ -1,15 +1,9 @@
-//! What the engine holds unpersisted, a periodic memory line, and pacing of
-//! builds behind persistence.
+//! What the engine holds unpersisted, and a periodic memory line.
 //!
 //! Every canonical block the engine has not yet written to disk stays in
 //! memory with its transactions, receipts, bundle state and hashed state. On
 //! an execution owner under sustained load persistence keeps less than the
-//! chain makes, so that backlog grows for as long as the load lasts. Reth's
-//! own backpressure counts blocks, empty or full, and stalls the engine when
-//! it trips; [`wait_for_persistence`] instead holds a build back while the
-//! unpersisted blocks carry more than `N42_MAX_UNPERSISTED_TXS` transactions,
-//! so the chain slows to what persistence keeps up with and memory stays
-//! bounded.
+//! chain makes, so that backlog grows for as long as the load lasts.
 //!
 //! `N42_MEM_LOG_SECS=<s>` logs an `N42_MEM` line every `s` seconds (0: off):
 //! resident memory, the allocator's counters when the binary registers them,
@@ -19,7 +13,7 @@
 //! are MiB, the rest counts).
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Canonical blocks the engine holds in memory, not yet persisted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -119,49 +113,6 @@ pub fn backlog() -> Option<Backlog> {
     backlog_source().get().map(|source| source())
 }
 
-/// `N42_MAX_UNPERSISTED_TXS=<n>`: builds wait while the unpersisted blocks
-/// carry at least `n` transactions. Unset or 0: off.
-fn max_unpersisted_transactions() -> Option<u64> {
-    static MAX: OnceLock<u64> = OnceLock::new();
-    let max = *MAX.get_or_init(|| {
-        std::env::var("N42_MAX_UNPERSISTED_TXS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-    });
-    (max > 0).then_some(max)
-}
-
-/// The longest one build waits for persistence, below the 4 s base view
-/// timeout. A build that waited that long goes ahead regardless.
-const BACKLOG_WAIT: Duration = Duration::from_millis(1_000);
-
-/// Holds a build back while [`backlog`] is at or above
-/// `N42_MAX_UNPERSISTED_TXS`, up to [`BACKLOG_WAIT`]. Returns how long
-/// it waited, if the limit is set and the backlog was over it.
-pub fn wait_for_persistence() -> Option<Duration> {
-    let max = max_unpersisted_transactions()?;
-    wait_below(max, BACKLOG_WAIT, || {
-        backlog().map_or(0, |b| b.transactions)
-    })
-}
-
-fn wait_below(max: u64, limit: Duration, transactions: impl Fn() -> u64) -> Option<Duration> {
-    if transactions() < max {
-        return None;
-    }
-    let started = Instant::now();
-    while started.elapsed() < limit && transactions() >= max {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let waited = started.elapsed();
-    metrics::histogram!("n42_persistence_backlog_wait_ms").record(waited.as_secs_f64() * 1_000.0);
-    if transactions() >= max {
-        metrics::counter!("n42_persistence_backlog_wait_expired_total").increment(1);
-    }
-    Some(waited)
-}
-
 /// Resident set size of this process, from `/proc/self/statm`.
 fn resident_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -257,29 +208,6 @@ fn log_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[test]
-    fn a_build_waits_until_the_backlog_is_below_the_limit_or_the_wait_is_over() {
-        assert_eq!(wait_below(10, Duration::from_secs(1), || 9), None);
-
-        let backlog = AtomicU64::new(12);
-        let waited = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(40));
-                backlog.store(3, Ordering::Relaxed);
-            });
-            wait_below(10, Duration::from_secs(5), || {
-                backlog.load(Ordering::Relaxed)
-            })
-        })
-        .expect("over the limit at first");
-        assert!(waited >= Duration::from_millis(40), "{waited:?}");
-        assert!(waited < Duration::from_secs(5), "{waited:?}");
-
-        let waited = wait_below(10, Duration::from_millis(30), || 11).expect("over the limit");
-        assert!(waited >= Duration::from_millis(30), "{waited:?}");
-    }
 
     #[test]
     fn resident_memory_is_read() {

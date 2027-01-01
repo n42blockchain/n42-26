@@ -59,32 +59,6 @@ pub fn build_on_output_enabled() -> bool {
     })
 }
 
-/// `N42_BUILD_AHEAD_DEPTH=2`, on top of [`build_on_output_enabled`]: a leader
-/// that leads the coming views builds up to two blocks past the current
-/// view's, the second on the first one's sealed output, instead of one. Each
-/// block is still proposed only in its own view under the QC of its parent,
-/// and is dropped, with every block built on it, if that QC does not form.
-/// Any other value, or the switch without build on output, is one block.
-pub fn build_ahead_depth() -> u64 {
-    static DEPTH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *DEPTH.get_or_init(|| {
-        let two = build_on_output_enabled()
-            && std::env::var("N42_BUILD_AHEAD_DEPTH").is_ok_and(|v| v.trim() == "2");
-        if two { 2 } else { 1 }
-    })
-}
-
-/// `N42_FINALIZE_ON_TIP_CHAIN=1`: with one block built ahead, a finalize
-/// names as head the newest own block on the committed block's chain, as
-/// two blocks ahead does, instead of only the newest own block's parent's
-/// child. The engine does not move finalized when the head it is given is an
-/// ancestor of its head, so the single tip, once replaced, left finalized a
-/// block behind on every other commit.
-pub fn finalize_on_tip_chain() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("N42_FINALIZE_ON_TIP_CHAIN").is_ok_and(|v| v == "1"))
-}
-
 /// Where a leader's build comes from.
 pub(super) enum BuildSource {
     /// A payload job started by a forkchoice update.

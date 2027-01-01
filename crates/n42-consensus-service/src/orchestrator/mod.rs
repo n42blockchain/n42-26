@@ -756,21 +756,19 @@ pub(super) fn own_block_guards(
     (Some(ready.context), tip)
 }
 
-/// The step for `ready` while `current_view` is current. `depth`: how many
-/// views past the current one a leader builds (`N42_BUILD_AHEAD_DEPTH`);
-/// the child of a block `depth - 1` views ahead may be built on its output.
+/// The step for `ready` while `current_view` is current: one block ahead at
+/// most.
 /// `leads_next`: this node leads the view after the block's.
 /// `child_covered`: a build of the block's child exists already.
 pub(super) fn ahead_step(
     ready: &PayloadBuildReady,
     current_view: u64,
-    depth: u64,
     leads_next: bool,
     output_enabled: bool,
     child_covered: bool,
 ) -> AheadStep {
-    if ready.context.view >= current_view.saturating_add(depth.max(1)) {
-        // `depth` blocks ahead at most: wait for a later view.
+    if ready.context.view > current_view {
+        // The block's own view has not started.
         return AheadStep::Hold;
     }
     if ready.context.view < current_view || !leads_next {
@@ -790,9 +788,6 @@ pub(super) fn ahead_step(
         }
         ReadyKind::OwnBlockSealed => AheadStep::Skip,
         ReadyKind::OwnBlockValidated if child_covered => AheadStep::AnnounceHead,
-        // A forkchoice build of a block two views ahead waits for its
-        // parent's view, as with one block ahead.
-        ReadyKind::OwnBlockValidated if ready.context.view > current_view => AheadStep::Hold,
         ReadyKind::OwnBlockValidated => AheadStep::Build(child),
     }
 }
@@ -4161,11 +4156,8 @@ impl ConsensusService {
 
         // Built ahead for a later view: consensus takes it when that view
         // starts, if the LockedQC then names the block it was built on.
-        let current_view = self.engine.current_view();
-        let depth = execution_bridge::build_ahead_depth();
         if execution_bridge::build_on_seal_enabled()
-            && ready.context.view > current_view
-            && ready.context.view <= current_view + depth
+            && ready.context.view == self.engine.current_view() + 1
         {
             debug!(target: "n42::cl::orchestrator", built_view = ready.context.view,
                 block_hash = %ready.block_hash, "holding a payload built ahead of its view");
@@ -4194,11 +4186,6 @@ impl ConsensusService {
                 "discarding payload resolved for stale view or non-LockedQC parent"
             );
             counter!("n42_stale_payload_builds_total").increment(1);
-            // Two blocks ahead: what was built on this block is not
-            // proposed either.
-            if depth > 1 && ready.context.view == current_view {
-                self.drop_ahead_block(ready.block_hash);
-            }
             if owns_guard {
                 self.build_triggered_at = None;
             }
@@ -4262,19 +4249,13 @@ impl ConsensusService {
         if !execution_bridge::build_on_seal_enabled() {
             return;
         }
-        let depth = execution_bridge::build_ahead_depth();
         let current_view = self.engine.current_view();
         let (emitting, tip) = own_block_guards(&ready, current_view);
         if let Some(emitting) = emitting {
             self.ahead.start_emitting(emitting);
         }
-        if let Some((tip, parent)) = tip {
-            self.ahead
-                .record_tip(
-                    tip,
-                    parent,
-                    ahead::tip_capacity(depth, execution_bridge::finalize_on_tip_chain()),
-                );
+        if tip.is_some() {
+            self.ahead.tip = tip;
         }
         let leads_next = self.engine.is_leader_for_view(ready.context.view.saturating_add(1));
         let child = PayloadBuildContext {
@@ -4285,22 +4266,16 @@ impl ConsensusService {
         let covered = self.ahead.child_covered(child)
             || self.building_on_parent == Some(child)
             || self.engine.last_voted_view() >= child.view;
-        let child_covered = if depth > 1 {
-            covered
-        } else {
-            ready.kind == ReadyKind::OwnBlockValidated && on_output
-        };
+        let child_covered = ready.kind == ReadyKind::OwnBlockValidated && on_output;
         let step = ahead_step(
             &ready,
             current_view,
-            depth,
             leads_next,
             execution_bridge::build_on_output_enabled(),
             child_covered,
         );
-        if depth == 1 && covered && matches!(step, AheadStep::Build(_)) {
-            // One block ahead keeps its former rule; this records how often
-            // it builds a child that already has a build.
+        if covered && matches!(step, AheadStep::Build(_)) {
+            // Records how often a child that already has a build is built.
             counter!("n42_build_ahead_covered_child_builds_total").increment(1);
             debug!(target: "n42::cl::orchestrator", view = child.view, parent = %child.parent_hash,
                 "building a child that already has a build");
@@ -4312,9 +4287,6 @@ impl ConsensusService {
             AheadStep::Hold => self.ahead.validated.push(ready),
             AheadStep::Skip => {}
             AheadStep::BuildOnOutput(child) => {
-                if child.view > current_view + 1 {
-                    counter!("n42_build_ahead_two_views_total").increment(1);
-                }
                 self.build_on_output(child).await;
             }
             AheadStep::AnnounceHead => {
@@ -4347,29 +4319,11 @@ impl ConsensusService {
         build.validated
     }
 
-    /// Forgets an own block that will not be proposed and every block
-    /// built ahead on it.
-    fn drop_ahead_block(&mut self, block: B256) {
-        let held_before: Vec<B256> = self.ahead.ready.iter().map(|held| held.block_hash).collect();
-        let dropped = self.ahead.drop_block(block);
-        let gone: Vec<B256> = held_before
-            .into_iter()
-            .filter(|hash| !self.ahead.ready.iter().any(|held| held.block_hash == *hash))
-            .collect();
-        self.refuse_held_payloads(gone);
-        if dropped > 0 {
-            counter!("n42_build_ahead_discarded_total").increment(dropped as u64);
-            debug!(target: "n42::cl::orchestrator", %block, dropped,
-                "dropping what was built ahead on a block that is not proposed");
-        }
-    }
-
     /// On entering `new_view` as leader: hands consensus the payload built
     /// ahead for it, if it still fits, and starts the builds now within
     /// reach. Returns whether a proposal was released, so the caller starts
     /// no other build.
     pub(super) async fn take_ahead_build(&mut self, new_view: u64) -> bool {
-        let depth = execution_bridge::build_ahead_depth();
         let release = self
             .ahead
             .take_release(new_view, self.required_payload_build_context());
@@ -4379,9 +4333,6 @@ impl ConsensusService {
             counter!("n42_build_ahead_discarded_total").increment(1);
             debug!(target: "n42::cl::orchestrator", new_view, built_view = ready.context.view,
                 block_hash = %ready.block_hash, "payload built ahead no longer fits the view");
-            if depth > 1 {
-                self.drop_ahead_block(ready.block_hash);
-            }
         }
         let released = match release.released {
             Some(ready) => {
@@ -4390,7 +4341,7 @@ impl ConsensusService {
             }
             None => false,
         };
-        for held in self.ahead.take_reachable(new_view, depth) {
+        for held in self.ahead.take_reachable(new_view) {
             self.build_ahead_on(held).await;
         }
         released
@@ -11090,61 +11041,21 @@ mod tests {
             parent_hash: sealed.block_hash,
         };
         assert_eq!(
-            ahead_step(&sealed, 5, 1, true, true, false),
+            ahead_step(&sealed, 5, true, true, false),
             AheadStep::BuildOnOutput(child)
         );
         // Switched off, a sealed block starts nothing.
-        assert_eq!(ahead_step(&sealed, 5, 1, true, false, false), AheadStep::Skip);
+        assert_eq!(ahead_step(&sealed, 5, true, false, false), AheadStep::Skip);
         // Not the next leader, or the view has moved on.
-        assert_eq!(ahead_step(&sealed, 5, 1, false, true, false), AheadStep::Skip);
-        assert_eq!(ahead_step(&sealed, 6, 1, true, true, false), AheadStep::Skip);
+        assert_eq!(ahead_step(&sealed, 5, false, true, false), AheadStep::Skip);
+        assert_eq!(ahead_step(&sealed, 6, true, true, false), AheadStep::Skip);
         // The block's own view has not started: one block ahead at most.
-        assert_eq!(ahead_step(&sealed, 4, 1, true, true, false), AheadStep::Hold);
+        assert_eq!(ahead_step(&sealed, 4, true, true, false), AheadStep::Hold);
         // A child already built starts nothing.
-        assert_eq!(ahead_step(&sealed, 5, 1, true, true, true), AheadStep::Skip);
+        assert_eq!(ahead_step(&sealed, 5, true, true, true), AheadStep::Skip);
         // A proposal release is never a reason to build ahead.
         let payload = own_block_report(ReadyKind::Payload, 5);
-        assert_eq!(ahead_step(&payload, 5, 1, true, true, false), AheadStep::Skip);
-    }
-
-    #[test]
-    fn two_blocks_ahead_build_on_the_next_views_output() {
-        // Block of view 6 sealed while view 5 is current: its child, of view
-        // 7, is built on its output.
-        let sealed = own_block_report(ReadyKind::OwnBlockSealed, 6);
-        let child = PayloadBuildContext {
-            view: 7,
-            parent_hash: sealed.block_hash,
-        };
-        assert_eq!(
-            ahead_step(&sealed, 5, 2, true, true, false),
-            AheadStep::BuildOnOutput(child)
-        );
-        assert_eq!(ahead_step(&sealed, 5, 1, true, true, false), AheadStep::Hold);
-        // Two blocks ahead at most.
-        let further = own_block_report(ReadyKind::OwnBlockSealed, 7);
-        assert_eq!(ahead_step(&further, 5, 2, true, true, false), AheadStep::Hold);
-        assert_eq!(
-            ahead_step(&further, 6, 2, true, true, false),
-            AheadStep::BuildOnOutput(PayloadBuildContext {
-                view: 8,
-                parent_hash: further.block_hash
-            })
-        );
-        // The validation of a block whose child is under way only moves
-        // the head; without a build of the child it waits for its view.
-        let validated = own_block_report(ReadyKind::OwnBlockValidated, 6);
-        assert_eq!(
-            ahead_step(&validated, 5, 2, true, true, true),
-            AheadStep::AnnounceHead
-        );
-        assert_eq!(ahead_step(&validated, 5, 2, true, true, false), AheadStep::Hold);
-        assert_eq!(
-            ahead_step(&validated, 6, 2, true, true, false),
-            AheadStep::Build(child)
-        );
-        // Not leading the view after the block's.
-        assert_eq!(ahead_step(&sealed, 5, 2, false, true, false), AheadStep::Skip);
+        assert_eq!(ahead_step(&payload, 5, true, true, false), AheadStep::Skip);
     }
 
     #[test]
@@ -11174,15 +11085,15 @@ mod tests {
             parent_hash: validated.block_hash,
         };
         assert_eq!(
-            ahead_step(&validated, 5, 1, true, true, false),
+            ahead_step(&validated, 5, true, true, false),
             AheadStep::Build(child)
         );
         assert_eq!(
-            ahead_step(&validated, 5, 1, true, true, true),
+            ahead_step(&validated, 5, true, true, true),
             AheadStep::AnnounceHead,
             "the child is built already"
         );
-        assert_eq!(ahead_step(&validated, 4, 1, true, true, false), AheadStep::Hold);
+        assert_eq!(ahead_step(&validated, 4, true, true, false), AheadStep::Hold);
     }
 
     #[test]
