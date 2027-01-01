@@ -752,13 +752,20 @@ fn profile1_state_tests() {
     }));
     let mut lines = lines.into_inner().expect("lines");
     lines.sort();
-    std::fs::write(out, lines.concat()).expect("the lines");
+    let text = lines.concat();
+    std::fs::write(out, &text).expect("the lines");
     assert_eq!(lines.len(), 30_027, "cases");
     assert!(ran.is_ok(), "cases differ from the fixture");
     assert_eq!(
         by_rule.map(AtomicUsize::into_inner),
         [13, 36],
         "slot, PREVRANDAO"
+    );
+    // A root, or the gas of a refused case, is in no fixture: the sum that all clients have.
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&text)),
+        "3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c",
+        "the lines"
     );
 }
 
