@@ -3,8 +3,8 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "9fdc23b201118c5939a8070239a1f26a36d492ad",
-  "patch_set_sha256": "6d7dec70e8354f013aa4a44e19bedca74df95f7b596769823773932fce35db0b",
+  "adapted_commit": "7f266ba63ad9f5e162b2923f531b8962668d96f5",
+  "patch_set_sha256": "4ea1a95b97c2fea6efc89c9dd55cb26438970f9240dfd59f4eeeeaf59fb087b4",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -67,56 +67,52 @@
       "commit": "5efb91965662012b5112f89ceab0c4954edda859"
     },
     {
-      "name": "reth-insert-executed-stage-timers",
-      "commit": "13872805fcd14c6d82a30c3d8cd3c2278b814e14"
-    },
-    {
       "name": "reth-parallel-account-history",
-      "commit": "0256b8955230381fba00820d83b8feb7f9dc1591"
+      "commit": "f37894519a764b2e1f68cdd059a21e62d5878fa6"
     },
     {
       "name": "reth-sorted-tx-hashes",
-      "commit": "86e1e6d5da60a14909ddfe661fdf85daeda464df"
+      "commit": "ce53f3d611064c325beca6452c430c45dbb8098c"
     },
     {
       "name": "reth-sf-parallel-finalize",
-      "commit": "4bb04591554ce6abd68aadd03036968ac75544c0"
+      "commit": "8285826d6b404b38ac8ec8f724e83aa41377505e"
     },
     {
       "name": "reth-rocksdb-memtable-history",
-      "commit": "13977ceaf1c05fa58b2ee08e9606d2b4af175302"
+      "commit": "9555c9303df875f1c9dc55c353c6313b289be41c"
     },
     {
       "name": "reth-sealed-header-stored-hash",
-      "commit": "2a4b38dc3208a65c0a15a2a37d4fe9632a90ea3d"
+      "commit": "421a582ccd34606973f30066f3194d2d2da254b7"
     },
     {
       "name": "reth-p1-logs-bloom",
-      "commit": "c3dc0975755c3a19d3cb827eb384fd2deabe8ad4"
+      "commit": "80baf33b524886b1d03f63d4651bc8804c456245"
     },
     {
       "name": "reth-blockhash-unknown-is-error",
-      "commit": "78b199f202f89e705aa075cfdb49b29423333e11"
+      "commit": "dec3eba508219c779fd513b3f830133b4445448e"
     },
     {
       "name": "reth-missing-bytecode-is-error",
-      "commit": "f8cc2ed27853eefbf28c2cbbbd467d763dc96d64"
+      "commit": "ec5b624a9677263135a3cc1cb078ad9fa155cbec"
     },
     {
       "name": "reth-static-file-unfinished",
-      "commit": "dc94136674e4a6a35eb2ec11ab3a3f738866750d"
+      "commit": "de3fad04748354efbc4750f87c0844ca883a32ae"
     },
     {
       "name": "reth-ethereum-head-moves-back",
-      "commit": "5f9047a6a5859888ff1ca340eec473d54dac795d"
+      "commit": "bd3cf6ccb89e7f7988a1fcad941df4d9e89d28b8"
     },
     {
       "name": "reth-rpc-cache-canonical-transaction",
-      "commit": "2bad014fae66afb0ed2145f98a2225aa7b0418ad"
+      "commit": "25a0b11fed93bef614fe7ada7997b36cff268eaa"
     },
     {
       "name": "reth-ethereum-rpc-answers",
-      "commit": "9fdc23b201118c5939a8070239a1f26a36d492ad"
+      "commit": "7f266ba63ad9f5e162b2923f531b8962668d96f5"
     }
   ],
   "workspace_dependency_versions": {

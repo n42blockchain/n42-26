@@ -8,7 +8,7 @@ patch_dir=${N42_RETH_PATCH_DIR:-"$script_dir/../patches"}
 base_revision=${N42_RETH_BASE_REVISION:-749867fecaafa39bdc1b176976df0cee2c8f8f37}
 # The local commits the patches were made from; the source is defined as upstream + the ordered patch
 # set, checked with N42_RETH_CHECK_ONLY.
-adapted_revision=${N42_RETH_ADAPTED_REVISION:-9fdc23b201118c5939a8070239a1f26a36d492ad}
+adapted_revision=${N42_RETH_ADAPTED_REVISION:-7f266ba63ad9f5e162b2923f531b8962668d96f5}
 current_revision=$(git -C "$reth_dir" rev-parse HEAD 2>/dev/null || true)
 if [[ "$current_revision" != "$base_revision" && "$current_revision" != "$adapted_revision" ]]; then
     echo "Reth checkout must be exactly pinned base $base_revision or adapted revision $adapted_revision." >&2
@@ -36,7 +36,6 @@ names=(
     reth-pre-canonical-block-state
     reth-payload-cache-recent-outputs
     reth-inserted-block-cache-skip
-    reth-insert-executed-stage-timers
     reth-parallel-account-history
     reth-sorted-tx-hashes
     reth-sf-parallel-finalize
