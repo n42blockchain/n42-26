@@ -1,4 +1,4 @@
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::B256;
 use futures::StreamExt;
 use libp2p::gossipsub;
 use libp2p::swarm::SwarmEvent;
@@ -538,8 +538,9 @@ struct RecentBlockAnnouncementDedup {
 }
 
 impl RecentBlockAnnouncementDedup {
-    fn observe(&mut self, data: &[u8]) -> bool {
-        let id = keccak256(data);
+    /// Whether a block was seen before. `id` is the blake3 of its bytes, always
+    /// computed or checked by this node, so that one block is one on every road.
+    fn observe(&mut self, id: B256) -> bool {
         if self.ids.contains(&id) {
             return true;
         }
@@ -3533,7 +3534,8 @@ impl NetworkService {
                 }
             }
             _ if *topic == self.block_announce_topic_hash => {
-                if self.observe_block_announcement(&message.data, "gossipsub") {
+                let id = B256::from(*blake3::hash(&message.data).as_bytes());
+                if self.observe_block_announcement(id, &message.data, "gossipsub") {
                     tracing::info!(
                         %source,
                         dedup_source = "gossipsub",
@@ -4052,7 +4054,7 @@ impl NetworkService {
         &mut self,
         peer: PeerId,
         frame: BlockDirectFrame,
-    ) -> (bool, Option<Vec<u8>>) {
+    ) -> (bool, Option<(B256, Vec<u8>)>) {
         let now = Instant::now();
         self.inbound_block_direct_transfers.retain(|_, transfer| {
             now.saturating_duration_since(transfer.started_at) < BLOCK_DIRECT_TRANSFER_TIMEOUT
@@ -4062,10 +4064,9 @@ impl NetworkService {
                 if data.len() > block_direct_chunk_size() {
                     return (false, None);
                 }
-                (
-                    true,
-                    Some(Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone())),
-                )
+                let id = B256::from(*blake3::hash(&data).as_bytes());
+                let data = Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone());
+                (true, Some((id, data)))
             }
             // The codec has already bounded every allocation, verified every
             // chunk length and checked the digest over this immutable Arc.
@@ -4088,10 +4089,8 @@ impl NetworkService {
                 )
                 .increment(data.len() as u64);
                 metrics::counter!("n42_block_direct_stream_transfers_received_total").increment(1);
-                (
-                    true,
-                    Some(Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone())),
-                )
+                let data = Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone());
+                (true, Some((B256::from(manifest.transfer_id), data)))
             }
             BlockDirectFrame::Manifest(manifest) => {
                 let Ok(total_len) = usize::try_from(manifest.total_len) else {
@@ -4195,7 +4194,7 @@ impl NetworkService {
                 metrics::histogram!("n42_block_direct_transfer_ms")
                     .record(transfer.started_at.elapsed().as_secs_f64() * 1_000.0);
                 metrics::counter!("n42_block_direct_reassembled_total").increment(1);
-                (true, Some(transfer.data))
+                (true, Some((B256::from(transfer_id), transfer.data)))
             }
         }
     }
@@ -4216,12 +4215,12 @@ impl NetworkService {
                     if let Some(&validator_idx) = self.authenticated_peer_validator_map.get(&peer) {
                         let (accepted, completed) =
                             self.accept_inbound_block_direct_frame(peer, request.frame);
-                        if let Some(data) = completed {
+                        if let Some((id, data)) = completed {
                             let total_bytes = data.len();
                             metrics::counter!("n42_block_direct_bytes_received_total")
                                 .increment(total_bytes as u64);
                             let is_duplicate =
-                                self.observe_block_announcement(&data, "block_direct_v3");
+                                self.observe_block_announcement(id, &data, "block_direct_v3");
                             if is_duplicate {
                                 tracing::info!(
                                     %peer,
@@ -6026,8 +6025,13 @@ impl NetworkService {
         }
     }
 
-    fn observe_block_announcement(&mut self, data: &[u8], source: &'static str) -> bool {
-        let duplicate = self.recent_block_announcements.observe(data);
+    fn observe_block_announcement(
+        &mut self,
+        id: B256,
+        data: &[u8],
+        source: &'static str,
+    ) -> bool {
+        let duplicate = self.recent_block_announcements.observe(id);
         if duplicate {
             metrics::counter!("n42_block_announcement_dup_raw_total", "source" => source)
                 .increment(1);
@@ -9514,23 +9518,78 @@ mod tests {
     #[test]
     fn test_recent_block_announcement_dedup_drops_only_repeats() {
         let mut dedup = RecentBlockAnnouncementDedup::default();
-        assert!(!dedup.observe(b"block-a"));
-        assert!(dedup.observe(b"block-a"));
-        assert!(!dedup.observe(b"block-b"));
-        assert!(dedup.observe(b"block-b"));
+        assert!(!dedup.observe(B256::with_last_byte(1)));
+        assert!(dedup.observe(B256::with_last_byte(1)));
+        assert!(!dedup.observe(B256::with_last_byte(2)));
+        assert!(dedup.observe(B256::with_last_byte(2)));
+    }
+
+    /// One block that comes by gossip and by the direct road, whole or as a
+    /// transfer, is taken once, whichever came first.
+    #[tokio::test]
+    async fn a_block_by_gossip_and_by_push_is_one_block() {
+        let (identity, _) = h2_v4_fixture_envelope();
+        let (mut service, ..) = h2_participant_service(identity, 0, HashMap::new());
+        let peer = PeerId::random();
+        let topic = service.block_announce_topic_hash.clone();
+        let chunk_size = block_direct_chunk_size();
+        let frame = |data: &Vec<u8>| {
+            let data = Arc::new(data.clone());
+            if data.len() <= chunk_size {
+                return BlockDirectFrame::Complete { data };
+            }
+            // As the codec gives it: the id is checked over the bytes.
+            BlockDirectFrame::Transfer {
+                manifest: BlockDirectManifest {
+                    transfer_id: *blake3::hash(&data).as_bytes(),
+                    total_len: data.len() as u64,
+                    chunk_size: chunk_size as u32,
+                    chunk_count: data.len().div_ceil(chunk_size) as u32,
+                },
+                data,
+            }
+        };
+        for (fill, len) in [(1, 100), (2, chunk_size + 17)] {
+            for push_first in [true, false] {
+                let data = vec![fill + 2 * u8::from(push_first); len];
+                let mut taken = Vec::new();
+                for push in [push_first, !push_first] {
+                    taken.push(if push {
+                        let (accepted, whole) =
+                            service.accept_inbound_block_direct_frame(peer, frame(&data));
+                        assert!(accepted);
+                        let (id, bytes) = whole.expect("the whole block");
+                        assert_eq!(bytes, data);
+                        !service.observe_block_announcement(id, &bytes, "block_direct_v3")
+                    } else {
+                        let message = gossipsub::Message {
+                            source: Some(peer),
+                            data: data.clone(),
+                            sequence_number: None,
+                            topic: topic.clone(),
+                        };
+                        let (_, event) = service.classify_gossipsub_message(peer, message);
+                        matches!(event, Some(NetworkEvent::BlockAnnouncement { .. }))
+                    });
+                }
+                assert_eq!(taken, [true, false], "{len} bytes, push first: {push_first}");
+            }
+        }
     }
 
     #[test]
     fn recent_block_announcement_dedup_forgets_oldest_after_capacity() {
         let mut dedup = RecentBlockAnnouncementDedup::default();
         for index in 0_u32..RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT as u32 {
-            assert!(!dedup.observe(&index.to_be_bytes()));
+            assert!(!dedup.observe(B256::left_padding_from(&index.to_be_bytes())));
         }
-        let oldest = 0_u32.to_be_bytes();
-        let newest = (RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT as u32).to_be_bytes();
+        let oldest = B256::ZERO;
+        let newest = B256::left_padding_from(
+            &(RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT as u32).to_be_bytes(),
+        );
 
-        assert!(!dedup.observe(&newest));
-        assert!(!dedup.observe(&oldest), "evicted ids may be accepted again");
+        assert!(!dedup.observe(newest));
+        assert!(!dedup.observe(oldest), "evicted ids may be accepted again");
         assert_eq!(dedup.order.len(), RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT);
         assert_eq!(dedup.ids.len(), RECENT_BLOCK_ANNOUNCEMENT_IDS_LIMIT);
     }
