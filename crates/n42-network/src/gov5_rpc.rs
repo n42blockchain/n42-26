@@ -1751,10 +1751,17 @@ impl request_response::Codec for Gov5BlockPushCodec {
     }
 }
 
+const MIB: usize = 1 << 20;
+/// MiB, packed and unpacked, of the answers by hash being read at the same time:
+/// room for three of the largest. An answer without room fails, and the next peer
+/// is asked. One of less than a MiB takes none.
+const BY_HASH_READING_MIB: usize = 512;
+
 /// Its clones, one for each connection, share the room for the answers.
 #[derive(Clone, Debug)]
 pub struct Gov5BlockByHashCodec {
     answers: Arc<Shares>,
+    reading: Arc<Semaphore>,
 }
 
 impl Default for Gov5BlockByHashCodec {
@@ -1762,11 +1769,43 @@ impl Default for Gov5BlockByHashCodec {
         let answers = Shares::answers(answer_bytes(MAX_GOV5_BLOCK_SIZE));
         Self {
             answers: Arc::new(answers),
+            reading: Arc::new(Semaphore::new(BY_HASH_READING_MIB)),
         }
     }
 }
 
 impl Gov5BlockByHashCodec {
+    /// Reads the answer of a peer within the room for all of them.
+    async fn read_answer<T: AsyncRead + Unpin>(&self, io: &mut T) -> io::Result<Vec<u8>> {
+        let mut held = Vec::new();
+        let mut take = |mib: usize| {
+            let room = self.reading.try_acquire_many(mib as u32);
+            held.push(room.map_err(|_| io::Error::other("no room for the gov5 RPC response"))?);
+            io::Result::Ok(())
+        };
+        let mut encoded = Vec::new();
+        loop {
+            let mut next = (&mut *io).take(MIB as u64);
+            let read = next.read_to_end(&mut encoded).await?;
+            if encoded.len() > MAX_SNAPPY_FRAME_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gov5 RPC response exceeds encoded size limit",
+                ));
+            }
+            if read < MIB {
+                break;
+            }
+            take(1)?;
+        }
+        if let Some(Ok((declared, _))) = encoded.get(5..).map(decode_uvarint)
+            && declared >= MIB
+        {
+            take(declared.min(MAX_GOV5_BLOCK_SIZE).div_ceil(MIB))?;
+        }
+        decode_chunked_block(&encoded)
+    }
+
     /// Reads the body of `hash`; gives its place and the room for its answer with
     /// it. `None` is a miss. Place and turn go with the read, which goes on when
     /// nobody waits for it any more. The turn ends there, whenever the stream
@@ -1875,9 +1914,8 @@ impl request_response::Codec for Gov5BlockByHashCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let encoded = read_bounded(io, MAX_SNAPPY_FRAME_SIZE).await?;
         Ok(Gov5BlockByHashResponse {
-            rlp: decode_chunked_block(&encoded)?.into(),
+            rlp: self.read_answer(io).await?.into(),
             ..Default::default()
         })
     }
@@ -2592,6 +2630,7 @@ pub(crate) mod tests {
         // Room for two answers of a listed peer and one of all others.
         let codec = Gov5BlockByHashCodec {
             answers: Arc::new(Shares::answers(answer_bytes(rlp.len()))),
+            ..Default::default()
         };
         let counts = [
             Arc::clone(&reader.by_hash_reads),
@@ -2687,6 +2726,7 @@ pub(crate) mod tests {
         let answer = |whose| {
             let mut codec = Gov5BlockByHashCodec {
                 answers: Arc::clone(&answers),
+                ..Default::default()
             };
             let response = Gov5BlockByHashResponse {
                 rlp: Arc::clone(&rlp),
@@ -2703,6 +2743,7 @@ pub(crate) mod tests {
         let slow = |whose| {
             let mut codec = Gov5BlockByHashCodec {
                 answers: Arc::clone(&answers),
+                ..Default::default()
             };
             let response = Gov5BlockByHashResponse {
                 rlp: Arc::clone(&rlp),
@@ -2752,6 +2793,46 @@ pub(crate) mod tests {
         let answers = Gov5BlockByHashCodec::default().answers;
         assert!(counted <= answers.others.min(answers.listed));
         assert!(answers.others + answers.listed <= answers.all.available_permits());
+    }
+
+    /// Answers being read count packed and unpacked, in the room that all share;
+    /// without room one fails, but not one of less than a MiB.
+    #[tokio::test]
+    async fn answers_being_read_share_their_room() {
+        use futures::{FutureExt, io::Cursor};
+        let codec = Gov5BlockByHashCodec {
+            reading: Arc::new(Semaphore::new(6)),
+            ..Default::default()
+        };
+        let reading = codec.reading.clone();
+        let wire = |rlp: &[u8]| encode_chunked_block(rlp, [0; 4]).unwrap();
+        // Two MiB packed in whole, three unpacked.
+        let block = noise(5 * MIB / 2);
+        let whole = wire(&block);
+        let (small, packed) = (wire(&noise(MIB - 1024)), wire(&vec![0; 7 * MIB]));
+        assert!(packed.len() < MIB);
+        let read = codec.read_answer(&mut Cursor::new(&whole)).await.unwrap();
+        assert_eq!(read, *block);
+        assert_eq!(reading.available_permits(), 6, "given back");
+        let refused = codec.read_answer(&mut Cursor::new(&packed)).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("no room"), "by what it declares");
+
+        // A clone of another connection, whose peer stops in the middle.
+        let silence = stream::pending::<io::Result<Vec<u8>>>().into_async_read();
+        let mut stops = Cursor::new(&whole[..2 * MIB + 9]).chain(silence);
+        let other = codec.clone();
+        let mut slow = Box::pin(other.read_answer(&mut stops));
+        assert!(slow.as_mut().now_or_never().is_none());
+        assert_eq!(reading.available_permits(), 4);
+        assert!(codec.read_answer(&mut Cursor::new(&whole)).await.is_err());
+        assert!(codec.read_answer(&mut Cursor::new(&small)).await.is_ok());
+        drop(slow);
+        assert_eq!(reading.available_permits(), 6);
+
+        // One of the largest size fits beside two others.
+        let largest = (MAX_SNAPPY_FRAME_SIZE + MAX_GOV5_BLOCK_SIZE).div_ceil(MIB);
+        assert!(3 * largest <= BY_HASH_READING_MIB);
     }
 
     /// Asks as any client does and then reads nothing.
