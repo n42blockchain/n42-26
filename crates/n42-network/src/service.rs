@@ -1789,6 +1789,12 @@ pub struct NetworkService {
     peer_allowlist_refused_warned_at: Option<std::time::Instant>,
     /// Refusals past [`crate::peer_allowlist::REFUSED_TRACKED_MAX`] peers.
     peer_allowlist_refused_others: u64,
+    /// When something last arrived from each connected peer.
+    heard: HashMap<PeerId, Instant>,
+    /// When a peer's connection was last logged as over a limit.
+    over_limit_logged: HashMap<PeerId, Instant>,
+    /// When a peer's connection was last closed as dead.
+    closed_dead: HashMap<PeerId, Instant>,
     /// Recently broadcast canonical Gov5 blocks, retained so followers that
     /// receive the proposal before the block can recover through Gov5's native
     /// block-by-hash RPC.
@@ -2010,6 +2016,52 @@ struct Profile1Gossip {
     max_block_bytes: usize,
     /// The G2 topics joined; nothing is published anywhere else.
     g2: HashSet<gossipsub::TopicHash>,
+}
+
+/// A connected peer of which nothing arrived for this long is asked for its status.
+const ASK_AFTER: Duration = Duration::from_secs(5);
+/// Its connection is dead when nothing arrived for this long and it dials again.
+const DEAD_IF_DIALED_AFTER: Duration = Duration::from_secs(10);
+/// Its connection is dead when nothing arrived for this long.
+const DEAD_AFTER: Duration = Duration::from_secs(20);
+
+/// The peer that sent what `event` tells of. One that doesn't know the status
+/// request, or resets its stream, has answered as well.
+fn sender_of(event: &N42BehaviourEvent) -> Option<PeerId> {
+    use N42BehaviourEvent as B;
+    use libp2p::request_response::Event::{Message, OutboundFailure};
+    use libp2p::request_response::OutboundFailure as Failure;
+    match event {
+        B::Gossipsub(gossipsub::Event::Message {
+            propagation_source: peer,
+            ..
+        })
+        | B::Gossipsub(
+            gossipsub::Event::Subscribed { peer_id: peer, .. }
+            | gossipsub::Event::Unsubscribed { peer_id: peer, .. },
+        )
+        | B::Identify(libp2p::identify::Event::Received { peer_id: peer, .. })
+        | B::Gov5Status(OutboundFailure {
+            peer,
+            error: Failure::UnsupportedProtocols | Failure::Io(_),
+            ..
+        })
+        | B::StateSync(Message { peer, .. })
+        | B::ConsensusDirect(Message { peer, .. })
+        | B::BlockDirect(Message { peer, .. })
+        | B::Gov5BlockPush(Message { peer, .. })
+        | B::Gov5BlockByHash(Message { peer, .. })
+        | B::Gov5BodiesByRange(Message { peer, .. })
+        | B::Gov5BodiesByRangeV2(Message { peer, .. })
+        | B::Gov5CommitQc(Message { peer, .. })
+        | B::Gov5Status(Message { peer, .. })
+        | B::ViewReport(Message { peer, .. })
+        | B::ConsensusMsg(Message { peer, .. })
+        | B::ViewCert(Message { peer, .. })
+        | B::Gov5HotstuffDirect(Message { peer, .. })
+        | B::TxForward(Message { peer, .. }) => Some(*peer),
+        _ => None,
+    }
 }
 
 impl NetworkService {
@@ -2403,6 +2455,9 @@ impl NetworkService {
             peer_allowlist_refused: HashMap::new(),
             peer_allowlist_refused_warned_at: None,
             peer_allowlist_refused_others: 0,
+            heard: HashMap::new(),
+            over_limit_logged: HashMap::new(),
+            closed_dead: HashMap::new(),
             gov5_served_blocks: HashMap::new(),
             gov5_served_block_order: VecDeque::new(),
             sync_request_windows: HashMap::new(),
@@ -2586,18 +2641,7 @@ impl NetworkService {
             // Gov5 gives an inbound peer ten seconds to initiate Status. Flush
             // this immediately after ConnectionEstablished, ahead of catch-up
             // queues that can remain continuously non-empty.
-            if let Some(status) = self.current_gov5_status() {
-                for peer_id in std::mem::take(&mut self.pending_gov5_status_peers) {
-                    if self.swarm.is_connected(&peer_id) {
-                        let request_id = self
-                            .swarm
-                            .behaviour_mut()
-                            .gov5_status
-                            .send_request(&peer_id, status);
-                        tracing::info!(%peer_id, %request_id, "queued gov5 Status handshake");
-                    }
-                }
-            }
+            self.ask_for_status();
 
             // A full consumer channel must not suspend the only task polling
             // the swarm. Retain the front event and retry on the next tick.
@@ -2695,6 +2739,7 @@ impl NetworkService {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
                     self.check_peer_allowlist();
+                    self.close_dead_links();
                 }
                 _ = redial_interval.tick() => self.reconnect_due_peers(),
                 _ = dht_refresh_interval.tick() => {
@@ -2822,6 +2867,76 @@ impl NetworkService {
         }
     }
 
+    fn ask_for_status(&mut self) {
+        if let Some(status) = self.current_gov5_status() {
+            for peer_id in std::mem::take(&mut self.pending_gov5_status_peers) {
+                if self.swarm.is_connected(&peer_id) {
+                    let request_id = self
+                        .swarm
+                        .behaviour_mut()
+                        .gov5_status
+                        .send_request(&peer_id, status);
+                    tracing::debug!(%peer_id, %request_id, "queued gov5 Status request");
+                }
+            }
+        }
+    }
+
+    /// A dead connection stays until the kernel gives it up, and as one per peer
+    /// is allowed, its peer is shut out for so long. So a peer of which nothing
+    /// arrives is asked for its status, and closed when that brings nothing. A
+    /// message counts when it is complete; the answer has its own stream, so it
+    /// comes beside a large transfer.
+    fn close_dead_links(&mut self) {
+        if self.current_gov5_status().is_none() {
+            return;
+        }
+        let mut dead = Vec::new();
+        for (peer, at) in &self.heard {
+            match at.elapsed() {
+                silent if silent >= DEAD_AFTER => dead.push(*peer),
+                silent if silent >= ASK_AFTER => drop(self.pending_gov5_status_peers.insert(*peer)),
+                _ => {}
+            }
+        }
+        for peer_id in dead {
+            self.close_dead_link(peer_id);
+        }
+    }
+
+    /// Closes the connection of a silent peer, once in [`DEAD_AFTER`] for each.
+    fn close_dead_link(&mut self, peer_id: PeerId) {
+        self.closed_dead.retain(|_, at| at.elapsed() < DEAD_AFTER);
+        if let std::collections::hash_map::Entry::Vacant(closed) = self.closed_dead.entry(peer_id) {
+            closed.insert(Instant::now());
+            tracing::warn!(%peer_id, "nothing arrives from the peer; connection closed");
+            let _ = self.swarm.disconnect_peer_id(peer_id);
+        }
+    }
+
+    /// A connection refused for a limit. A peer that dials again has lost the one
+    /// it had: if nothing arrives there, it is closed, and the next dial gets in.
+    fn on_over_limit(&mut self, peer: Option<PeerId>, cause: &libp2p::swarm::ConnectionDenied) {
+        let (Some(peer_id), Some(limit)) = (
+            peer,
+            cause.downcast_ref::<libp2p::connection_limits::Exceeded>(),
+        ) else {
+            return;
+        };
+        let silent = self.heard.get(&peer_id).map(|at| at.elapsed());
+        self.over_limit_logged
+            .retain(|_, at| at.elapsed() < Duration::from_secs(60));
+        if self.over_limit_logged.len() < crate::peer_allowlist::REFUSED_TRACKED_MAX
+            && !self.over_limit_logged.contains_key(&peer_id)
+        {
+            self.over_limit_logged.insert(peer_id, Instant::now());
+            tracing::warn!(%peer_id, %limit, ?silent, "connection refused");
+        }
+        if silent.is_some_and(|silent| silent >= DEAD_IF_DIALED_AFTER) {
+            self.close_dead_link(peer_id);
+        }
+    }
+
     fn reconnect_due_peers(&mut self) {
         let to_reconnect = self.reconnection.peers_to_reconnect();
         for (peer_id, addr) in to_reconnect {
@@ -2892,6 +3007,11 @@ impl NetworkService {
     }
 
     fn handle_swarm_event(&mut self, event: SwarmEvent<N42BehaviourEvent>) {
+        if let SwarmEvent::Behaviour(event) = &event
+            && let Some(at) = sender_of(event).and_then(|peer| self.heard.get_mut(&peer))
+        {
+            *at = Instant::now();
+        }
         match event {
             SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 propagation_source,
@@ -2969,6 +3089,7 @@ impl NetworkService {
             }
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                 self.note_connected(peer_id);
+                self.heard.insert(peer_id, Instant::now());
                 tracing::info!(%peer_id, "peer connected");
                 metrics::gauge!("n42_active_peer_connections").increment(1.0);
                 self.reconnection.on_connected(&peer_id);
@@ -2996,6 +3117,7 @@ impl NetworkService {
                 metrics::gauge!("n42_active_peer_connections").decrement(1.0);
                 self.reconnection.on_disconnected(&peer_id);
                 if num_established == 0 {
+                    self.heard.remove(&peer_id);
                     self.gossip_stalls.on_disconnected(&peer_id);
                 }
                 self.pending_gov5_status_peers.remove(&peer_id);
@@ -3048,6 +3170,7 @@ impl NetworkService {
             } => {
                 if let libp2p::swarm::DialError::Denied { cause } = &error {
                     self.count_allowlist_refusal("outbound", Some(peer_id), cause);
+                    self.on_over_limit(Some(peer_id), cause);
                 }
                 tracing::debug!(%peer_id, "outgoing connection error");
                 self.reconnection.on_dial_failure(&peer_id);
@@ -3058,6 +3181,7 @@ impl NetworkService {
                 ..
             } => {
                 self.count_allowlist_refusal("inbound", peer_id, &cause);
+                self.on_over_limit(peer_id, &cause);
             }
             SwarmEvent::NewListenAddr { address, .. } => {
                 let local_peer_id = *self.swarm.local_peer_id();
@@ -6219,7 +6343,7 @@ impl NetworkService {
                         height: response.current_height,
                     });
                     metrics::counter!("n42_gov5_status_succeeded_total").increment(1);
-                    tracing::info!(%peer, height = response.current_height, "validated gov5 status response");
+                    tracing::debug!(%peer, height = response.current_height, "validated gov5 status response");
                 } else {
                     self.gov5_chain_authenticated_peers.remove(&peer);
                     metrics::counter!("n42_gov5_status_failed_total").increment(1);
@@ -10932,6 +11056,240 @@ mod view_report_tests {
                 task.abort();
             }
         }
+    }
+
+    /// The port of a participant that listens on TCP.
+    async fn tcp_port(service: &mut NetworkService) -> u16 {
+        service
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                service.swarm.select_next_some().await
+                && let Some(port) = address.iter().find_map(|part| match part {
+                    libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                    _ => None,
+                })
+            {
+                return port;
+            }
+        }
+    }
+
+    /// A way to `port` that passes bytes; each notice stops it or sets it going
+    /// again. Both ends stay open and no byte is lost.
+    async fn stoppable_way(port: u16) -> (Multiaddr, Arc<tokio::sync::Notify>) {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_addr(proxy.local_addr().unwrap().port());
+        let turn = Arc::new(tokio::sync::Notify::new());
+        let turned = turn.clone();
+        tokio::spawn(async move {
+            let (mut near, _) = proxy.accept().await.unwrap();
+            let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut copy = std::pin::pin!(tokio::io::copy_bidirectional(&mut near, &mut far));
+            loop {
+                tokio::select! {
+                    _ = &mut copy => break,
+                    _ = turned.notified() => turned.notified().await,
+                }
+            }
+        });
+        (addr, turn)
+    }
+
+    fn member_swarm(
+        key: libp2p::identity::Keypair,
+        identity: H2V4ChainIdentity,
+    ) -> Swarm<crate::transport::N42Behaviour> {
+        let mut config = crate::transport::TransportConfig::for_network_size(4);
+        config.profile1_max_block_bytes = Some(64 << 20);
+        crate::transport::build_interop_participant_swarm(key, config, 1, identity.genesis_hash)
+            .unwrap()
+    }
+
+    fn tcp_addr(port: u16) -> Multiaddr {
+        format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()
+    }
+
+    /// A second dial beside a live connection is refused and closes nothing, and
+    /// one where nothing gets through for 15 s, as under a large block, stays. When
+    /// the link is dead and its peer dials again, it is closed and the next dial
+    /// gets in; votes pass both ways, by gossip and direct.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_connection_gives_way_when_its_peer_dials_again() {
+        use crate::gov5_rpc::Gov5HotstuffDirectRequest;
+        use libp2p::request_response::{Event, Message};
+
+        let identity = H2V4ChainIdentity {
+            chain_id: 4459,
+            genesis_hash: B256::repeat_byte(0x59),
+        };
+        let vote = |voter| {
+            encode_gov5_gossip_message(&H2Message::Vote(crate::h2_wire::H2Vote {
+                view: 100,
+                block_hash: B256::repeat_byte(0x44),
+                voter,
+                signature: n42_primitives::BlsSecretKey::random().unwrap().sign(b"v"),
+                high_tc: crate::h2_wire::H2HighTc::Absent,
+            }))
+            .unwrap()
+        };
+        let (ours, theirs) = (vote(0), vote(1));
+        let topic = gov5_h2_topic(identity.genesis_hash);
+        let (mut a, _handle, _rx, _data, a_peer) = chain94_participant(identity, 0);
+        let port = tcp_port(&mut a).await;
+        let addr = tcp_addr(port);
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let swarm = || {
+            let mut swarm = member_swarm(key.clone(), identity);
+            swarm.behaviour_mut().gossipsub.subscribe(&topic).unwrap();
+            swarm
+        };
+        let (mut first, mut second) = (swarm(), swarm());
+        let (way, turn) = stoppable_way(port).await;
+        first.dial(way).unwrap();
+
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let (mut connected, mut refused, mut stalled) = (false, 0, None::<Instant>);
+        let mut going = false;
+        // A live link: two more dials refused. Then 15 s without a byte, and 8 s on.
+        while stalled.is_none_or(|at| at.elapsed() < Duration::from_secs(23)) {
+            tokio::select! {
+                event = a.swarm.select_next_some() => {
+                    connected |= matches!(event, SwarmEvent::ConnectionEstablished { .. });
+                    assert!(!matches!(event, SwarmEvent::ConnectionClosed { .. }), "a live connection is closed");
+                    refused += usize::from(matches!(event, SwarmEvent::IncomingConnectionError { .. }));
+                    a.handle_swarm_event(event);
+                }
+                _ = first.select_next_some() => {}
+                _ = second.select_next_some() => {}
+                _ = tick.tick() => {
+                    a.close_dead_links();
+                    a.ask_for_status();
+                    match stalled {
+                        None if refused >= 2 => {
+                            turn.notify_one();
+                            stalled = Some(Instant::now());
+                        }
+                        None if connected => drop(second.dial(addr.clone())),
+                        Some(at) if !going && at.elapsed() >= Duration::from_secs(15) => {
+                            going = true;
+                            turn.notify_one();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        turn.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(first);
+
+        // By gossip and direct at the peer, by gossip and direct at us.
+        let (mut got, mut sent) = ([false; 4], [false; 2]);
+        let dead = Instant::now();
+        while got != [true; 4] && dead.elapsed() < DEAD_AFTER {
+            tokio::select! {
+                event = a.swarm.select_next_some() => {
+                    match &event {
+                        SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => got[2] |= message.data == theirs,
+                        SwarmEvent::Behaviour(N42BehaviourEvent::Gov5HotstuffDirect(Event::Message { message: Message::Request { request, .. }, .. })) => got[3] |= request.data == theirs,
+                        _ => {}
+                    }
+                    a.handle_swarm_event(event);
+                }
+                event = second.select_next_some() => match event {
+                    SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => got[0] |= message.data == ours,
+                    SwarmEvent::Behaviour(N42BehaviourEvent::Gov5HotstuffDirect(Event::Message { message: Message::Request { request, .. }, .. })) => got[1] |= request.data == ours,
+                    _ => {}
+                },
+                _ = tick.tick() => {
+                    if !second.is_connected(&a_peer) {
+                        let _ = second.dial(addr.clone());
+                        continue;
+                    }
+                    for (i, (swarm, to, data)) in [(&mut a.swarm, peer, &ours), (&mut second, a_peer, &theirs)].into_iter().enumerate() {
+                        if !sent[i] && swarm.behaviour_mut().gossipsub.publish(topic.clone(), data.clone()).is_ok() {
+                            sent[i] = true;
+                            swarm.behaviour_mut().gov5_hotstuff_direct.send_request(&to, Gov5HotstuffDirectRequest { data: data.clone() });
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            got, [true; 4],
+            "votes at the peer and at us, by gossip and direct"
+        );
+    }
+
+    /// Nobody dials: a dead connection is closed after 20 s, and a silent peer
+    /// that doesn't know the status request stays connected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_connection_is_closed_without_a_dial() {
+        use libp2p::request_response::{Event, OutboundFailure};
+
+        let identity = H2V4ChainIdentity {
+            chain_id: 4459,
+            genesis_hash: B256::repeat_byte(0x59),
+        };
+        let (mut a, _handle, _rx, _data, _) = chain94_participant(identity, 0);
+        let (way, turn) = stoppable_way(tcp_port(&mut a).await).await;
+        a.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let quic = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = a.swarm.select_next_some().await
+                && quic_udp_port(&address).is_some()
+            {
+                break address;
+            }
+        };
+        let mut lost = member_swarm(libp2p::identity::Keypair::generate_ed25519(), identity);
+        lost.dial(way).unwrap();
+        let mut stranger = crate::transport::build_swarm_with_validator_index(
+            libp2p::identity::Keypair::generate_ed25519(),
+            crate::transport::TransportConfig::for_network_size(4),
+            None,
+            identity.genesis_hash,
+        )
+        .unwrap();
+        stranger.dial(quic).unwrap();
+        let (lost_peer, stranger_peer) = (*lost.local_peer_id(), *stranger.local_peer_id());
+
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let (mut since, mut closed, mut unknown) = (None::<Instant>, None, 0);
+        while since.is_none_or(|at| at.elapsed() < Duration::from_secs(26)) {
+            tokio::select! {
+                event = a.swarm.select_next_some() => {
+                    match &event {
+                        SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                            assert_eq!(*peer_id, lost_peer, "the silent peer stays");
+                            closed = since.map(|at| at.elapsed());
+                        }
+                        SwarmEvent::Behaviour(N42BehaviourEvent::Gov5Status(Event::OutboundFailure { peer, error: OutboundFailure::UnsupportedProtocols, .. })) if *peer == stranger_peer => unknown += 1,
+                        _ => {}
+                    }
+                    a.handle_swarm_event(event);
+                }
+                _ = lost.select_next_some() => {}
+                _ = stranger.select_next_some() => {}
+                _ = tick.tick() => {
+                    a.close_dead_links();
+                    a.ask_for_status();
+                    if since.is_none() && a.swarm.is_connected(&lost_peer) && a.swarm.is_connected(&stranger_peer) {
+                        since = Some(Instant::now());
+                        turn.notify_one();
+                    }
+                }
+            }
+        }
+        let closed = closed.expect("the dead connection is closed");
+        assert!(closed >= Duration::from_secs(19), "closed after {closed:?}");
+        assert!(a.swarm.is_connected(&stranger_peer));
+        assert!(unknown >= 3, "the silent peer was asked {unknown} times");
     }
 
     /// AM42, ruled 2026-12-09 (n42-52): result 2 is "not accepted now; the
