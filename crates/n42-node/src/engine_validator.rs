@@ -1,4 +1,6 @@
+use alloy_eips::Decodable2718;
 use alloy_primitives::{B256, Bytes, U256, keccak256};
+use alloy_rlp::Header as RlpHeader;
 use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes, PayloadError};
 use n42_consensus::{
     N42HeaderProfile, gov5_native_rewards_root, gov5_withdrawals_to_rewards,
@@ -69,10 +71,23 @@ where
         payload: ExecutionData,
     ) -> Result<SealedBlock<N42Block>, NewPayloadError> {
         if self.header_profile == N42HeaderProfile::Ethereum {
+            let transactions = payload.payload.transactions().clone();
             return self
                 .payload
                 .ensure_well_formed_payload::<N42TxEnvelope>(payload)
-                .map_err(Into::into);
+                .map_err(|error| {
+                    // The envelope's decoding drops the reason of a legacy transaction.
+                    let undecoded = |tx: &&Bytes| N42TxEnvelope::decode_2718_exact(tx).is_err();
+                    if matches!(error, PayloadError::Decode(_))
+                        && transactions
+                            .iter()
+                            .find(undecoded)
+                            .is_some_and(|tx| legacy_gas_price_overflows(tx))
+                    {
+                        return PayloadError::Decode(alloy_rlp::Error::Overflow).into();
+                    }
+                    error.into()
+                });
         }
 
         let expected_hash = payload.block_hash();
@@ -191,6 +206,33 @@ where
     ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
         self.payload_block(payload).map(Arc::new)
     }
+}
+
+/// Whether `tx` is a legacy transaction that does not decode for one reason alone: its gas price, a
+/// number of up to 256 bits, needs more than the 128 the transaction type holds.
+fn legacy_gas_price_overflows(mut tx: &[u8]) -> bool {
+    let Ok(mut fields) = RlpHeader::decode_bytes(&mut tx, true) else {
+        return false;
+    };
+    let mut items = [[].as_slice(); 9];
+    for item in &mut items {
+        let Ok(bytes) = RlpHeader::decode_bytes(&mut fields, false) else {
+            return false;
+        };
+        *item = bytes;
+    }
+    if !tx.is_empty()
+        || !fields.is_empty()
+        || !(17..=32).contains(&items[1].len())
+        || items[1][0] == 0
+    {
+        return false;
+    }
+    // With a small gas price in its place the rest has to decode.
+    items[1] = &[1];
+    let mut rest = Vec::new();
+    alloy_rlp::encode_list::<_, [u8]>(&items, &mut rest);
+    N42TxEnvelope::decode_2718_exact(&rest).is_ok()
 }
 
 /// The refusal of a payload on a Profile-1 chain whose hash is not that of a
@@ -513,6 +555,65 @@ mod tests {
             body: BlockBody::<N42TxEnvelope>::default(),
         };
         ExecutionData::from_block_unchecked(block.header.hash_slow(), &block)
+    }
+
+    /// A legacy gas price over 128 bits is named as an overflow on an Ethereum chain; a transaction
+    /// with any other fault keeps its text, and one that decodes gets as far as the block hash.
+    #[test]
+    fn a_gas_price_over_128_bits_is_an_overflow() {
+        let validator = N42EngineValidator::new(
+            Arc::new(reth_chainspec::ChainSpecBuilder::mainnet().build()),
+            N42HeaderProfile::Ethereum,
+        );
+        let convert_all = |transactions: [Vec<u8>; 2]| {
+            let mut v1 =
+                alloy_rpc_types_engine::ExecutionPayloadV1::from_block_slow(&N42Block::default());
+            v1.transactions = transactions.map(Into::into).into();
+            let sidecar = alloy_rpc_types_engine::ExecutionPayloadSidecar::none();
+            let payload = ExecutionData::new(v1.into(), sidecar);
+            PayloadValidator::<EthEngineTypes>::convert_payload_to_block(&validator, payload)
+                .unwrap_err()
+        };
+        // nonce, gas price, gas limit, to, value, input, v, r, s
+        let tx = |changes: &[(usize, &[u8])]| {
+            let mut items = [
+                &[1][..],
+                &[7],
+                &[0x52, 8],
+                &[9; 20],
+                &[1],
+                &[],
+                &[27],
+                &[1],
+                &[1],
+            ];
+            changes.iter().for_each(|(at, item)| items[*at] = item);
+            let mut out = Vec::new();
+            alloy_rlp::encode_list::<_, [u8]>(&items, &mut out);
+            out
+        };
+        let convert = |last| convert_all([tx(&[]), last]);
+        let (most, high) = ([0xff; 16], [0xff; 31]);
+        assert!(convert(tx(&[])).is_block_hash_mismatch());
+        assert!(convert(tx(&[(1, &most)])).is_block_hash_mismatch());
+        for price in [&[1; 17][..], &high, &[0xff; 32]] {
+            assert_eq!(convert(tx(&[(1, price)])).to_string(), "overflow");
+        }
+        let behind = [tx(&[(1, &high)]), vec![0]].concat();
+        let short = tx(&[(1, &high)])[..60].to_vec();
+        for malformed in [
+            tx(&[(1, &[0xff; 33])]),
+            tx(&[(1, &[&[0][..], &high].concat())]),
+            tx(&[(1, &high), (0, &[1; 9])]),
+            tx(&[(1, &high), (3, &[9; 19])]),
+            behind,
+            short,
+        ] {
+            assert_ne!(convert(malformed.clone()).to_string(), "overflow");
+            // The first transaction that does not decode gives the reason.
+            let both = convert_all([malformed, tx(&[(1, &high)])]);
+            assert_ne!(both.to_string(), "overflow");
+        }
     }
 
     fn zero_ommers_payload() -> ExecutionData {
