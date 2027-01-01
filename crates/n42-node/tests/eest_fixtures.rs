@@ -27,6 +27,8 @@
 //! - `transaction_tests`: raw transactions through the steps of
 //!   `eth_sendRawTransaction`, on every fork the fixture names: admitted with
 //!   the fixture's sender, or refused.
+//! - `profile1_state_tests`, `profile1_transaction_tests`: the same input under
+//!   the rules of a Profile-1 chain, for Osaka and Amsterdam.
 //! - `eest_engine_api` (ignored: they need `N42_EEST_NODE`, the node program):
 //!   `blockchain_tests_engine` and `blockchain_tests_engine_reorg` against the
 //!   program over HTTP: statuses, error codes, forkchoice, payload building,
@@ -66,8 +68,11 @@ use evm2::{
 use n42_consensus::{N42Consensus, N42HeaderProfile};
 use n42_execution::N42EvmConfig;
 use n42_node::{
-    engine_types::N42EngineTypes, engine_validator::N42EngineValidator,
-    native_pool::N42PooledTransaction, p1_admission,
+    engine_types::N42EngineTypes,
+    engine_validator::N42EngineValidator,
+    native_pool::N42PooledTransaction,
+    p1_admission,
+    qmdb_state::{gov5_block_operations, gov5_qmdb_genesis_tree},
 };
 use n42_tx_types::{Block, N42Primitives, N42TxEnvelope};
 use reth_chain_state::NewCanonicalChain;
@@ -90,6 +95,7 @@ use reth_transaction_pool::{
     PoolTransaction, TransactionOrigin, TransactionValidationOutcome, blobstore::InMemoryBlobStore,
     validate::EthTransactionValidatorBuilder,
 };
+use reth_trie_common::bundle_state::BundleState;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -433,7 +439,8 @@ fn run_suite(suite: &str, run: impl Fn(&Value, &mut Refusals) -> Result<(), Stri
                             .unwrap_or(path)
                             .display()
                             .to_string();
-                        for (name, case) in cases {
+                        for (name, mut case) in cases {
+                            case["name"] = json!(name);
                             let id = format!("{short} {name}");
                             if !id.contains(&filter) {
                                 continue;
@@ -534,6 +541,7 @@ fn database(state: &State) -> CacheDB<EmptyDB> {
 
 struct Executed {
     state: State,
+    bundle: BundleState,
     logs: B256,
     success: bool,
     gas_used: u64,
@@ -605,6 +613,7 @@ fn execute(
     }
     Ok(Executed {
         state,
+        bundle,
         logs: keccak256(alloy_rlp::encode(&receipt.logs)),
         success: receipt.success,
         gas_used: receipt.cumulative_gas_used,
@@ -694,6 +703,136 @@ fn check_state_case(
         return Err(format!("state root {got} expected {root}"));
     }
     Ok(())
+}
+
+/// The state tests of Osaka and Amsterdam as transactions of a Profile-1 block (standard
+/// P1-EEST-1): the answers are the fixture's, and the QMDB root is compared between the clients.
+/// `N42_P1_EEST_LINES` names the file for the lines, one a case: name, index, `ok`, `revert` or
+/// `refused`, gas used, root. Blob transactions are left out. Needs the whole release in
+/// `N42_EEST_FIXTURES` and `N42_EEST_FILTER=state_tests/for_`.
+#[test]
+fn profile1_state_tests() {
+    let Some(out) = std::env::var_os("N42_P1_EEST_LINES") else {
+        return;
+    };
+    let specs = [
+        ("Osaka", profile1_spec(false)),
+        ("Amsterdam", profile1_spec(true)),
+    ];
+    let lines = Mutex::new(Vec::new());
+    let by_rule = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_suite("state_tests", |case, refusals| {
+            for (network, spec) in &specs {
+                let posts = case["post"][network].as_array().into_iter().flatten();
+                for (index, post) in posts.enumerate() {
+                    if text(&post["txbytes"]).starts_with("0x03") {
+                        continue;
+                    }
+                    let header = profile1_header(&case["env"]);
+                    let (line, checked) = profile1_state_case(spec, case, post, &header, refusals)?;
+                    lines
+                        .lock()
+                        .expect("lines")
+                        .push(format!("{} {index} {line}\n", text(&case["name"])));
+                    let Err(error) = checked else { continue };
+                    // A difference by rule goes away with the fixture's own slot or PREVRANDAO.
+                    let (mut slot, mut random) = (header.clone(), header);
+                    slot.slot_number = case["env"].get("slotNumber").map(number);
+                    random.mix_hash = hash(&case["env"]["currentRandom"]);
+                    let rule = [slot, random].iter().position(|header| {
+                        profile1_state_case(spec, case, post, header, refusals)
+                            .is_ok_and(|(_, checked)| checked.is_ok())
+                    });
+                    by_rule[rule.ok_or(error)?].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        });
+    }));
+    let mut lines = lines.into_inner().expect("lines");
+    lines.sort();
+    std::fs::write(out, lines.concat()).expect("the lines");
+    assert_eq!(lines.len(), 30_027, "cases");
+    assert!(ran.is_ok(), "cases differ from the fixture");
+    assert_eq!(
+        by_rule.map(AtomicUsize::into_inner),
+        [13, 36],
+        "slot, PREVRANDAO"
+    );
+}
+
+/// gov5's standard genesis as a chain with the fixtures' id 1.
+fn profile1_spec(amsterdam: bool) -> Arc<ChainSpec> {
+    let mut raw: Value = serde_json::from_str(include_str!(
+        "../testdata/profile1/gov5/V10/standard_genesis.json"
+    ))
+    .expect("the genesis");
+    raw["config"]["chainId"] = json!(1);
+    raw["config"]["amsterdamTime"] = json!(if amsterdam { 0 } else { u32::MAX });
+    let (spec, _, _) = n42_chainspec::profile1::profile1_chain_spec(&raw).expect("Profile 1");
+    Arc::new(spec)
+}
+
+/// The block of a case. Profile 1's own: PREVRANDAO 0, the slot is the number, no blobs.
+fn profile1_header(env: &Value) -> Header {
+    Header {
+        beneficiary: address(text(&env["currentCoinbase"])),
+        gas_limit: number(&env["currentGasLimit"]),
+        number: number(&env["currentNumber"]),
+        timestamp: number(&env["currentTimestamp"]),
+        base_fee_per_gas: Some(number(&env["currentBaseFee"])),
+        excess_blob_gas: Some(0),
+        slot_number: Some(number(&env["currentNumber"])),
+        ..Default::default()
+    }
+}
+
+/// The case's line without its name, and whether the answers are the fixture's.
+fn profile1_state_case(
+    spec: &Arc<ChainSpec>,
+    case: &Value,
+    post: &Value,
+    header: &Header,
+    refusals: &mut Refusals,
+) -> Result<(String, Result<(), String>), String> {
+    let pre = state(&case["pre"]);
+    let at_start = genesis(
+        "Osaka",
+        &case["config"],
+        &json!({ "gasLimit": "0x1" }),
+        &pre,
+    )?;
+    let mut tree = gov5_qmdb_genesis_tree(&at_start).map_err(|error| error.to_string())?;
+    let config = N42EvmConfig::new(spec.clone());
+    let ran = execute(&config, header, &pre, &bytes(&post["txbytes"]));
+    let (status, gas, after) = match &ran {
+        Err(_) => ("refused", 0, &pre),
+        Ok(ran) => {
+            let changes = gov5_block_operations(&ran.bundle, &[], spec.as_ref(), header.timestamp);
+            tree.apply_sorted_ops(changes)
+                .map_err(|error| error.to_string())?;
+            let status = if ran.success { "ok" } else { "revert" };
+            (status, ran.gas_used, &ran.state)
+        }
+    };
+    let line = format!("{status} {gas} {}", B256::from(tree.root()));
+    let want = state(&post["state"]);
+    let other = after
+        .keys()
+        .chain(want.keys())
+        .find(|&who| after.get(who) != want.get(who));
+    if let Some(who) = other {
+        let error = format!(
+            "account {who}: {:?}, expected {:?}",
+            after.get(who),
+            want.get(who)
+        );
+        return Ok((line, Err(error)));
+    }
+    // The accounts are compared; the fixture's root is Merkle's.
+    let root = state_root(after);
+    Ok((line, check_state_case(post, root, &pre, ran, refusals)))
 }
 
 #[test]
@@ -1127,7 +1266,7 @@ fn fork_genesis(fork: &str) -> Result<Genesis, String> {
 /// The steps of `eth_sendRawTransaction`: decode, recover the sender, validate
 /// for the pool. The sender has the transaction's nonce and every coin, so
 /// that only the transaction itself decides.
-fn admit(raw: &[u8], fork: &str) -> Result<Address, String> {
+fn admit(raw: &[u8], spec: Arc<ChainSpec>, rules: p1_admission::Rules) -> Result<Address, String> {
     let tx = N42TxEnvelope::decode_2718_exact(raw)
         .map_err(|error| {
             // The envelope names no reason for a legacy transaction.
@@ -1142,18 +1281,13 @@ fn admit(raw: &[u8], fork: &str) -> Result<Address, String> {
         .map_err(|_| "no sender".to_owned())?;
     let sender = tx.signer();
     let tx = N42PooledTransaction::try_from_consensus(tx).map_err(|error| error.to_string())?;
-    let spec = Arc::new(ChainSpec::from(
-        fork_genesis(fork).unwrap_or_else(|e| panic!("{e}")),
-    ));
     let provider = MockEthProvider::<N42Primitives>::new()
         .with_chain_spec(spec.clone())
         .with_genesis_block();
     provider.add_account(sender, ExtendedAccount::new(tx.nonce(), U256::MAX));
     let mut validator = EthTransactionValidatorBuilder::new(provider, N42EvmConfig::new(spec))
         .build::<N42PooledTransaction, _>(InMemoryBlobStore::default());
-    validator.set_additional_stateless_validation(p1_admission::stateless_validation(
-        p1_admission::Rules::default(),
-    ));
+    validator.set_additional_stateless_validation(p1_admission::stateless_validation(rules));
     match validator.validate_one(TransactionOrigin::External, tx) {
         TransactionValidationOutcome::Valid { .. } => Ok(sender),
         TransactionValidationOutcome::Invalid(_, error) => Err(error.to_string()),
@@ -1162,7 +1296,7 @@ fn admit(raw: &[u8], fork: &str) -> Result<Address, String> {
 }
 
 /// One transaction by its raw bytes, admitted or refused as the fixture says.
-fn transaction_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+fn transaction_test(case: &Value, refusals: &mut Refusals, profile1: bool) -> Result<(), String> {
     let raw = bytes(&case["txbytes"]);
     let results = case["result"].as_object().ok_or("no result")?;
     if results.is_empty() {
@@ -1173,7 +1307,22 @@ fn transaction_test(case: &Value, refusals: &mut Refusals) -> Result<(), String>
         if control() {
             sender = sender.is_none().then_some(Address::ZERO);
         }
-        let said = admit(&raw, fork);
+        let (spec, rules) = if profile1 {
+            let (Some(amsterdam), rules) = (
+                ["Osaka", "Amsterdam"].iter().position(|name| name == fork),
+                p1_admission::Rules {
+                    profile1,
+                    ..Default::default()
+                },
+            ) else {
+                continue;
+            };
+            (profile1_spec(amsterdam == 1), rules)
+        } else {
+            let genesis = fork_genesis(fork).unwrap_or_else(|e| panic!("{e}"));
+            (Arc::new(ChainSpec::from(genesis)), Default::default())
+        };
+        let said = admit(&raw, spec, rules);
         if (said.as_ref().ok() == sender.as_ref()) == control() {
             return Err(format!("{fork}: {said:?}, expected {sender:?}"));
         }
@@ -1186,7 +1335,17 @@ fn transaction_test(case: &Value, refusals: &mut Refusals) -> Result<(), String>
 
 #[test]
 fn eest_transaction_tests() {
-    run_suite("transaction_tests", transaction_test);
+    run_suite("transaction_tests", |case, refusals| {
+        transaction_test(case, refusals, false)
+    });
+}
+
+/// The same on Profile 1, for the two forks whose rules it has.
+#[test]
+fn profile1_transaction_tests() {
+    run_suite("transaction_tests", |case, refusals| {
+        transaction_test(case, refusals, true)
+    });
 }
 
 #[test]

@@ -77,3 +77,22 @@ Report: `/data/n42-build/audit-notes/devnet/precompile-suites-p1-n42-26.md`.
 
 - Once `fix/p1-no-randomness-precompile` merges, the active set is the Osaka 18 (the test already allows that).
 - Further shared vectors (gov5 fused-ops-v1, EVM opcodes 0x0c-0x0f) can join `shared-vectors/` the same way.
+
+## 6. EEST state and transaction tests on Profile 1 (2027-01-01, test only)
+
+- **Design.** Section 1 left the state tests out because of their Merkle roots. The v21.0.3 files hold the whole
+  post-state and the receipt, so status, gas, logs and every account are compared with the file, and the QMDB root with
+  the other clients. `profile1_state_tests` stands in `crates/n42-node/tests/eest_fixtures.rs`, whose executor and
+  comparison it uses, not in `profile1_precompile_suites.rs`: less code.
+- **Road.** `N42EvmConfig` of a Profile-1 chain with id 1, `amsterdamTime` 0 or never; `gov5_qmdb_genesis_tree` for the
+  pre-state and `gov5_block_operations` for the transaction's changes. PREVRANDAO 0, slot = number, no blob gas.
+- **Result.** 30,027 cases (Osaka and Amsterdam without type 3): every answer is the fixture's but for 49 that Profile 1
+  decides otherwise, 13 by the slot and 36 by PREVRANDAO. Each of the 49 agrees when it is run again with the fixture's
+  own value, and the two counts are asserted. The file of lines is the one of the other clients byte for byte (sha256
+  3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c), also with `N42_FAST_TRANSFER=1`.
+- **Transaction tests.** The Osaka and Amsterdam results through the Profile-1 pool rules: no difference.
+- **Not covered.** One transaction a block: block gas, requests and the history contract are not touched. The rules that
+  refuse a whole block for its sender or its authorizations stand before the executor and don't run here.
+- **To run.** `N42_EEST_FIXTURES=<release>/fixtures N42_EEST_FILTER=state_tests/for_ N42_P1_EEST_LINES=<file>
+  cargo test --release -p n42-node --test eest_fixtures profile1_state` (about 5 s on 4 CPUs). Without
+  `N42_P1_EEST_LINES` the test is passed over.
