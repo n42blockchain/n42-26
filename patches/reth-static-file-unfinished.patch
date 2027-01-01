@@ -178,10 +178,10 @@ index 3c1bda8..f846154 100644
          }
  
 diff --git a/crates/storage/provider/src/providers/static_file/manager.rs b/crates/storage/provider/src/providers/static_file/manager.rs
-index 6c62585..9cfb85d 100644
+index dbf018c..2179479 100644
 --- a/crates/storage/provider/src/providers/static_file/manager.rs
 +++ b/crates/storage/provider/src/providers/static_file/manager.rs
-@@ -361,6 +361,11 @@ impl<N: NodePrimitives> StaticFileProviderInner<N> {
+@@ -354,6 +354,11 @@ impl<N: NodePrimitives> StaticFileProviderInner<N> {
          } else {
              None
          };

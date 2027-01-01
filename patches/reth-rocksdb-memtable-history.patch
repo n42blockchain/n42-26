@@ -28,10 +28,10 @@ index f40520a..65210c5 100644
  };
  pub(crate) use provider::{PendingRocksDBBatches, RocksDBWriteCtx};
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index b279363..025fcb3 100644
+index b928c01..5cebaa2 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
-@@ -110,6 +110,16 @@ pub struct RocksDBTableStats {
+@@ -77,6 +77,16 @@ pub struct RocksDBTableStats {
      pub pending_compaction_bytes: u64,
  }
  
@@ -48,7 +48,7 @@ index b279363..025fcb3 100644
  /// Database-level statistics for `RocksDB`.
  ///
  /// Contains both per-table statistics and DB-level metrics like WAL size.
-@@ -185,10 +195,65 @@ const DEFAULT_WRITE_BUFFER_SIZE: usize = 128 << 20;
+@@ -152,10 +162,65 @@ const DEFAULT_WRITE_BUFFER_SIZE: usize = 128 << 20;
  
  /// Default total `RocksDB` memtable memory budget across column families (4 GiB).
  ///
@@ -116,7 +116,7 @@ index b279363..025fcb3 100644
  /// Default buffer capacity for compression in batches.
  /// 4 KiB matches common block/page sizes and comfortably holds typical history values,
  /// reducing the first few reallocations without over-allocating.
-@@ -197,8 +262,8 @@ const DEFAULT_COMPRESS_BUF_CAPACITY: usize = 4096;
+@@ -164,8 +229,8 @@ const DEFAULT_COMPRESS_BUF_CAPACITY: usize = 4096;
  /// Default auto-commit threshold for batch writes (512 MiB).
  ///
  /// When a batch exceeds this size, it is automatically committed to prevent OOM
@@ -127,7 +127,7 @@ index b279363..025fcb3 100644
  /// The consistency check on startup heals any crash that occurs between auto-commits.
  const DEFAULT_AUTO_COMMIT_THRESHOLD: usize = 512 * 1024 * 1024;
  
-@@ -219,6 +284,10 @@ pub struct RocksDBBuilder {
+@@ -186,6 +251,10 @@ pub struct RocksDBBuilder {
      log_level: rocksdb::LogLevel,
      block_cache: Cache,
      read_only: bool,
@@ -138,7 +138,7 @@ index b279363..025fcb3 100644
  }
  
  impl fmt::Debug for RocksDBBuilder {
-@@ -227,6 +296,7 @@ impl fmt::Debug for RocksDBBuilder {
+@@ -194,6 +263,7 @@ impl fmt::Debug for RocksDBBuilder {
              .field("path", &self.path)
              .field("column_families", &self.column_families)
              .field("enable_metrics", &self.enable_metrics)
@@ -146,7 +146,7 @@ index b279363..025fcb3 100644
              .finish()
      }
  }
-@@ -243,6 +313,31 @@ impl RocksDBBuilder {
+@@ -210,6 +280,31 @@ impl RocksDBBuilder {
              log_level: rocksdb::LogLevel::Info,
              block_cache: cache,
              read_only: false,
@@ -178,7 +178,7 @@ index b279363..025fcb3 100644
          }
      }
  
-@@ -262,6 +357,7 @@ impl RocksDBBuilder {
+@@ -229,6 +324,7 @@ impl RocksDBBuilder {
          log_level: rocksdb::LogLevel,
          cache: &Cache,
          enable_statistics: bool,
@@ -186,7 +186,7 @@ index b279363..025fcb3 100644
      ) -> Options {
          // Follow recommend tuning guide from RocksDB wiki, see https://github.com/facebook/rocksdb/wiki/Setup-Options-and-Basic-Tuning
          let table_options = Self::default_table_options(cache);
-@@ -273,7 +369,8 @@ impl RocksDBBuilder {
+@@ -240,7 +336,8 @@ impl RocksDBBuilder {
          options.set_max_background_jobs(DEFAULT_MAX_BACKGROUND_JOBS);
          options.set_bytes_per_sync(DEFAULT_BYTES_PER_SYNC);
          let write_buffer_manager =
@@ -196,7 +196,7 @@ index b279363..025fcb3 100644
          options.set_write_buffer_manager(&write_buffer_manager);
  
          options.set_bottommost_compression_type(DBCompressionType::Zstd);
-@@ -433,20 +530,35 @@ impl RocksDBBuilder {
+@@ -400,20 +497,35 @@ impl RocksDBBuilder {
  
      /// Builds the [`RocksDBProvider`].
      pub fn build(self) -> ProviderResult<RocksDBProvider> {
@@ -235,7 +235,7 @@ index b279363..025fcb3 100644
                  ColumnFamilyDescriptor::new(name.clone(), cf_options)
              })
              .collect();
-@@ -483,10 +595,13 @@ impl RocksDBBuilder {
+@@ -450,10 +562,13 @@ impl RocksDBBuilder {
                      "Preserving unknown column families"
                  );
                  cf_descriptors.extend(unknown_column_families.into_iter().map(|name| {
@@ -253,7 +253,7 @@ index b279363..025fcb3 100644
                  }));
              }
          }
-@@ -793,6 +908,29 @@ impl RocksDBProviderInner {
+@@ -760,6 +875,29 @@ impl RocksDBProviderInner {
          stats
      }
  
@@ -283,7 +283,7 @@ index b279363..025fcb3 100644
      /// Returns database-level statistics including per-table stats and WAL size.
      fn db_stats(&self) -> RocksDBStats {
          RocksDBStats { tables: self.table_stats(), wal_size_bytes: self.wal_size_bytes() }
-@@ -1201,6 +1339,12 @@ impl RocksDBProvider {
+@@ -1168,6 +1306,12 @@ impl RocksDBProvider {
          self.0.table_stats()
      }
  
@@ -296,7 +296,7 @@ index b279363..025fcb3 100644
      /// Returns the total size of WAL (Write-Ahead Log) files in bytes.
      ///
      /// This scans the `RocksDB` directory for `.log` files and sums their sizes.
-@@ -3512,6 +3656,222 @@ mod tests {
+@@ -3474,6 +3618,222 @@ mod tests {
          type Value = Vec<u8>;
      }
  
@@ -519,7 +519,7 @@ index b279363..025fcb3 100644
      #[test]
      fn test_reopens_with_unknown_column_family() {
          let temp_dir = TempDir::new().unwrap();
-@@ -3688,7 +4048,12 @@ mod tests {
+@@ -3650,7 +4010,12 @@ mod tests {
      fn test_statistics_level_skips_timers() {
          let temp_dir = TempDir::new().unwrap();
          let cache = Cache::new_lru_cache(1 << 20);

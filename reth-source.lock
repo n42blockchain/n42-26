@@ -3,8 +3,8 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "7f266ba63ad9f5e162b2923f531b8962668d96f5",
-  "patch_set_sha256": "4ea1a95b97c2fea6efc89c9dd55cb26438970f9240dfd59f4eeeeaf59fb087b4",
+  "adapted_commit": "75490e77f4991c4e82e3d9de81ecf0767837445d",
+  "patch_set_sha256": "dcc24c8c106442c70508897512a54bc1b3297a5004d73b6490d4e5210ab25b9b",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -71,48 +71,40 @@
       "commit": "f37894519a764b2e1f68cdd059a21e62d5878fa6"
     },
     {
-      "name": "reth-sorted-tx-hashes",
-      "commit": "ce53f3d611064c325beca6452c430c45dbb8098c"
-    },
-    {
-      "name": "reth-sf-parallel-finalize",
-      "commit": "8285826d6b404b38ac8ec8f724e83aa41377505e"
-    },
-    {
       "name": "reth-rocksdb-memtable-history",
-      "commit": "9555c9303df875f1c9dc55c353c6313b289be41c"
+      "commit": "a3744e3c09361fb643254133249c3977b46d29d7"
     },
     {
       "name": "reth-sealed-header-stored-hash",
-      "commit": "421a582ccd34606973f30066f3194d2d2da254b7"
+      "commit": "60c6108bbfacc25c093b4c9c1b1f11aecf1c8520"
     },
     {
       "name": "reth-p1-logs-bloom",
-      "commit": "80baf33b524886b1d03f63d4651bc8804c456245"
+      "commit": "ebd8a9874e2b11838d05e3bcdf36e2d2da5e5bec"
     },
     {
       "name": "reth-blockhash-unknown-is-error",
-      "commit": "dec3eba508219c779fd513b3f830133b4445448e"
+      "commit": "8503ffde1d774ee21631e1f087246302ac701004"
     },
     {
       "name": "reth-missing-bytecode-is-error",
-      "commit": "ec5b624a9677263135a3cc1cb078ad9fa155cbec"
+      "commit": "05ce471686382bab633df7906a6747d070b587f6"
     },
     {
       "name": "reth-static-file-unfinished",
-      "commit": "de3fad04748354efbc4750f87c0844ca883a32ae"
+      "commit": "e8fcf1110157f4bd34794c6e6f2918ea1a93b75e"
     },
     {
       "name": "reth-ethereum-head-moves-back",
-      "commit": "bd3cf6ccb89e7f7988a1fcad941df4d9e89d28b8"
+      "commit": "aeae08fbde2b6f0e1da619d2ed7603f2802d169b"
     },
     {
       "name": "reth-rpc-cache-canonical-transaction",
-      "commit": "25a0b11fed93bef614fe7ada7997b36cff268eaa"
+      "commit": "6aaff3ca572aac2531a7de95161d161ffc998ce5"
     },
     {
       "name": "reth-ethereum-rpc-answers",
-      "commit": "7f266ba63ad9f5e162b2923f531b8962668d96f5"
+      "commit": "75490e77f4991c4e82e3d9de81ecf0767837445d"
     }
   ],
   "workspace_dependency_versions": {
