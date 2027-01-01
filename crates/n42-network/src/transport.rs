@@ -619,11 +619,14 @@ fn build_swarm_with_transports(
             config.identify_private,
         ));
 
+        // Profile 1 catches up by hash and by range and never asks on this one.
         let state_sync = libp2p::request_response::Behaviour::new(
-            [(
-                libp2p::StreamProtocol::new(crate::state_sync::SYNC_PROTOCOL),
-                libp2p::request_response::ProtocolSupport::Full,
-            )],
+            config.profile1_max_block_bytes.is_none().then(|| {
+                (
+                    libp2p::StreamProtocol::new(crate::state_sync::SYNC_PROTOCOL),
+                    libp2p::request_response::ProtocolSupport::Full,
+                )
+            }),
             libp2p::request_response::Config::default(),
         );
 
@@ -1138,6 +1141,59 @@ mod tests {
         assert_eq!(large.max_established_incoming, 499 + 16); // max(128, 499+16) = 515
         assert_eq!(large.max_established_outgoing, 499 + 16); // max(64, 499+16) = 515
         assert_eq!(large.max_established_total, (499 + 16) * 2); // max(192, 515*2) = 1030
+    }
+
+    /// A Profile 1 node does not open `/n42/sync/2`; another one answers on it.
+    #[tokio::test]
+    async fn profile1_does_not_open_the_block_sync_protocol() {
+        use crate::state_sync::BlockSyncRequest;
+        use libp2p::request_response::{Event, OutboundFailure};
+        for profile1 in [Some(64 << 20), None] {
+            let build = |index: u32, profile1_max_block_bytes| {
+                let config = TransportConfig {
+                    profile1_max_block_bytes,
+                    ..TransportConfig::for_network_size(2)
+                };
+                let key = Keypair::generate_ed25519();
+                build_interop_participant_swarm(key, config, index, B256::ZERO).unwrap()
+            };
+            let (mut asker, mut asked) = (build(0, None), build(1, profile1));
+            let peer = *asked.local_peer_id();
+            asked
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .unwrap();
+            let arrived = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    tokio::select! {
+                        event = asked.select_next_some() => match event {
+                            SwarmEvent::NewListenAddr { address, .. } => asker.dial(address).unwrap(),
+                            SwarmEvent::Behaviour(N42BehaviourEvent::StateSync(Event::Message { .. })) => break true,
+                            _ => {}
+                        },
+                        event = asker.select_next_some() => match event {
+                            SwarmEvent::ConnectionEstablished { .. } => {
+                                let request = BlockSyncRequest {
+                                    from_view: 1,
+                                    to_view: 1,
+                                    local_committed_view: 0,
+                                };
+                                asker.behaviour_mut().state_sync.send_request(&peer, request);
+                            }
+                            SwarmEvent::Behaviour(N42BehaviourEvent::StateSync(
+                                Event::OutboundFailure { error, .. },
+                            )) => {
+                                assert!(matches!(error, OutboundFailure::UnsupportedProtocols));
+                                break false;
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            })
+            .await
+            .expect("answered or refused");
+            assert_eq!(arrived, profile1.is_none());
+        }
     }
 
     #[tokio::test]
