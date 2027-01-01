@@ -48,7 +48,10 @@
 //! alteration must be caught.
 
 use alloy_consensus::{Header, Transaction as _, TxLegacy, transaction::RlpEcdsaDecodableTx};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip7928::{BlockAccessIndex, BlockAccessList},
+};
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
 use alloy_rlp::Decodable;
@@ -744,6 +747,23 @@ fn altered(
         .collect()
 }
 
+/// Whether a refusal names a reason that this node names itself, in the words Hive knows.
+fn named(expected: &str, said: &str) -> bool {
+    match expected {
+        "BlockException.SYSTEM_CONTRACT_EMPTY" => {
+            said.contains("system contract") && said.contains("has no code")
+        }
+        "BlockException.INVALID_BLOCK_ACCESS_LIST" => [
+            "failed to decode block access list",
+            "block access list hash mismatch",
+            "not found in BAL",
+        ]
+        .iter()
+        .any(|words| said.contains(words)),
+        _ => true,
+    }
+}
+
 /// Imports the steps in order on a fresh chain from the case's genesis.
 fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(), String> {
     let pre = state(&case["pre"]);
@@ -827,10 +847,7 @@ fn follow(case: &Value, steps: Vec<Step>, refusals: &mut Refusals) -> Result<(),
                 return Err(format!("block {index} accepted, expected {expected}"));
             }
             (Some(expected), Err(error)) => {
-                // This node names this reason itself, in the words Hive knows.
-                if expected == "BlockException.SYSTEM_CONTRACT_EMPTY"
-                    && !(error.contains("system contract") && error.contains("has no code"))
-                {
+                if !named(&expected, &error) {
                     return Err(format!("block {index}: expected {expected}, said {error}"));
                 }
                 refusals.push((expected, error));
@@ -904,6 +921,10 @@ fn blockchain_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> 
 }
 
 fn payload_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
+    follow(case, payload_steps(case), refusals)
+}
+
+fn payload_steps(case: &Value) -> Vec<Step> {
     let payloads = case["engineNewPayloads"].as_array().expect("payloads");
     let steps = payloads.iter().map(|call| {
         let version = match text(&call["newPayloadVersion"]) {
@@ -958,7 +979,7 @@ fn payload_test(case: &Value, refusals: &mut Refusals) -> Result<(), String> {
             expected: call.get("validationError").map(|e| text(e).to_owned()),
         }
     });
-    follow(case, steps.collect(), refusals)
+    steps.collect()
 }
 
 /// [`run_suite`] inside a tokio runtime, which reth's engine asks for.
@@ -976,6 +997,123 @@ fn run_engine_suite(suite: &str, run: impl Fn(&Value, &mut Refusals) -> Result<(
 }
 
 // ---- transactions ----------------------------------------------------------
+
+/// An access list that breaks a rule of its own is the reason of the refusal, and only then. The
+/// case is EEST's `test_bal_invalid_tx_order` (v21.0.3): two transfers, whose indexes are swapped
+/// in the list.
+#[test]
+fn an_access_list_is_named_only_for_its_own_fault() {
+    let case: Value =
+        serde_json::from_str(include_str!("../testdata/eest/bal_invalid_tx_order.json"))
+            .expect("the case");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
+    // What is said of the case's block after `change`; "accepted" if nothing is.
+    let said = |change: &dyn Fn(&mut ExecutionPayloadV4, &mut BlockAccessList)| {
+        let mut steps = payload_steps(&case);
+        let Ok(BlockOrPayload::Payload(data)) = &mut steps[0].input else {
+            panic!("the payload");
+        };
+        let payload = data.payload.as_v4_mut().expect("a payload of Amsterdam");
+        let mut list = BlockAccessList::decode(&mut payload.block_access_list.as_ref()).unwrap();
+        change(payload, &mut list);
+        payload.block_access_list = alloy_rlp::encode(&list).into();
+        let sealed = data.clone().into_block_raw().expect("a block").header;
+        data.payload.set_block_hash(sealed.hash_slow());
+        steps[0].expected = Some("a reason".to_owned());
+        let mut refusals = Vec::new();
+        match follow(&case, steps, &mut refusals) {
+            Ok(()) => refusals.remove(0).1,
+            Err(error) if error.starts_with("block 0 accepted") => "accepted".to_owned(),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let right = |list: &mut BlockAccessList| {
+        let swap = |index: &mut BlockAccessIndex| {
+            if (1..=2).contains(&index.get()) {
+                *index = BlockAccessIndex::new(3 - index.get());
+            }
+        };
+        for account in list {
+            account
+                .balance_changes
+                .iter_mut()
+                .for_each(|c| swap(&mut c.block_access_index));
+            account
+                .nonce_changes
+                .iter_mut()
+                .for_each(|c| swap(&mut c.block_access_index));
+        }
+    };
+    let own = "failed to decode block access list";
+
+    assert_eq!(said(&|_, list| right(list)), "accepted");
+    let swapped = said(&|_, _| ());
+    assert!(
+        swapped.contains(own) && swapped.contains("appears after"),
+        "{swapped}"
+    );
+
+    // In order, but not what the block does.
+    let value = said(&|_, list| {
+        right(list);
+        let last = list
+            .iter_mut()
+            .rev()
+            .find_map(|a| a.balance_changes.last_mut());
+        last.expect("a balance").post_balance += U256::ONE;
+    });
+    assert!(value.contains("block access list hash mismatch"), "{value}");
+
+    let accounts = said(&|_, list| {
+        right(list);
+        list.swap(0, 1);
+    });
+    assert!(
+        accounts.contains("block access list hash mismatch"),
+        "{accounts}"
+    );
+
+    // The right list, and a transaction that comes again: its nonce is the reason.
+    let nonce = said(&|payload, list| {
+        right(list);
+        let transactions = &mut payload
+            .payload_inner
+            .payload_inner
+            .payload_inner
+            .transactions;
+        transactions.push(transactions[0].clone());
+    });
+    assert!(nonce.contains("nonce"), "{nonce}");
+    assert!(
+        !nonce.contains("access list") && !nonce.contains("BAL"),
+        "{nonce}"
+    );
+
+    // Out of order and over the gas limit too: the limit is the reason, as before.
+    let long = said(&|_, list| {
+        let first = list.first_mut().expect("an account");
+        first.storage_reads = (0..60_001).map(U256::from).collect();
+    });
+    assert!(long.contains("item cost exceeds gas limit"), "{long}");
+
+    // Out of order, and not the block that its hash names.
+    let mut steps = payload_steps(&case);
+    if let Ok(BlockOrPayload::Payload(data)) = &mut steps[0].input {
+        data.payload.set_block_hash(B256::repeat_byte(1));
+    }
+    let mut refusals = Vec::new();
+    steps[0].expected = Some("a reason".to_owned());
+    follow(&case, steps, &mut refusals).unwrap();
+    assert!(
+        refusals[0].1.contains("block hash mismatch"),
+        "{}",
+        refusals[0].1
+    );
+}
 
 /// A genesis at `fork`, from Frontier on; the pool's rules ask for nothing else.
 fn fork_genesis(fork: &str) -> Result<Genesis, String> {
