@@ -1460,3 +1460,177 @@ fn profile1_new_payload_binds_only_the_profile1_header() -> eyre::Result<()> {
     assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
+
+/// A contract made, written and destroyed in one transaction, then paid or made again by a later
+/// one of the same block or of the next: nothing of its first storage is left, in the state and
+/// in the QMDB root, whatever road the number of CPUs picks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_of_a_destroyed_contract_is_gone_when_it_is_paid_or_made_again() -> eyre::Result<()> {
+    for amsterdam in [false, true] {
+        tokio::task::block_in_place(|| destroyed_then_again(amsterdam))?;
+    }
+    Ok(())
+}
+
+fn destroyed_then_again(amsterdam: bool) -> eyre::Result<()> {
+    use alloy_consensus::TxEip1559;
+    use alloy_primitives::{TxKind, U256, keccak256, hex};
+    use n42_twig_core::qmdb_compat::QmdbOperation;
+    use secp256k1::{Keypair, SecretKey};
+    // SSTORE(word 0, 0x42); SELFDESTRUCT(caller) if word 1.
+    const CHILD: &str = "60425f3555602035600c57005b33ff";
+    let init = hex::decode(format!("6e{CHILD}5f52600f6011f3"))?;
+    // CREATE2 of `init` with salt 0, then a call of it with the same 64 bytes and the value.
+    let factory_code = format!("76{}5f525f601760095ff560405f5f375f5f60405f34855af1505000", hex::encode(&init));
+    let factories = [0xf1, 0xf2, 0xf3].map(Address::with_last_byte);
+    let children = factories.map(|factory| factory.create2(B256::ZERO, keccak256(&init)));
+    let mut raw = genesis();
+    for factory in factories {
+        raw["alloc"][format!("{factory:#x}")] = serde_json::json!({ "balance": "0x0", "nonce": "0x1", "code": format!("0x{factory_code}") });
+    }
+    if amsterdam {
+        raw["config"]["amsterdamTime"] = raw["config"]["osakaTime"].clone();
+    }
+    let (spec, config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&raw).expect("Profile-1 genesis");
+    let spec = Arc::new(spec);
+    let genesis_hash = genesis_header.hash();
+    n42_consensus::remember_gov5_native_header(&genesis_header.encode());
+    n42_consensus::remember_executed_fields(
+        genesis_hash,
+        n42_consensus::ExecutedFields::carried_by(&genesis_header.header),
+    )?;
+    let keys = validator_keys();
+    let (factory, writer) = writable_chain::factory_and_writer(spec.clone());
+    assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
+    let overlay = factory.overlay_manager().clone();
+    let (provider, writer) = writable_chain::provider_and_writer(&factory, writer)?;
+    let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let mut by_hand = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(Gov5QmdbStateRootStore::persistent(
+        genesis_hash,
+        B256::from(tree.root()),
+        tree.snapshot(),
+        100,
+        directory.path().join("state.bin"),
+    )?);
+    let evm = N42EvmConfig::new(spec.clone());
+    let tree_config = TreeConfig::default();
+    println!("amsterdam {amsterdam}, enough CPUs for the sparse road: {}", tree_config.has_enough_parallelism());
+    let mut state = EngineApiTreeState::new(
+        10,
+        10,
+        tree_config.invalid_header_hit_eviction_threshold(),
+        spec.sealed_genesis_header().num_hash(),
+        overlay.clone(),
+    );
+    let canonical = provider.canonical_in_memory_state();
+    let mut engine = BasicEngineValidator::new(
+        provider.clone(),
+        Arc::new(
+            n42_consensus::N42Consensus::new(spec.clone())
+                .with_header_profile(N42HeaderProfile::Gov5H2)
+                .with_profile1_header_gate(n42_node::profile1_header_gate(&spec.genesis).expect("gate").expect("Profile 1")),
+        ),
+        evm.clone(),
+        N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
+        tree_config,
+        Box::new(reth_engine_primitives::NoopInvalidBlockHook::default()),
+        overlay.clone(),
+        reth_tasks::Runtime::test(),
+    )
+    .with_state_root_strategy(Arc::new(
+        n42_node::qmdb_state_root::Gov5QmdbStateRootStrategy::new(store.clone()).with_chain_spec(spec.clone()),
+    ));
+
+    let key = Keypair::from_secret_key(&SecretKey::from_secret_bytes(keccak256(b"n42-profile1-vectors-sender").0)?);
+    let mut nonce = 0;
+    let mut sign = |to: Address, value: u64, words: &[u64]| -> N42TxEnvelope {
+        let input: Vec<u8> = words.iter().flat_map(|word| U256::from(*word).to_be_bytes::<32>()).collect();
+        let tx = TxEip1559 {
+            chain_id: spec.chain.id(),
+            nonce,
+            gas_limit: 1_000_000,
+            max_fee_per_gas: 10_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(to),
+            value: U256::from(value),
+            access_list: Default::default(),
+            input: input.into(),
+        };
+        nonce += 1;
+        reth_testing_utils::generators::sign_tx_with_key_pair(key, reth_ethereum_primitives::Transaction::Eip1559(tx)).into()
+    };
+    let [made, paid, later] = children;
+    let blocks = [
+        vec![
+            sign(factories[0], 0, &[1, 1]), // made, slot 1, destroyed
+            sign(made, 1, &[]),             // paid
+            sign(factories[0], 0, &[2, 0]), // made again, slot 2
+            sign(factories[1], 0, &[1, 1]),
+            sign(paid, 5, &[]), // only paid
+            sign(factories[2], 0, &[1, 1]),
+        ],
+        vec![sign(factories[2], 0, &[3, 0])], // made again in the next block
+    ];
+    let code = keccak256(hex::decode(CHILD)?);
+    let empty = alloy_primitives::KECCAK256_EMPTY;
+    // (account, nonce, balance, code, its storage), by hand.
+    let want = [
+        vec![(made, 1u64, 1u64, code, Some(2u64)), (paid, 0, 5, empty, None)],
+        vec![(later, 1, 0, code, Some(3))],
+    ];
+    let mut parent = genesis_header;
+    for (view, transactions) in blocks.into_iter().enumerate() {
+        let parent_state = provider.state_by_block_hash(parent.hash())?;
+        let produced = produce(&spec, &config, &evm, &mut tree, parent_state, &parent, view as u64 + 1, transactions, &keys, |_| {})?;
+        let checked = engine
+            .validate_block_with_state::<N42EngineTypes>(
+                BlockOrPayload::Payload(produced.payload.clone()),
+                TreeCtx::new(&mut state, &canonical),
+            )
+            .map_err(|e| eyre::eyre!("refused: {e:?}"))?;
+        // The block's writes, with those of the three contracts replaced by the ones by hand.
+        let ours: Vec<_> = children
+            .iter()
+            .flat_map(|child| {
+                let child = child.into_array();
+                (0u64..5)
+                    .map(move |slot| n42_twig_core::qmdb_compat::gov5_storage_key(&child, &U256::from(slot).to_be_bytes()))
+                    .chain([n42_twig_core::qmdb_compat::gov5_account_key(&child)])
+            })
+            .collect();
+        let output = &checked.executed_block.execution_output;
+        let mut operations = gov5_block_operations(&output.state, &[], spec.as_ref(), parent.header.timestamp + config.block_interval_ms / 1000);
+        let before = operations.len();
+        operations.retain(|operation| !ours.contains(&operation.key));
+        assert!(operations.len() < before);
+        for (who, nonce, balance, code, slot) in &want[view] {
+            let who = who.into_array();
+            operations.push(QmdbOperation {
+                key: n42_twig_core::qmdb_compat::gov5_account_key(&who),
+                value: Some(n42_twig_core::qmdb_compat::encode_gov5_account_value(*nonce, &U256::from(*balance).to_be_bytes(), &code.0)),
+            });
+            if let Some(slot) = slot {
+                operations.push(QmdbOperation {
+                    key: n42_twig_core::qmdb_compat::gov5_storage_key(&who, &U256::from(*slot).to_be_bytes()),
+                    value: Some(U256::from(0x42).to_be_bytes::<32>().to_vec()),
+                });
+            }
+        }
+        let root = B256::from(by_hand.apply_sorted_ops(operations)?);
+        assert_eq!(store.root_for(produced.header.hash())?, Some(root), "the engine's QMDB root is the one by hand");
+        writer.borrow_mut().insert_executed(checked.executed_block.clone());
+        writer.borrow_mut().update_chain(NewCanonicalChain::Commit { new: vec![checked.executed_block] });
+        parent = produced.header;
+    }
+    let read = provider.state_by_block_hash(parent.hash())?;
+    for (child, slot) in [(made, Some(2)), (paid, None), (later, Some(3))] {
+        for at in 0u64..5 {
+            let value = read.storage(child, B256::from(U256::from(at)))?.unwrap_or_default();
+            assert_eq!(value, if slot == Some(at) { U256::from(0x42) } else { U256::ZERO }, "{child} slot {at}");
+        }
+    }
+    Ok(())
+}
