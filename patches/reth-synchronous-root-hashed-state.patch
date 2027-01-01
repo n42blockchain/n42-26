@@ -1,0 +1,67 @@
+diff --git a/crates/engine/tree/src/tree/state_root_strategy/mod.rs b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
+index a032b2f..db8f996 100644
+--- a/crates/engine/tree/src/tree/state_root_strategy/mod.rs
++++ b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
+@@ -1093,13 +1093,16 @@ where
+     fn finish(
+         &mut self,
+         _block: &RecoveredBlock<N::Block>,
+-        _output: Arc<BlockExecutionOutput<N::Receipt>>,
+-        hashed_state: &LazyHashedPostState,
++        output: Arc<BlockExecutionOutput<N::Receipt>>,
++        _hashed_state: &LazyHashedPostState,
+     ) -> ProviderResult<StateRootJobOutcome> {
+         let provider = self.state_provider_factory.database_provider_ro()?;
++        // The provider also clears the storage that a destroyed account had in the parent state.
++        let hashed_state = Arc::new(provider.hashed_post_state(&output.state)?);
+         let (state_root, trie_updates) =
+-            provider.state_root_with_updates(hashed_state.get().as_ref().clone())?;
+-        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates)))
++            provider.state_root_with_updates(hashed_state.as_ref().clone())?;
++        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates))
++            .with_hashed_state(Some(hashed_state)))
+     }
+ }
+ 
+diff --git a/crates/ethereum/node/tests/e2e/selfdestruct.rs b/crates/ethereum/node/tests/e2e/selfdestruct.rs
+index 5ed2a2d..d6befa5 100644
+--- a/crates/ethereum/node/tests/e2e/selfdestruct.rs
++++ b/crates/ethereum/node/tests/e2e/selfdestruct.rs
+@@ -269,6 +269,37 @@ async fn test_selfdestruct_pre_dencun() -> eyre::Result<()> {
+     Ok(())
+ }
+ 
++/// A contract with storage is destroyed and its address paid in the next transaction of the block.
++/// Another node takes the blocks with the synchronous state root.
++#[tokio::test]
++async fn synchronous_root_clears_destroyed_storage() -> eyre::Result<()> {
++    reth_tracing::init_test_tracing();
++
++    let (mut nodes, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Shanghai)
++        .with_num_nodes(2)
++        .with_tree_config_modifier(|config| config.with_state_root_fallback(true))
++        .build()
++        .await?;
++    let (importer, mut producer) = (nodes.pop().unwrap(), nodes.pop().unwrap());
++    let mut account = wallet.account(0);
++
++    let deploy = account.deploy(selfdestruct_contract_init_code()).await;
++    let mined = producer.mine([deploy]).await?.ensure_success()?;
++    let contract = mined.receipts[0].contract_address.expect("a contract");
++    importer.import_payload(mined.payload).await?;
++
++    let destroy = account.tx().to(contract).await;
++    let pay = account.transfer(contract, U256::from(1000)).await;
++    let mined = producer.mine([destroy, pay]).await?.ensure_success()?;
++    importer.import_payload(mined.payload).await?;
++
++    let provider = importer.rpc_provider();
++    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await?, U256::ZERO);
++    assert_eq!(provider.get_balance(contract).await?, U256::from(1000));
++
++    Ok(())
++}
++
+ /// Tests SELFDESTRUCT in same transaction as creation, where account previously had ETH
+ /// (post-Dencun).
+ ///

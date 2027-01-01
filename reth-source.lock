@@ -3,8 +3,8 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "9a23c0cb4810dbc8c2bb3dcc93fe51a4e48b3434",
-  "patch_set_sha256": "4ff33f577c2b6fd937bece60508051b08038ea9e9beb3434b32baf5bc120961b",
+  "adapted_commit": "2e9d09e704db3fc9036cab8bfd28148e8bf0dfd4",
+  "patch_set_sha256": "0555db128472434a4946e7a50f0841bf7ada79125683b5c62daf44f73141b811",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -121,6 +121,10 @@
     {
       "name": "reth-engine-access-list-rules",
       "commit": "9a23c0cb4810dbc8c2bb3dcc93fe51a4e48b3434"
+    },
+    {
+      "name": "reth-synchronous-root-hashed-state",
+      "commit": "2e9d09e704db3fc9036cab8bfd28148e8bf0dfd4"
     }
   ],
   "workspace_dependency_versions": {

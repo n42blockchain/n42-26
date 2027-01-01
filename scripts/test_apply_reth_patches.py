@@ -39,6 +39,7 @@ PATCH_NAMES = (
     "reth-rpc-cache-canonical-transaction",
     "reth-ethereum-rpc-answers",
     "reth-engine-access-list-rules",
+    "reth-synchronous-root-hashed-state",
 )
 
 
