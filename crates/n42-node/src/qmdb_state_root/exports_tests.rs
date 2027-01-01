@@ -1,6 +1,6 @@
 use super::*;
 use alloy_primitives::U256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EVERY: u64 = 10;
 const CHILD_DIR: &str = "N42_TEST_EXPORT_CHILD";
@@ -88,16 +88,31 @@ impl Line {
         B256::from(self.tree.root())
     }
 
+    fn commit(&mut self, store: &Gov5QmdbStateRootStore) {
+        self.height += 1;
+        let operations = operations(self.height);
+        self.tree.apply_sorted_ops(operations.clone()).unwrap();
+        let (parent, root) = (hash(self.height - 1), self.root());
+        let committed = store.compute_and_commit(parent, hash(self.height), root, operations);
+        assert_eq!(committed.unwrap(), root);
+    }
+
     fn grow(&mut self, store: &Gov5QmdbStateRootStore, blocks: u64) {
         for _ in 0..blocks {
-            self.height += 1;
-            let operations = operations(self.height);
-            self.tree.apply_sorted_ops(operations.clone()).unwrap();
-            let (parent, root) = (hash(self.height - 1), self.root());
-            store
-                .compute_and_commit(parent, hash(self.height), root, operations)
-                .unwrap();
+            self.commit(store);
             wait_for_export(store);
+        }
+    }
+
+    /// Every export, read back, is the state of the block it names.
+    fn exports_are_sound(&self, dir: &Path) {
+        for height in self.heights() {
+            let (mut tree, header) =
+                Gov5QmdbStateRootStore::read_base_file(&self.export(height)).unwrap();
+            let root = Line::at(dir, height).root();
+            assert_eq!(B256::from(header.block_hash), hash(height));
+            assert_eq!(B256::from(header.root), root);
+            assert_eq!(B256::from(tree.root()), root);
         }
     }
 
@@ -562,6 +577,113 @@ fn the_export_of_the_program_before_is_taken() {
     assert!(!old.exists() && line.heights() == [70, 60, 50, 40]);
 }
 
+/// The copy comes some blocks after the commit that asked for it: the file is of the
+/// block the tree stands at then, and nothing a start needs is gone.
+#[test]
+fn a_late_export_is_of_one_block_and_leaves_a_base_in_reach() {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static LET_GO: AtomicU64 = AtomicU64::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = Line::at(dir.path(), 0);
+    let (mut store, _) = line.open(200).unwrap();
+    store.export_step = |step| {
+        if step == "uncopied" {
+            let asked = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            while LET_GO.load(Ordering::Acquire) < asked {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    };
+    let mut exported = Vec::new();
+    for round in 1..=6 {
+        while !store.rebase_in_flight.load(Ordering::Acquire) {
+            line.commit(&store);
+        }
+        // More than the distance of two exports: a second one is not begun.
+        (0..13).for_each(|_| line.commit(&store));
+        assert_eq!(line.heights(), exported[..exported.len().min(3)]);
+        exported.insert(0, line.height);
+        LET_GO.store(round, Ordering::Release);
+        wait_for_export(&store);
+        assert_eq!(ASKED.load(Ordering::Acquire), round);
+        line.exports_are_sound(dir.path());
+    }
+    drop(store);
+    // The newest is at the head, too near for a start: the one before carries it.
+    let (store, start) = line.open(50).unwrap();
+    assert_eq!(start.base.hash, hash(exported[1]));
+    let root = line.root();
+    assert_eq!(store.root_for(hash(line.height)).unwrap(), Some(root));
+}
+
+/// Commits that never wait for an export, and the exports that run beside them.
+#[test]
+fn commits_go_on_while_exports_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = Line::at(dir.path(), 0);
+    let (store, _) = line.open(1_000_000).unwrap();
+    let (mut exported, mut beside) = (BTreeSet::new(), 0);
+    while exported.len() < 6 {
+        line.commit(&store);
+        if store.rebase_in_flight.load(Ordering::Acquire) {
+            beside += 1;
+        } else if let Some(newest) = line.heights().first()
+            && exported.insert(*newest)
+        {
+            line.exports_are_sound(dir.path());
+        }
+    }
+    assert!(beside > 6, "{beside} commits beside six exports");
+    assert_eq!(line.heights().len(), 3);
+}
+
+/// A block that comes during the copy waits for its end and is committed.
+#[test]
+fn a_commit_during_the_copy_waits() {
+    static COPYING: AtomicBool = AtomicBool::new(false);
+    static COPIED: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = Line::at(dir.path(), 0);
+    let (mut store, _) = line.open(100).unwrap();
+    store.export_step = |step| {
+        if step == "copying" {
+            COPYING.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            COPIED.store(true, Ordering::Release);
+        }
+    };
+    (0..10).for_each(|_| line.commit(&store));
+    while !COPYING.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    line.commit(&store);
+    assert!(COPIED.load(Ordering::Acquire));
+    wait_for_export(&store);
+    assert_eq!(line.heights(), [10]);
+    line.exports_are_sound(dir.path());
+}
+
+/// A panic ends one export: blocks are committed as before and the next export comes.
+#[test]
+fn a_panic_in_an_export_leaves_the_store_usable() {
+    let panics: [fn(&str); 2] = [
+        |step| assert_ne!(step, "uncopied"),
+        |step| assert_ne!(step, "copying"),
+    ];
+    for panics in panics {
+        let dir = tempfile::tempdir().unwrap();
+        let mut line = Line::at(dir.path(), 0);
+        let (mut store, _) = line.open(100).unwrap();
+        store.export_step = panics;
+        line.grow(&store, 15);
+        assert!(line.heights().is_empty());
+        store.export_step = |_| ();
+        line.grow(&store, 10);
+        assert_eq!(line.heights().len(), 1);
+        line.exports_are_sound(dir.path());
+    }
+}
+
 /// Run by the test below in a process of its own, which ends inside an export.
 #[test]
 fn export_child() {
@@ -576,7 +698,9 @@ fn export_child() {
 
 #[test]
 fn a_kill_at_any_step_of_an_export_leaves_a_base_in_reach() {
-    for step in ["unsynced", "synced", "renamed", "in_place", "removed"] {
+    for step in [
+        "uncopied", "unsynced", "synced", "renamed", "in_place", "removed",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut line = Line::at(dir.path(), 0);
         let (store, _) = line.open(100).unwrap();
@@ -595,7 +719,7 @@ fn a_kill_at_any_step_of_an_export_leaves_a_base_in_reach() {
             String::from_utf8_lossy(&run.stdout)
         );
         let left: &[u64] = match step {
-            "unsynced" | "synced" => &[40, 30, 20],
+            "uncopied" | "unsynced" | "synced" => &[40, 30, 20],
             // The one the log begins at stays beside the three newest.
             "removed" => &[60, 50, 40, 20],
             _ => &[50, 40, 30, 20],

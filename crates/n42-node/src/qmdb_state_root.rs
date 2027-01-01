@@ -404,11 +404,11 @@ pub struct Gov5QmdbStateRootStore {
     wal_read_path: Option<Arc<PathBuf>>,
     rebase_every: u64,
     /// How far above the base the newest export is.
-    exported_depth: AtomicU64,
+    exported_depth: Arc<AtomicU64>,
     /// The exports no other one replaces: the one the log begins at, or this run's base.
     kept_exports: Vec<B256>,
     rebase_in_flight: Arc<AtomicBool>,
-    state: Mutex<QmdbBranchState>,
+    state: Arc<Mutex<QmdbBranchState>>,
     /// Serializes commits end to end (tree work, insert, WAL append). WAL order
     /// then equals insertion order and a child can never be published while
     /// its parent's durability is still in flight.
@@ -423,6 +423,9 @@ pub struct Gov5QmdbStateRootStore {
     read_overlap: AtomicBool,
     #[cfg(test)]
     read_spawn_failure: AtomicBool,
+    /// Called at the steps of an export, `copying` with the state locked.
+    #[cfg(test)]
+    export_step: fn(&str),
 }
 
 /// Read views [`Gov5QmdbStateRootStore::enable_read_views`] keeps whatever
@@ -684,10 +687,10 @@ impl Gov5QmdbStateRootStore {
                 .and_then(|value| value.parse().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(DEFAULT_QMDB_REBASE_BLOCKS),
-            exported_depth: AtomicU64::new(0),
+            exported_depth: Arc::new(AtomicU64::new(0)),
             kept_exports: vec![base_block_hash],
             rebase_in_flight: Arc::new(AtomicBool::new(false)),
-            state: Mutex::new(QmdbBranchState {
+            state: Arc::new(Mutex::new(QmdbBranchState {
                 blocks: HashMap::new(),
                 operations_bytes: 0,
                 operations_budget: RESIDENT_OPERATION_BYTES,
@@ -700,7 +703,7 @@ impl Gov5QmdbStateRootStore {
                 undo_heap_bytes: 0,
                 undo_byte_budget: RETAINED_UNDO_BYTES,
                 pending_durable: None,
-            }),
+            })),
             commit: Mutex::new(()),
             wal: Mutex::new(None),
             read_views: RwLock::new(None),
@@ -710,6 +713,8 @@ impl Gov5QmdbStateRootStore {
             read_overlap: AtomicBool::new(true),
             #[cfg(test)]
             read_spawn_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            export_step: |_| (),
         })
     }
 
@@ -2064,6 +2069,9 @@ impl Gov5QmdbStateRootStore {
         }
     }
 
+    /// Exports the tree from a thread of its own, which takes the copy too: the commit that
+    /// asked for it returns first. The tree may have moved on until then, so the block and
+    /// all that goes with it are read under the lock the copy is made under.
     fn export_in_background(&self) {
         let Some(path) = self.persistence_path.clone() else {
             return;
@@ -2075,71 +2083,95 @@ impl Gov5QmdbStateRootStore {
         {
             return;
         }
-        let (tree, at, depth, old) = match self.state.lock() {
-            Ok(mut state) => {
-                let tip_not_durable =
-                    state.pending_durable.is_some() && state.pending_durable == Some(state.tree_at);
-                if tip_not_durable || Self::discard_prepared(&mut state).is_err() {
-                    self.rebase_in_flight.store(false, Ordering::Release);
-                    return;
+        let state = self.state.clone();
+        let exported_depth = self.exported_depth.clone();
+        let kept = self.kept_exports.clone();
+        let origin = QmdbBase {
+            identity: self.identity,
+            hash: self.base_block_hash,
+            root: self.base_root,
+        };
+        #[cfg(test)]
+        let step = self.export_step;
+        let export = move || -> Result<(), Gov5QmdbStateRootError> {
+            let failed = |why: &str| Gov5QmdbStateRootError::Persistence(why.to_owned());
+            qualification_abort_at("qmdb_export_uncopied");
+            #[cfg(test)]
+            step("uncopied");
+            let state = state
+                .lock()
+                .map_err(|_| Gov5QmdbStateRootError::LockPoisoned)?;
+            let at = state.tree_at;
+            if state.pending_durable == Some(at) {
+                // The next commit asks again.
+                return Ok(());
+            }
+            let depth = state.tree_depth as u64;
+            // Also when the export fails: the next attempt is as far away.
+            exported_depth.store(depth, Ordering::Relaxed);
+            // This only reads the state: it is whole after a panic too, and its lock stays usable.
+            let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                step("copying");
+                let root = match state.blocks.get(&at) {
+                    Some(block) => block.root,
+                    None if at == origin.hash => origin.root,
+                    None => return Err(Gov5QmdbStateRootError::MissingParent(at)),
+                };
+                let old = exports::superseded(&path, &state.blocks, origin.hash, &kept, at);
+                let mut tree = state.tree.clone();
+                // The candidate of a block being built stays in the state, not in the copy.
+                if let Some(prepared) = &state.prepared {
+                    tree.apply_undo(&prepared.undo)?;
                 }
-                let at = state.tree_at;
-                let old = exports::superseded(
-                    &path,
-                    &state.blocks,
-                    self.base_block_hash,
-                    &self.kept_exports,
-                    at,
-                );
-                (state.tree.clone(), at, state.tree_depth, old)
-            }
-            Err(_) => {
-                self.rebase_in_flight.store(false, Ordering::Release);
-                return;
-            }
-        };
-        let root = match self.root_for(at) {
-            Ok(Some(root)) => root,
-            _ => {
-                self.rebase_in_flight.store(false, Ordering::Release);
-                return;
-            }
-        };
-        // Also when the write fails: the next attempt is as far away.
-        self.exported_depth.store(depth as u64, Ordering::Relaxed);
-        let block_number = self.identity.block_number.saturating_add(depth as u64);
-        let base = QmdbBase {
-            identity: QmdbBaseIdentity {
+                Ok((tree, root, old))
+            }));
+            drop(state);
+            let (tree, root, old) = copied.map_err(|_| failed("the copy panicked"))??;
+            let block_number = origin.identity.block_number.saturating_add(depth);
+            let base = QmdbBase {
+                identity: QmdbBaseIdentity {
+                    block_number,
+                    ..origin.identity
+                },
+                hash: at,
+                root,
+            };
+            let started = std::time::Instant::now();
+            exports::write_export(&path, &tree, &base, &old)?;
+            tracing::info!(
+                target: "n42::qmdb",
                 block_number,
-                ..self.identity
-            },
-            hash: at,
-            root,
+                %at,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                live = tree.len(),
+                "QMDB tree exported"
+            );
+            Ok(())
         };
         let in_flight = self.rebase_in_flight.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("qmdb-rebase".into())
             .spawn(move || {
-                let started = std::time::Instant::now();
-                match exports::write_export(&path, &tree, &base, &old) {
-                    Ok(()) => tracing::info!(
-                        target: "n42::qmdb",
-                        block_number,
-                        %at,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        live = tree.len(),
-                        "QMDB tree exported"
-                    ),
-                    Err(error) => tracing::error!(
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(export));
+                let error = match done {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(_) => Some("the export panicked".to_owned()),
+                };
+                if let Some(error) = error {
+                    tracing::error!(
                         target: "n42::qmdb",
                         %error,
                         "QMDB export failed; the earlier exports stay"
-                    ),
+                    );
                 }
                 in_flight.store(false, Ordering::Release);
-            })
-            .map(|_| ())
-            .unwrap_or_else(|_| self.rebase_in_flight.store(false, Ordering::Release));
+            });
+        if let Err(error) = spawned {
+            tracing::error!(target: "n42::qmdb", %error, "QMDB export could not start");
+            self.rebase_in_flight.store(false, Ordering::Release);
+        }
     }
 
     fn persist_checkpoint_locked(
@@ -3756,7 +3788,11 @@ mod tests {
             state.pending_durable = Some(state.tree_at);
         }
         store.export_in_background();
-        assert!(!store.rebase_in_flight.load(Ordering::Acquire));
+        let started = std::time::Instant::now();
+        while store.rebase_in_flight.load(Ordering::Acquire) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
             !(entry.unwrap().file_name().to_string_lossy()).contains(".rolling")
         }));
@@ -3905,7 +3941,8 @@ mod tests {
             } else {
                 store.write_base_file().unwrap();
             }
-            assert!(store.state.lock().unwrap().prepared.is_none());
+            // An export leaves the candidate to the block it is for.
+            assert_eq!(store.state.lock().unwrap().prepared.is_some(), background);
             let written = if background {
                 let mut export = rolling_checkpoint_path(&path).into_os_string();
                 export.push(".0");

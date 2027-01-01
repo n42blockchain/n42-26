@@ -150,3 +150,25 @@ with a line in the log.
 
 **State.** Done, with tests for the shared file, the way back to writing, and a kill after the link and after the rename.
 A start with 2,000,000 live entries writes 219 MB less.
+
+## The export's copy comes after the root (2027-01-01, branch `local/export-after-root`)
+
+**Why.** The copy of the whole tree was made inside the root job of the block that asked for the export, so that block's vote
+waited for it: 0.7 s with 10 million entries, 1.3 to 1.5 s with 20, 2.8 to 2.9 s with 40, measured on a tree of its own.
+The tree's memory doubles until the file is written, as before.
+
+**Now.** The export's thread takes the lock and makes the copy. The commit that asked returns first, and the copy falls into
+the time after the vote. The tree may stand some blocks further on by then, so the block, its root and height, the check that
+it is durable and the list of the older files are all read under the lock the copy is made under. If the block is not durable
+yet, the next commit asks again. One export runs at a time. A block that comes during the copy waits for its end.
+
+The candidate of a block being built is undone in the copy only, and stays in the state for its block.
+
+A panic ends that export with a line in the log. The part under the lock only reads, so the lock stays usable.
+
+**Tests.** `exports_tests.rs`: an export that comes 13 blocks late, and a start after it; commits beside six exports, each file
+read back against the block it names; a commit during the copy; a panic before and during the copy; a kill before the copy,
+beside the steps of the writing. `prepared_candidate_is_never_written_into_a_durable_base` for the candidate.
+
+**Open.** The index copied by eight threads took 0.12 s with 10 million entries in a model. Not done: with a block every
+8 s there is room. To look at again if a run under full load shows the wait.

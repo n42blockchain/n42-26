@@ -536,7 +536,7 @@ impl Gov5QmdbStateRootStore {
         )?
         .with_identity(base.identity);
         let exported = newest.map_or(0, |newest: usize| newest.saturating_sub(height));
-        store.exported_depth = AtomicU64::new(exported as u64);
+        store.exported_depth = Arc::new(AtomicU64::new(exported as u64));
         store.kept_exports = kept;
         let start = BaseAtStart {
             base,
