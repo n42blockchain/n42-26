@@ -712,7 +712,7 @@ impl NetworkService {
         let reader = self.gov5_canonical_blocks.clone();
         let checks = self.message_checks.as_ref();
         let listed = checks.is_none_or(|checks| checks.is_member(&peer));
-        let fallback = reader.filter(|_| body.is_none()).map(|r| (r, block_hash));
+        let fallback = reader.map(|r| (r, block_hash));
         let result = match (&body, &fallback) {
             (Some(_), _) => "found",
             (None, Some(_)) => "storage",

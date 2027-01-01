@@ -7699,7 +7699,8 @@ impl ConsensusService {
                     )
                 } else {
                     counter!("n42_h2_v4_block_fetch_backoffs_total").increment(1);
-                    self.h2_v4_fetch_backoff.record_failure(block_hash, now)
+                    let busy = error.contains(n42_network::SERVER_BUSY);
+                    self.h2_v4_fetch_backoff.record_failure(block_hash, now, busy)
                 };
                 if at_once {
                     if wrong_body {

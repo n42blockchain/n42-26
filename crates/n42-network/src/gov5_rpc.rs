@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -59,6 +60,12 @@ const OTHER_STORE_READS: usize = 1;
 /// answer, without a thread; then it is a miss. Peers wait 10 s for an answer.
 const BY_HASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Bytes of blocks, as read, that the answers by hash and the ranges of a listed
+/// peer may take in a second, and at once; those of all others together too.
+const ANSWER_BYTES_PER_SECOND: f64 = (64 * MIB) as f64;
+/// What a request by hash is told that finds no place, turn, room or bytes here.
+pub const SERVER_BUSY: &str = "server busy";
+
 /// Memory that an answer of `bytes` takes while it is encoded: the body and its
 /// encoded copy, longer by eight bytes for each 64 KiB and by the encoder's
 /// 11 KiB, rounded up. Afterwards the copy alone.
@@ -89,6 +96,52 @@ const RANGE_PART_ROOM: usize = MAX_GOV5_RANGE_BLOCK_SIZE
 const RANGE_LISTED_PEERS: usize = 6;
 /// How long a listed peer's range waits for room: as long as its stream lasts.
 const RANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What each may still read at [`ANSWER_BYTES_PER_SECOND`], and since when that
+/// stands. It goes below zero by what was read beyond it, so that one block of
+/// any size passes; then nothing is read until it is above zero again.
+#[derive(Debug, Default)]
+struct AnswerRate(std::sync::Mutex<HashMap<Option<PeerId>, (f64, Instant)>>);
+
+impl AnswerRate {
+    /// Takes `bytes` that `whose` answer has read, or has in hand.
+    fn note(&self, whose: Option<PeerId>, bytes: usize) {
+        let _ = self.take(whose, bytes, true);
+    }
+
+    /// Takes `bytes` if some are left, or in any case if they are `read`. Else
+    /// how long there are none.
+    fn take(&self, whose: Option<PeerId>, bytes: usize, read: bool) -> Result<(), Duration> {
+        let now = Instant::now();
+        let rate = ANSWER_BYTES_PER_SECOND;
+        let filled = |(left, at): &(f64, Instant)| {
+            (left + now.saturating_duration_since(*at).as_secs_f64() * rate).min(rate)
+        };
+        let mut of = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // One that is full again is as one that never asked.
+        of.retain(|_, held| filled(held) < rate);
+        let left = of.get(&whose).map_or(rate, filled);
+        if left <= 0.0 && !read {
+            return Err(Duration::from_secs_f64(-left / rate) + Duration::from_millis(1));
+        }
+        of.insert(whose, (left - bytes as f64, now));
+        Ok(())
+    }
+
+    /// Takes `bytes` as soon as some are left. `false`, at once, when that is
+    /// not before `until`.
+    async fn wait(&self, whose: Option<PeerId>, bytes: usize, until: Instant) -> bool {
+        while let Err(none_for) = self.take(whose, bytes, false) {
+            let again = Instant::now() + none_for;
+            if again > until {
+                metrics::counter!("n42_gov5_answer_rate_refused_total").increment(1);
+                return false;
+            }
+            tokio::time::sleep_until(again).await;
+        }
+        true
+    }
+}
 
 /// Something counted, in all and of each that has or waits for a part: of a
 /// listed peer, or of all others together (`None`).
@@ -224,6 +277,7 @@ pub struct Gov5CanonicalBlockReader {
     held_body: Option<Arc<Gov5HeldBody>>,
     by_hash_reads: Arc<Shares>,
     store_reads: Arc<Shares>,
+    answer_rate: Arc<AnswerRate>,
     block_rlp_by_number: Arc<Gov5BlockRlpByNumber>,
     /// Contiguous blocks from the start of the range up to the first missing
     /// one, all read from one consistent view.
@@ -269,6 +323,7 @@ impl Gov5CanonicalBlockReader {
             held_body: None,
             by_hash_reads: Arc::new(Shares::reads()),
             store_reads: Arc::new(Shares::store_reads()),
+            answer_rate: Arc::default(),
             block_rlp_by_number,
             header_rlps_by_range: None,
             canonical_number_of: None,
@@ -310,6 +365,7 @@ impl Gov5CanonicalBlockReader {
             held_body: None,
             by_hash_reads: Arc::new(Shares::reads()),
             store_reads: Arc::new(Shares::store_reads()),
+            answer_rate: Arc::default(),
             block_rlp_by_number: Arc::new(move |number| {
                 let mut block = None;
                 per_range(number..=number, &mut |rlp| {
@@ -496,7 +552,9 @@ impl Gov5CanonicalBlockReader {
         limit: u64,
     ) -> Result<(Vec<Vec<u8>>, PartEnd), String> {
         let (mut rlps, mut bytes, mut end) = (Vec::new(), 0u64, PartEnd::Blocks);
+        let whose = self.range_for.as_deref().copied();
         (self.range_reader)(numbers, &mut |rlp| {
+            self.answer_rate.note(whose, rlp.len());
             let with = bytes.saturating_add(rlp.len() as u64);
             if with >= limit {
                 end = PartEnd::Answer;
@@ -533,13 +591,17 @@ impl Gov5CanonicalBlockReader {
     }
 
     /// Room for the next part of a range answer that has sent `sent`, and a turn
-    /// to read it. A listed peer waits for both as long as its stream lasts. Any
-    /// other waits 5 s; for the room after the first two blocks it does not wait.
+    /// to read it, once its bytes a second allow one. A listed peer waits as long
+    /// as its stream lasts. Any other waits 5 s; for the bytes and the room after
+    /// the first two blocks it does not wait.
     pub(crate) async fn room_for_part(&self, sent: &RangeSent) -> Option<PartRoom> {
         let whose = self.range_for.as_deref().copied();
         let wait = whose.map_or(BY_HASH_WAIT, |_| RANGE_WAIT);
         let waits = whose.is_some() || sent.blocks < RANGE_WHOLE_BLOCKS;
         let until = Instant::now() + if waits { wait } else { Default::default() };
+        if !self.answer_rate.wait(whose, 0, until).await {
+            return None;
+        }
         let bytes = self.range_room.take(whose, RANGE_PART_ROOM, until);
         let bytes = bytes.await?;
         let turn = self.store_reads.take(whose, 1, Instant::now() + wait);
@@ -806,6 +868,7 @@ pub struct Gov5RangeBlockChunk {
 
 /// A range reply read from the wire or streamed from persistent storage.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one for each range answer, moved a few times
 pub enum Gov5BodiesByRangeResponse {
     Blocks(Vec<Gov5RangeBlockChunk>),
     Error {
@@ -938,7 +1001,7 @@ pub struct Gov5BlockByHashResponse {
     /// The listed peer that is answered, `None` for any other. This and the
     /// next are never serialized on the wire.
     pub whose: Option<PeerId>,
-    /// Local response source only.
+    /// Where the block is read when `rlp` is empty, and its bytes are counted.
     pub fallback: Option<(Gov5CanonicalBlockReader, B256)>,
 }
 
@@ -1185,6 +1248,9 @@ fn decode_chunked_block(encoded: &[u8]) -> io::Result<Vec<u8>> {
             io::ErrorKind::UnexpectedEof,
             "gov5 RPC response is missing status",
         ));
+    }
+    if encoded[0] == crate::sync_v11::result_code::SERVER_ERROR {
+        return Err(io::Error::other(SERVER_BUSY));
     }
     if encoded[0] != 0 {
         return Err(io::Error::other(format!(
@@ -1807,20 +1873,30 @@ impl Gov5BlockByHashCodec {
     }
 
     /// Reads the body of `hash`; gives its place and the room for its answer with
-    /// it. `None` is a miss. Place and turn go with the read, which goes on when
-    /// nobody waits for it any more. The turn ends there, whenever the stream
-    /// goes on, and so does a body that finds no room at once: it is read once
-    /// more when it has some.
+    /// it. `Err(false)` is a miss, `Err(true)` that there was none of these in
+    /// time. Without bytes left it waits before it has any. Place and turn go with
+    /// the read, which goes on when nobody waits for it any more. The turn ends
+    /// there, whenever the stream goes on, and so does a body that finds no room at
+    /// once: it is read once more when it has some.
     async fn read(
         &self,
         reader: &Gov5CanonicalBlockReader,
         whose: Option<PeerId>,
         hash: B256,
         until: Instant,
-    ) -> io::Result<Option<(Arc<Vec<u8>>, Share, Share)>> {
-        let Some(mut place) = reader.by_hash_reads.take(whose, 1, until).await else {
-            metrics::counter!("n42_gov5_block_by_hash_no_place_total").increment(1);
-            return Ok(None);
+    ) -> io::Result<Result<(Arc<Vec<u8>>, Share, Share), bool>> {
+        let mut place = loop {
+            if !reader.answer_rate.wait(whose, 0, until).await {
+                return Ok(Err(true));
+            }
+            let Some(place) = reader.by_hash_reads.take(whose, 1, until).await else {
+                metrics::counter!("n42_gov5_block_by_hash_no_place_total").increment(1);
+                return Ok(Err(true));
+            };
+            // Of many that waited, only as many as have places read at once.
+            if reader.answer_rate.take(whose, 0, false).is_ok() {
+                break place;
+            }
         };
         let mut wanted = None;
         for _ in 0..2 {
@@ -1833,7 +1909,7 @@ impl Gov5BlockByHashCodec {
             }
             let Some(turn) = reader.store_reads.take(whose, 1, until).await else {
                 metrics::counter!("n42_gov5_block_by_hash_no_turn_total").increment(1);
-                return Ok(None);
+                return Ok(Err(true));
             };
             // Another one isn't read for while the room of all of them is full.
             if whose.is_none() && self.answers.try_take(whose, answer_bytes(0)).is_none() {
@@ -1846,6 +1922,7 @@ impl Gov5BlockByHashCodec {
                 let Some(body) = bodies.block_rlp_for(whose, hash)? else {
                     return Ok(None);
                 };
+                bodies.answer_rate.note(whose, body.len());
                 let count = answer_bytes(body.len());
                 let room = match room {
                     Some(room) => (room.0.num_permits() >= count).then_some(room),
@@ -1858,13 +1935,13 @@ impl Gov5BlockByHashCodec {
             };
             let read = crate::sync_v11::run_blocking(read).await?;
             match read.map_err(|error| lookup_failed(hash, error))? {
-                None => return Ok(None),
-                Some(Ok(read)) => return Ok(Some(read)),
+                None => return Ok(Err(false)),
+                Some(Ok(read)) => return Ok(Ok(read)),
                 Some(Err((taken, count))) => (place, wanted) = (taken, Some(count)),
             }
         }
         metrics::counter!("n42_gov5_block_by_hash_no_room_total").increment(1);
-        Ok(None)
+        Ok(Err(true))
     }
 }
 
@@ -1953,26 +2030,34 @@ impl request_response::Codec for Gov5BlockByHashCodec {
         {
             rlp = reader.held_body(*hash).unwrap_or_default();
         }
-        let (rlp, place, mut bytes) = if rlp.is_empty() {
-            let read = match fallback {
+        let read = if rlp.is_empty() {
+            match fallback {
                 Some((reader, hash)) => self.read(&reader, whose, hash, until).await?,
-                None => None,
-            };
-            let Some((rlp, place, room)) = read else {
-                // Gov5's first response byte is its RPC status. A non-zero status
-                // makes a cache miss fail closed instead of looking like a valid
-                // zero-length block.
-                return io.write_all(&[1]).await;
-            };
-            (rlp, Some(place), room)
+                None => Err(false),
+            }
+            .map(|(rlp, place, room)| (rlp, Some(place), room))
+        } else if let Some((reader, _)) = &fallback
+            && !reader.answer_rate.wait(whose, rlp.len(), until).await
+        {
+            Err(true)
         } else {
             let room = self.answers.take(whose, answer_bytes(rlp.len()), until);
-            let Some(room) = room.await else {
+            let room = room.await;
+            if room.is_none() {
                 metrics::counter!("n42_gov5_block_by_hash_no_room_total").increment(1);
-                drop(rlp);
-                return io.write_all(&[1]).await;
-            };
-            (rlp, None, room)
+            }
+            room.map(|room| (rlp, None, room)).ok_or(true)
+        };
+        let (rlp, place, mut bytes) = match read {
+            Ok(read) => read,
+            // Gov5's first response byte is its RPC status. A non-zero status
+            // makes a cache miss fail closed instead of looking like a valid
+            // zero-length block. Another one tells that the block may be here.
+            Err(false) => return io.write_all(&[1]).await,
+            Err(true) => {
+                let code = crate::sync_v11::result_code::SERVER_ERROR;
+                return io.write_all(&encode_range_error(code, SERVER_BUSY)?).await;
+            }
         };
         // Preserve the configured fork digest for Go and Rust requesters.
         let (head, body) = chunked_block(&rlp, fork_digest)?;
@@ -2401,7 +2486,7 @@ pub(crate) mod tests {
 
         let start = std::time::Instant::now();
         let beyond = ask(None, hash).await.unwrap();
-        assert_eq!(beyond.unwrap(), [1]);
+        assert_eq!(beyond.unwrap(), busy());
         let held = ask(None, in_memory).await.unwrap().unwrap();
         assert_eq!(decode_chunked_block(&held).unwrap(), rlp);
         assert!(start.elapsed() < BY_HASH_WAIT / 2, "at once");
@@ -2409,7 +2494,7 @@ pub(crate) mod tests {
         // Both may get a place when others give up, and then no turn.
         let (own, all) = tokio::join!(ask(peers[0], hash), ask(other, hash));
         let (own, all) = (own.unwrap().unwrap(), all.unwrap().unwrap());
-        assert_eq!((own, all), (vec![1], vec![1]));
+        assert_eq!((own, all), (busy(), busy()));
         assert!(start.elapsed() >= BY_HASH_WAIT);
         let given_up = std::time::Duration::from_secs(10);
         assert!(start.elapsed() < given_up, "while the asker still waits");
@@ -2421,7 +2506,7 @@ pub(crate) mod tests {
         let mut misses = 0;
         for answer in asks {
             if let Ok(answer) = answer.await {
-                assert_eq!(answer.unwrap(), [1]);
+                assert_eq!(answer.unwrap(), busy());
                 misses += 1;
             }
         }
@@ -2526,11 +2611,11 @@ pub(crate) mod tests {
             .all
             .try_acquire_many((all - answer_bytes(0)) as u32)
             .unwrap();
-        assert_eq!(ask(None).await.unwrap(), [1]);
+        assert_eq!(ask(None).await.unwrap(), busy());
         assert_eq!(reads.load(SeqCst), 1, "room, but not for this one");
         let rest = answers.all.try_acquire_many(answer_bytes(0) as u32);
         held.merge(rest.unwrap());
-        assert_eq!(ask(None).await.unwrap(), [1]);
+        assert_eq!(ask(None).await.unwrap(), busy());
         assert_eq!(reads.load(SeqCst), 1, "none at all");
 
         let peer = Some(PeerId::random());
@@ -2546,7 +2631,7 @@ pub(crate) mod tests {
 
         let _held = answers.all.try_acquire_many(all as u32).unwrap();
         let start = std::time::Instant::now();
-        assert_eq!(ask(peer).await.unwrap(), [1]);
+        assert_eq!(ask(peer).await.unwrap(), busy());
         assert!(start.elapsed() >= BY_HASH_WAIT);
         assert_eq!(reads.load(SeqCst), 4);
         assert_eq!(places.all.available_permits(), BY_HASH_READS);
@@ -2596,6 +2681,152 @@ pub(crate) mod tests {
             // One here and one with the reader.
             assert_eq!(Arc::strong_count(&body), 2 + usize::from(has_room));
         }
+    }
+
+    /// The answer to a request that found no place, turn, room or bytes.
+    fn busy() -> Vec<u8> {
+        encode_range_error(2, SERVER_BUSY).unwrap()
+    }
+
+    /// Steady asking gets the bytes of a second at once and then as many a
+    /// second; one block of any size passes, and is paid for before the next.
+    #[tokio::test]
+    async fn answers_have_a_rate() {
+        let rate = AnswerRate::default();
+        let (peer, other) = (Some(PeerId::random()), Some(PeerId::random()));
+        let (start, soon) = (Instant::now(), Duration::from_secs(60));
+        for _ in 0..12 {
+            assert!(rate.wait(peer, 16 * MIB, start + soon).await);
+        }
+        // 192 MiB: the last one began when the 176 before it were paid for.
+        let took = start.elapsed().as_secs_f64();
+        assert!((1.75..2.5).contains(&took), "{took}");
+
+        let start = Instant::now();
+        assert!(rate.wait(other, 3 * 64 * MIB, start).await, "one passes");
+        assert!(!rate.wait(other, 0, start + Duration::from_secs(1)).await);
+        assert!(start.elapsed() < Duration::from_millis(500), "told at once");
+        assert!(rate.wait(None, 1, start).await, "the others have their own");
+        assert!(rate.wait(other, 0, start + soon).await);
+        assert!((2.0..2.7).contains(&start.elapsed().as_secs_f64()));
+
+        let rate = AnswerRate::default();
+        rate.note(peer, 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rate.note(other, 1);
+        let of = rate.0.lock().unwrap();
+        assert!(of.len() == 1 && of.contains_key(&other), "a full one goes");
+    }
+
+    /// Blocks by hash and ranges take from the same bytes. While a peer has none
+    /// left its requests hold no place, turn or room, and a part that it reads
+    /// goes on; another peer is answered. Too long a wait is told as busy, by
+    /// each source of a body, and not as a miss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_without_bytes_waits_before_it_takes_anything() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (hash, rlp) = range_block(1, B256::ZERO);
+        let (memory, missing) = (B256::repeat_byte(4), B256::repeat_byte(5));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (count, stored, by_number) = (Arc::clone(&reads), rlp.clone(), rlp.clone());
+        let held = Arc::new(rlp.clone());
+        let reader = Gov5CanonicalBlockReader::new(|| Ok(1), move |_| Ok(Some(by_number.clone())))
+            .with_held_body(move |wanted| (wanted == memory).then(|| Arc::clone(&held)))
+            .with_hash_reader(move |wanted| {
+                count.fetch_add(1, SeqCst);
+                Ok((wanted == hash).then(|| stored.clone()))
+            });
+        let peer = Some(PeerId::random());
+        let second = ANSWER_BYTES_PER_SECOND as usize;
+        let left = || {
+            let of = reader.answer_rate.0.lock().unwrap();
+            of.get(&peer).map_or(second as f64, |(left, _)| *left)
+        };
+        let free = || {
+            let of = [
+                &reader.by_hash_reads,
+                &reader.store_reads,
+                &reader.range_room,
+            ];
+            of.map(|shares| shares.all.available_permits())
+        };
+        let all = free();
+
+        // Both roads count the block as it was read.
+        reader.answer_rate.note(peer, second / 2);
+        let before = left();
+        let range = reader.clone().answering(peer);
+        range.block_rlps_by_range(1..=1, u64::MAX).unwrap();
+        let after = left();
+        assert!(after < before + second as f64 / 4.0);
+        let refilled = |since: std::time::Instant| since.elapsed().as_secs_f64() * second as f64;
+        reader
+            .answer_rate
+            .0
+            .lock()
+            .unwrap()
+            .insert(peer, (-1e9, Instant::now() + IN_TIME));
+        range.block_rlps_by_range(1..=1, u64::MAX).unwrap();
+        assert_eq!(left(), -1e9 - rlp.len() as f64, "a range");
+        reader.answer_rate.0.lock().unwrap().clear();
+        let since = std::time::Instant::now();
+        let answer = ask_by_hash(reader.clone(), peer, hash).await.unwrap();
+        assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
+        let taken = second as f64 - left();
+        assert!(
+            taken > 0.0 && taken <= rlp.len() as f64 + refilled(since),
+            "by hash"
+        );
+
+        // A part is being read when the bytes end, and requests come.
+        let mut part = range.room_for_part(&RangeSent::default()).await.unwrap();
+        let in_part = free();
+        reads.store(0, SeqCst);
+        let start = std::time::Instant::now();
+        reader.answer_rate.note(peer, 3 * second);
+        let asks: Vec<_> = (0..8)
+            .map(|_| tokio::spawn(ask_by_hash(reader.clone(), peer, hash)))
+            .collect();
+        let next = tokio::spawn({
+            let range = range.clone();
+            async move { range.room_for_part(&RangeSent::default()).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            (free(), reads.load(SeqCst)),
+            (in_part, 0),
+            "they hold nothing"
+        );
+        part.keep(&[]);
+        drop(part);
+        let other = ask_by_hash(reader.clone(), Some(PeerId::random()), hash);
+        assert_eq!(decode_chunked_block(&other.await.unwrap()).unwrap(), rlp);
+        assert!(start.elapsed() < Duration::from_secs(1), "another peer's");
+        for ask in asks {
+            let answer = ask.await.unwrap().unwrap();
+            assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
+        }
+        assert!(next.await.unwrap());
+        assert!(
+            start.elapsed() >= Duration::from_millis(1900),
+            "as it was paid"
+        );
+        until(|| free() == all).await;
+
+        let ask = |wanted| ask_by_hash(reader.clone(), peer, wanted);
+        assert_eq!(ask(missing).await.unwrap(), [1], "not here");
+        reader.answer_rate.note(peer, 8 * second);
+        let start = std::time::Instant::now();
+        for wanted in [hash, memory, missing] {
+            let answer = ask(wanted).await.unwrap();
+            assert_eq!(answer, busy());
+            let told = decode_chunked_block(&answer).unwrap_err().to_string();
+            assert!(told.contains(SERVER_BUSY));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "at once");
+        let others = reader.clone();
+        others.answer_rate.note(None, 8 * second);
+        assert!(others.room_for_part(&RangeSent::default()).await.is_none());
     }
 
     /// A stored body above the largest size is a miss, after one read.
@@ -2664,15 +2895,15 @@ pub(crate) mod tests {
         for (whose, ask) in asks {
             let answer = tokio::time::timeout(IN_TIME, ask).await.unwrap();
             let answer = answer.unwrap().unwrap();
-            // An unlisted one may be a miss, which it is at once.
-            if whose.is_some() || answer.len() > 1 {
+            // An unlisted one may find no room, and is told so at once.
+            if whose.is_some() || answer != busy() {
                 assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
             }
         }
         until(|| free() == all).await;
     }
 
-    /// A peer that takes the byte of a miss, and nothing of a body.
+    /// A peer that takes a refusal, and nothing of a body.
     struct TakesNoBody;
 
     impl AsyncWrite for TakesNoBody {
@@ -2681,8 +2912,8 @@ pub(crate) mod tests {
             _: &mut std::task::Context<'_>,
             data: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if data.len() == 1 {
-                Poll::Ready(Ok(1))
+            if data.len() <= busy().len() {
+                Poll::Ready(Ok(data.len()))
             } else {
                 Poll::Pending
             }
@@ -2774,7 +3005,7 @@ pub(crate) mod tests {
         let served = answer(Some(PeerId::random())).await.unwrap();
         assert_eq!(decode_chunked_block(&served).unwrap(), *rlp);
         assert!(start.elapsed() < BY_HASH_WAIT / 2, "in time");
-        assert_eq!(answer(None).await.unwrap(), [1], "a miss at once");
+        assert_eq!(answer(None).await.unwrap(), busy(), "at once");
 
         asks.iter().for_each(|ask| ask.abort());
         until(|| answers.all.available_permits() == all).await;

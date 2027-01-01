@@ -54,13 +54,11 @@ impl<K: Hash + Eq + Clone, P> FetchBackoff<K, P> {
     }
 
     /// Records a failure of `key` at `now`. Returns the delay before the next
-    /// attempt and the consecutive failure count.
-    pub fn record_failure(&mut self, key: K, now: Instant) -> (Duration, u32) {
+    /// attempt and the consecutive failure count. A peer that was only `busy`
+    /// adds none, so the delay stays as it was.
+    pub fn record_failure(&mut self, key: K, now: Instant, busy: bool) -> (Duration, u32) {
         self.prune(now);
-        let failures = self
-            .entries
-            .get(&key)
-            .map_or(1, |entry| entry.failures.saturating_add(1));
+        let failures = self.failures(&key).saturating_add(u32::from(!busy));
         let delay = self.delay_for(failures);
         let entry = self.entries.entry(key).or_insert(Entry {
             failures: 0,
@@ -201,7 +199,7 @@ mod tests {
         assert!(!backoff.is_held(&1, t0));
         assert!(!backoff.park(&1, "untracked"));
 
-        assert_eq!(backoff.record_failure(1, t0), (Duration::from_millis(250), 1));
+        assert_eq!(backoff.record_failure(1, t0, false), (Duration::from_millis(250), 1));
         assert!(backoff.is_held(&1, t0));
         assert!(backoff.park(&1, "a"));
         assert!(backoff.park(&1, "b"));
@@ -215,11 +213,13 @@ mod tests {
         assert_eq!(backoff.next_due(), None);
 
         // The next failure doubles; progress resets.
-        assert_eq!(backoff.record_failure(1, t1), (Duration::from_millis(500), 2));
+        assert_eq!(backoff.record_failure(1, t1, false), (Duration::from_millis(500), 2));
+        // One that is only busy leaves the delay as it is.
+        assert_eq!(backoff.record_failure(1, t1, true), (Duration::from_millis(500), 2));
         assert_eq!(backoff.failures(&1), 2);
         backoff.clear(&1);
         assert!(!backoff.is_held(&1, t1));
-        assert_eq!(backoff.record_failure(1, t1).1, 1);
+        assert_eq!(backoff.record_failure(1, t1, false).1, 1);
     }
 
     #[test]
@@ -236,7 +236,7 @@ mod tests {
         while now < end {
             if ready || !backoff.take_due(now).is_empty() {
                 sent += 1;
-                let (_, failures) = backoff.record_failure(7, now);
+                let (_, failures) = backoff.record_failure(7, now, false);
                 warned += u32::from(FetchBackoff::<u8, ()>::should_warn(failures));
                 ready = false;
             }
@@ -256,7 +256,7 @@ mod tests {
             FetchBackoff::new(DEFAULT_BASE, DEFAULT_MAX, 16);
         let now = Instant::now();
         for key in 0..100 {
-            backoff.record_failure(key, now);
+            backoff.record_failure(key, now, false);
         }
         assert!(backoff.len() <= 16);
     }
