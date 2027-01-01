@@ -27,8 +27,8 @@
 //! - `transaction_tests`: raw transactions through the steps of
 //!   `eth_sendRawTransaction`, on every fork the fixture names: admitted with
 //!   the fixture's sender, or refused.
-//! - `profile1_state_tests`, `profile1_transaction_tests`: the same input under
-//!   the rules of a Profile-1 chain, for Osaka and Amsterdam.
+//! - `profile1_state_tests`, `profile1_transaction_tests`, `profile1_block_tests`:
+//!   the same input under the rules of a Profile-1 chain, for Osaka and Amsterdam.
 //! - `eest_engine_api` (ignored: they need `N42_EEST_NODE`, the node program):
 //!   `blockchain_tests_engine` and `blockchain_tests_engine_reorg` against the
 //!   program over HTTP: statuses, error codes, forkchoice, payload building,
@@ -66,7 +66,7 @@ use evm2::{
     evm::{AccountInfo, CacheDB, EmptyDB},
 };
 use n42_consensus::{N42Consensus, N42HeaderProfile};
-use n42_execution::N42EvmConfig;
+use n42_execution::{N42EvmConfig, parallel_build::import_block};
 use n42_node::{
     engine_types::N42EngineTypes,
     engine_validator::N42EngineValidator,
@@ -84,11 +84,11 @@ use reth_engine_tree::tree::{
 };
 use reth_evm::{
     ConfigureEvm,
-    execute::{BlockExecutor, BlockExecutorFactory},
+    execute::{BasicBlockExecutor, BlockExecutor, BlockExecutorFactory, Executor},
 };
 use reth_evm_ethereum::EthBlockExecutionCtx;
 use reth_payload_primitives::{EngineApiMessageVersion, PayloadOrAttributes};
-use reth_primitives_traits::{Account, SealedBlock, SignedTransaction};
+use reth_primitives_traits::{Account, RecoveredBlock, SealedBlock, SignedTransaction};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_storage_api::StateProviderFactory;
 use reth_transaction_pool::{
@@ -547,6 +547,38 @@ struct Executed {
     gas_used: u64,
 }
 
+/// `pre` with the changes of `bundle`.
+fn apply(pre: &State, bundle: &BundleState) -> State {
+    let mut state = pre.clone();
+    for (who, change) in &bundle.state {
+        let Some(info) = &change.info else {
+            state.remove(who);
+            continue;
+        };
+        let account = state.entry(*who).or_default();
+        if change.was_destroyed() {
+            account.storage.clear();
+        }
+        account.nonce = info.nonce;
+        account.balance = info.balance;
+        if keccak256(&account.code) != info.code_hash {
+            account.code = bundle
+                .contracts
+                .get(&info.code_hash)
+                .map(|code| code.original_bytes())
+                .unwrap_or_default();
+        }
+        for (slot, value) in &change.storage {
+            if value.present_value.is_zero() {
+                account.storage.remove(slot);
+            } else {
+                account.storage.insert(*slot, value.present_value);
+            }
+        }
+    }
+    state
+}
+
 /// Runs the raw transaction over `pre` with the node's block executor;
 /// `Err` is the refusal.
 fn execute(
@@ -584,33 +616,7 @@ fn execute(
         .map_err(|e| e.to_string())?;
     let receipt = executor.receipts().first().expect("one receipt").clone();
     let bundle = executor.into_state();
-    let mut state = pre.clone();
-    for (who, change) in &bundle.state {
-        let Some(info) = &change.info else {
-            state.remove(who);
-            continue;
-        };
-        let account = state.entry(*who).or_default();
-        if change.was_destroyed() {
-            account.storage.clear();
-        }
-        account.nonce = info.nonce;
-        account.balance = info.balance;
-        if keccak256(&account.code) != info.code_hash {
-            account.code = bundle
-                .contracts
-                .get(&info.code_hash)
-                .map(|code| code.original_bytes())
-                .unwrap_or_default();
-        }
-        for (slot, value) in &change.storage {
-            if value.present_value.is_zero() {
-                account.storage.remove(slot);
-            } else {
-                account.storage.insert(*slot, value.present_value);
-            }
-        }
-    }
+    let state = apply(pre, &bundle);
     Ok(Executed {
         state,
         bundle,
@@ -767,6 +773,174 @@ fn profile1_state_tests() {
         "3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c",
         "the lines"
     );
+}
+
+/// The block tests of Osaka and Amsterdam with several transactions in a block, as Profile-1
+/// blocks (standard P1-EEST-2): one after the other, and with the head's transfers side by side
+/// where that road takes the block. `N42_P1_EEST_BLOCK_LINES` names the file for the lines, one a
+/// block: name, place, `ok`, gas used, receipts root, QMDB root. Needs the whole
+/// release in `N42_EEST_FIXTURES` and `N42_EEST_FILTER=blockchain_tests/for_`.
+#[test]
+fn profile1_block_tests() {
+    let Some(out) = std::env::var_os("N42_P1_EEST_BLOCK_LINES") else {
+        return;
+    };
+    let specs = [
+        ("Osaka", profile1_spec(false)),
+        ("Amsterdam", profile1_spec(true)),
+    ];
+    let (lines, roads) = (Mutex::new(Vec::new()), Mutex::new(BTreeMap::new()));
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_suite("blockchain_tests", |case, _| {
+            let spec = specs
+                .iter()
+                .find(|(network, _)| case["network"] == *network);
+            let blocks = case["blocks"].as_array().expect("blocks");
+            let transactions = |block: &Value| block["transactions"].as_array().map_or(0, Vec::len);
+            let blob = |block: &Value| {
+                let all = block["transactions"].as_array();
+                all.is_some_and(|all| all.iter().any(|tx| tx["type"] == "0x03"))
+            };
+            let withdrawals = |block: &Value| {
+                block["withdrawals"]
+                    .as_array()
+                    .is_some_and(|all| !all.is_empty())
+            };
+            match spec {
+                Some((_, spec))
+                    if !text(&case["name"]).contains("state_test")
+                        && blocks.iter().any(|block| transactions(block) > 1)
+                        && !blocks.iter().any(|block| {
+                            block.get("expectException").is_some()
+                                || blob(block)
+                                || withdrawals(block)
+                        }) =>
+                {
+                    profile1_blocks(spec, case, blocks, &lines, &roads)
+                }
+                _ => Ok(()),
+            }
+        });
+    }));
+    let roads = roads.into_inner().expect("roads");
+    println!("blocks by road, a reason where the fast one declines: {roads:?}");
+    let mut lines = lines.into_inner().expect("lines");
+    lines.sort();
+    let text = lines.concat();
+    std::fs::write(out, &text).expect("the lines");
+    assert_eq!(lines.len(), 1783, "blocks");
+    assert_eq!(roads["fast"], 10, "blocks on the fast road");
+    assert!(ran.is_ok(), "blocks differ from the fixture");
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&text)),
+        "3da321bbcde872030e87bccaa277d7055edeba74a6b15eca66f7e03987ecc56b",
+        "the lines"
+    );
+}
+
+/// Runs the blocks of a case one on the other.
+fn profile1_blocks(
+    spec: &Arc<ChainSpec>,
+    case: &Value,
+    blocks: &[Value],
+    lines: &Mutex<Vec<String>>,
+    roads: &Mutex<BTreeMap<&'static str, usize>>,
+) -> Result<(), String> {
+    let mut before = state(&case["pre"]);
+    let at_start = genesis(
+        "Osaka",
+        &case["config"],
+        &json!({ "gasLimit": "0x1" }),
+        &before,
+    )?;
+    let mut tree = gov5_qmdb_genesis_tree(&at_start).map_err(|error| error.to_string())?;
+    let config = N42EvmConfig::new(spec.clone());
+    let mut hashes = BTreeMap::from([(0, hash(&case["genesisBlockHeader"]["hash"]))]);
+    let mut differs = Ok(());
+    for (place, block) in blocks.iter().enumerate() {
+        let theirs = Block::decode(&mut bytes(&block["rlp"]).as_ref())
+            .map_err(|error| format!("block {place}: {error}"))?;
+        let number = theirs.header.number;
+        let header = Header {
+            parent_hash: theirs.header.parent_hash,
+            beneficiary: theirs.header.beneficiary,
+            gas_limit: theirs.header.gas_limit,
+            number,
+            timestamp: theirs.header.timestamp,
+            base_fee_per_gas: theirs.header.base_fee_per_gas,
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: Some(number),
+            ..Default::default()
+        };
+        let senders = theirs.body.transactions.iter().map(|tx| tx.try_recover());
+        let senders = senders
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let body = alloy_consensus::BlockBody {
+            transactions: theirs.body.transactions,
+            ommers: Vec::new(),
+            withdrawals: Some(Default::default()),
+        };
+        let ours = RecoveredBlock::new_unhashed(Block { header, body }, senders);
+        let parent = || {
+            let mut db = database(&before);
+            for n in number.saturating_sub(256)..number {
+                let hash = hashes.get(&n).copied().unwrap_or_default();
+                db.insert_block_hash(&U256::from(n), &hash);
+            }
+            db
+        };
+        let serial = BasicBlockExecutor::new(config.clone(), parent())
+            .execute(&ours)
+            .map_err(|error| format!("block {place} refused: {error}"))?;
+        let changes = |bundle: &BundleState| {
+            let mut all = gov5_block_operations(bundle, &[], spec.as_ref(), ours.timestamp);
+            all.sort_by_key(|operation| operation.key);
+            all
+        };
+        let road = match import_block(&config, &ours, parent(), &|| Some(parent())) {
+            Ok((fast, _))
+                if fast.result != serial.result
+                    || changes(&fast.state) != changes(&serial.state) =>
+            {
+                return Err(format!("block {place}: the roads differ"));
+            }
+            Ok(_) => "fast",
+            Err(refused) => refused.reason(),
+        };
+        *roads.lock().expect("roads").entry(road).or_default() += 1;
+        tree.apply_sorted_ops(changes(&serial.state))
+            .map_err(|error| error.to_string())?;
+        let receipts = &serial.result.receipts;
+        let root = n42_network::gov5_native_receipts_root(receipts);
+        lines.lock().expect("lines").push(format!(
+            "{} {place} ok {} {root} {}\n",
+            text(&case["name"]),
+            serial.result.gas_used,
+            B256::from(tree.root())
+        ));
+        for (at, (receipt, want)) in receipts
+            .iter()
+            .zip(block["receipts"].as_array().into_iter().flatten())
+            .enumerate()
+        {
+            let ours = (receipt.success, receipt.cumulative_gas_used);
+            let theirs = (
+                want["status"].as_bool().expect("status"),
+                crate::number(&want["cumulativeGasUsed"]),
+            );
+            if ours != theirs && differs.is_ok() {
+                differs = Err(format!(
+                    "block {place} receipt {at}: {ours:?}, expected {theirs:?}"
+                ));
+            }
+        }
+        hashes.insert(number, hash(&block["blockHeader"]["hash"]));
+        before = apply(&before, &serial.state);
+    }
+    differs
 }
 
 /// gov5's standard genesis as a chain with the fixtures' id 1.

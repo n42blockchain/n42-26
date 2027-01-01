@@ -96,3 +96,19 @@ Report: `/data/n42-build/audit-notes/devnet/precompile-suites-p1-n42-26.md`.
 - **To run.** `N42_EEST_FIXTURES=<release>/fixtures N42_EEST_FILTER=state_tests/for_ N42_P1_EEST_LINES=<file>
   cargo test --release -p n42-node --test eest_fixtures profile1_state` (about 5 s on 4 CPUs). Without
   `N42_P1_EEST_LINES` the test is passed over.
+
+## 7. EEST block tests on Profile 1 (2027-01-01, test only)
+
+- **Design.** The cases of Osaka and Amsterdam with several transactions in a block and without a refused block, a type 3
+  or a withdrawal: 1,364 cases, 1,783 blocks. `profile1_block_tests` runs each block with the block executor (calls at
+  the start, transactions, requests and end) and with `parallel_build::import_block`, and compares result and QMDB
+  changes of the two. BLOCKHASH and the history contract answer the fixture's hashes.
+- **Result.** Every block runs; status and gas of each receipt are the fixture's where it has receipts; the two roads
+  agree wherever the second takes the block. The sum of the lines is pinned (sha256
+  3da321bbcde872030e87bccaa277d7055edeba74a6b15eca66f7e03987ecc56b), also with `N42_FAST_TRANSFER=1`.
+- **How much of the fast road this shows.** Little: it took 10 of the 1,783 blocks. 998 don't begin with a plain
+  transfer, 774 are Amsterdam blocks, whose gas rules the batches don't reproduce, and one was declined at the merge.
+  Self-destruct, cleared storage and 7702 run on the serial road here.
+- **Not covered.** The engine's own prefetch and the payload cache, and the rules that refuse a block before it runs.
+- **To run.** As in section 6 with `N42_EEST_FILTER=blockchain_tests/for_ N42_P1_EEST_BLOCK_LINES=<file>` and
+  `profile1_block` (about 8 s on 4 CPUs).
