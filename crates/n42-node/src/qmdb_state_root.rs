@@ -1309,6 +1309,7 @@ impl Gov5QmdbStateRootStore {
             .record(acquired.duration_since(started).as_secs_f64() * 1000.0);
         let result = self.apply_candidate_locked(&mut state, parent_hash, &operations)
             .and_then(|(root, undo)| {
+                let keeping = std::time::Instant::now();
                 if let Some(undo) = undo {
                     // Charge Vec/value capacity and every newly touched leaf
                     // heap conservatively. This is retained payload accounting,
@@ -1328,6 +1329,11 @@ impl Gov5QmdbStateRootStore {
                         state.tree.apply_undo(&undo)?;
                         metrics::counter!("n42_qmdb_prepared_candidates_total", "outcome" => "oversized").increment(1);
                     }
+                }
+                if n42_execution::batch_profile::enabled() {
+                    let lock_us = acquired.duration_since(started).as_micros() as u64;
+                    let keep_us = keeping.elapsed().as_micros() as u64;
+                    tracing::info!(target: "n42::cl::payload", lock_us, keep_us, "N42_QMDB_KEEP_PROFILE");
                 }
                 Ok(root)
             });
@@ -2141,13 +2147,20 @@ impl Gov5QmdbStateRootStore {
             self.move_tree_to(state, parent_hash)?;
             return Ok((root, None));
         }
+        let moving = std::time::Instant::now();
         let parent_depth = self.move_tree_to(state, parent_hash)?;
+        let move_us = moving.elapsed().as_micros() as u64;
         if parent_depth.saturating_add(1) > self.max_replay_depth.saturating_add(1) {
             return Err(Gov5QmdbStateRootError::ReplayDepthExceeded(
                 self.max_replay_depth,
             ));
         }
+        let applying = std::time::Instant::now();
         let (root, undo) = state.tree.apply_sorted_ops_recorded_borrowed(operations)?;
+        if n42_execution::batch_profile::enabled() {
+            let apply_us = applying.elapsed().as_micros() as u64;
+            tracing::info!(target: "n42::cl::payload", move_us, apply_us, "N42_QMDB_TREE_PROFILE");
+        }
         Ok((B256::from(root), Some(undo)))
     }
 
