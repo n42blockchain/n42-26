@@ -40,6 +40,7 @@ PATCH_NAMES = (
     "reth-ethereum-rpc-answers",
     "reth-engine-access-list-rules",
     "reth-synchronous-root-hashed-state",
+    "reth-sparse-root-selfdestruct",
 )
 
 

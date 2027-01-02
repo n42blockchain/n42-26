@@ -3,8 +3,8 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.12.1",
   "upstream_commit": "749867fecaafa39bdc1b176976df0cee2c8f8f37",
-  "adapted_commit": "2e9d09e704db3fc9036cab8bfd28148e8bf0dfd4",
-  "patch_set_sha256": "0555db128472434a4946e7a50f0841bf7ada79125683b5c62daf44f73141b811",
+  "adapted_commit": "8eb37eae95fef6623437a8c40895056d76b931e0",
+  "patch_set_sha256": "808d79c25a864e17b325be01c5c5440adbeb15aa75d26896270cd68b0a59d05b",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -125,6 +125,10 @@
     {
       "name": "reth-synchronous-root-hashed-state",
       "commit": "2e9d09e704db3fc9036cab8bfd28148e8bf0dfd4"
+    },
+    {
+      "name": "reth-sparse-root-selfdestruct",
+      "commit": "8eb37eae95fef6623437a8c40895056d76b931e0"
     }
   ],
   "workspace_dependency_versions": {
