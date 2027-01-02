@@ -75,3 +75,40 @@ Clippy 1.101.0 has two new findings, both in `n42-stress`: `extend(drain(..))` b
 - Done on 928a551c: the full CI (consensus and PQ vectors, EEST in-process), and one member of the new build beside six of
   974ade72 on a throwaway chain: back on its old database, it proposed 16 blocks; 241 blocks and all receipts equal.
 - Not covered: a fresh sync of the new build, and other clients beside it.
+
+# Second round (2027-01-02)
+
+`cargo update` within the ranges (d460b8c0), `Cargo.lock` only. Rust stays 1.101.0, the newest stable release; reth stays
+v2.12.1, still upstream's newest release.
+
+| Package | From | To |
+|---|---|---|
+| adler32furious | 0.1.2 | 0.1.3 |
+| anyhow | 1.0.105 | 1.0.106 |
+| async-compression | 0.4.57 | 0.4.59 |
+| async-trait | 0.1.95 | 0.1.96 |
+| brotli-decompressor | 6.4.2 | 6.4.3 |
+| cc | 1.16.0 | 1.17.0 |
+| compression-codecs | 0.4.52 | 0.4.53 |
+| ethereum_ssz | 0.10.4 | 0.10.5 |
+| ethereum_ssz_derive | 0.10.4 | 0.10.5 |
+| find-msvc-tools | 0.1.18 | 0.1.19 |
+| inotify-sys | 0.1.8 | 0.1.9 |
+| jiff | 1.1.1 | 1.2.0 |
+| jiff-core | 1.1.1 | 1.1.2 |
+| jiff-static | 1.1.1 | 1.2.0 |
+| jiff-tzdb | 1.0.0 | 1.0.1 |
+| lru | 0.19.3 | 0.19.4 |
+| ryu | 1.0.23 | 1.0.24 |
+| smallvec | 1.16.7 | 1.16.8 |
+| syn | 3.0.14 | 3.0.15 |
+| thiserror | 2.0.28 | 2.0.31 |
+| thiserror-impl | 2.0.28 | 2.0.31 |
+| tree_hash | 0.12.1 | 0.12.2 |
+| tree_hash_derive | 0.12.1 | 0.12.2 |
+
+- **ethereum_ssz, tree_hash**: both add progressive bit lists and compatible unions (EIP-8016). By their sources the types we
+  use keep their encoding and hash. A bit list is encoded without a copy, and the memory reserved ahead for a decoded list is
+  at most 1 MiB; longer lists decode as before.
+- **adler32furious** moves in the lock file only; flate2's feature `sirocco` stays off.
+- metrics and bincode stay for the reasons above.
